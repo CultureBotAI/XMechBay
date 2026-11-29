@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import plistlib
@@ -255,10 +257,79 @@ class VpnStatusHeartbeatTests(unittest.TestCase):
             cfg_path = Path(tmp) / "hb.json"
             cfg_path.write_text(json.dumps({"session_prefix": "from-cfg-"}), encoding="utf-8")
             os.chmod(cfg_path, 0o600)
+            buf = io.StringIO()
             with mock.patch.object(hb, "collect_heartbeat", return_value={"sessions": []}) as mocked:
-                rc = hb.main(["--config", str(cfg_path), "--session-prefix", "from-cli-", "--dry-run"])
+                with contextlib.redirect_stdout(buf):
+                    rc = hb.main(["--config", str(cfg_path), "--session-prefix", "from-cli-", "--dry-run"])
                 self.assertEqual(rc, 0)
                 self.assertEqual(mocked.call_args.kwargs["session_prefix"], "from-cli-")
+                self.assertEqual(json.loads(buf.getvalue()), {"sessions": []})
+
+    def test_round2_regressions_subdomains_ipv6_url_userinfo_and_json_secret_keys(self):
+        # Subdomains and <domain>-status.json filenames must be scrubbed/rejected.
+        cleaned_sub = hb.sanitize_text(
+            "hit git.corp.example.net cleanly", vpn_domains=("corp.example.net",)
+        )
+        self.assertNotIn("corp.example.net", cleaned_sub)
+        hb.assert_payload_sanitized(json.dumps({"m": cleaned_sub}), vpn_domains=("corp.example.net",))
+        with self.assertRaisesRegex(ValueError, "vpn_domain"):
+            hb.validate_filename("sub.corp.example.net-status.json", vpn_domains=("corp.example.net",))
+
+        # IPv6 URL credentials and truncated URL credentials must sanitize without self-DoS.
+        ipv6_url = "https://devuser:" + "pass1234" + "@[fd7a:" + "115c:a1e0::1]/repo"
+        trunc_url = "https://devuser:" + "pass1234" + "@"
+        for sample in (ipv6_url, trunc_url):
+            cleaned = hb.sanitize_text(sample, max_len=200)
+            self.assertNotIn("devuser", cleaned)
+            self.assertNotIn("pass1234", cleaned)
+            hb.assert_payload_sanitized(json.dumps({"u": cleaned}))
+
+        # Quoted JSON/dict secret keys must be scrubbed and blocked.
+        json_secret = '{"' + "api_key" + '": "supersecretvalue123"}'
+        cleaned_json = hb.sanitize_text(json_secret, max_len=200)
+        self.assertNotIn("supersecretvalue123", cleaned_json)
+        hb.assert_payload_sanitized(json.dumps({"s": cleaned_json}))
+        with self.assertRaisesRegex(ValueError, "secret_assignment"):
+            hb.assert_payload_sanitized(json_secret)
+
+        # Compressed global IPv6 with >1 trailing group and trailing :: scrubbed; C++ token kept.
+        for addr in ("2001:db8::1:2", "2001:db8::"):
+            c = hb.sanitize_text(f"addr {addr}", max_len=120)
+            self.assertNotIn("2001:db8", c)
+            hb.assert_payload_sanitized(json.dumps({"a": c}))
+        self.assertEqual(hb.sanitize_text("std::fade ok", max_len=120), "std::fade ok")
+
+    def test_publish_and_read_gist_mocked_and_error_redaction(self):
+        gid = "0123456789abcdef0123456789abcdef"
+        payload = {"schema_version": 1, "host_label": "h1", "sessions": []}
+        with mock.patch.object(hb, "_find_binary", return_value="/usr/bin/gh"):
+            with mock.patch.object(hb, "_run_cmd", return_value=(0, "", "")) as run_mock:
+                hb.publish_to_gist(gid, "h1-status.json", payload)
+                args, kwargs = run_mock.call_args
+                self.assertEqual(args[0][:4], ["/usr/bin/gh", "api", "-X", "PATCH"])
+                sent = json.loads(kwargs["stdin_text"])
+                self.assertIn("h1-status.json", sent["files"])
+
+            with mock.patch.object(hb, "_run_cmd", return_value=(1, "", f"failed for /gists/{gid}")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    hb.publish_to_gist(gid, "h1-status.json", payload)
+                self.assertNotIn(gid, str(ctx.exception))
+
+            gist_resp = json.dumps({"files": {"h1-status.json": {"content": json.dumps(payload)}}})
+            with mock.patch.object(hb, "_run_cmd", return_value=(0, gist_resp, "")):
+                self.assertEqual(hb.read_from_gist(gid, "h1-status.json"), payload)
+            with mock.patch.object(hb, "_run_cmd", return_value=(0, gist_resp, "")):
+                with self.assertRaises(KeyError):
+                    hb.read_from_gist(gid, "other.json")
+
+    def test_collect_heartbeat_schema_end_to_end(self):
+        with mock.patch.object(hb, "collect_tmux_sessions", return_value=("ok", [])):
+            with mock.patch.object(hb, "detect_vpn_likely_active", return_value=False):
+                payload = hb.collect_heartbeat("h1", report_roots=[], queue_dirs={})
+        self.assertEqual(payload["schema_version"], hb.SCHEMA_VERSION)
+        self.assertEqual(payload["host_label"], "h1")
+        self.assertEqual(payload["tmux_status"], "ok")
+        hb.assert_payload_sanitized(json.dumps(payload))
 
 
 if __name__ == "__main__":

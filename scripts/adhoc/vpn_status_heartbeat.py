@@ -75,7 +75,7 @@ AUTH_HEADER_RE = re.compile(
 )
 SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
-    r"password|passwd|secret|token)\s*[:=]\s*['\"]?[A-Za-z0-9_+/=.-]{8,}['\"]?"
+    r"password|passwd|secret|token)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9_+/=.-]{8,}['\"]?"
 )
 URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
 EMAIL_OR_USERHOST_RE = re.compile(
@@ -94,12 +94,12 @@ IPV4_RE = re.compile(
     r"(?<!\d)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\d)"
 )
 IPV6_RE = re.compile(
-    r"(?i)(?<![0-9a-f:])(?:"
+    r"(?i)(?<![0-9a-z:])(?:"
     r"(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|"
-    r"(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|"
+    r"(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|"
     r"(?:fd[0-9a-f]{2}|fc[0-9a-f]{2}|fe80):[0-9a-f:]{2,}|"
-    r"::(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4}"
-    r")(?![0-9a-f:])"
+    r"::(?:[0-9a-f]{1,4}:){1,5}[0-9a-f]{1,4}"
+    r")(?![0-9a-z:])"
 )
 ANSI_RE = re.compile(
     r"\x1b(?:\[[0-9:;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
@@ -121,7 +121,13 @@ def _domain_regexes(vpn_domains: tuple[str, ...]) -> list[re.Pattern[str]]:
     for domain in vpn_domains:
         token = (domain or "").strip()
         if token:
-            out.append(re.compile(r"(?i)(?<![A-Za-z0-9.-])" + re.escape(token) + r"(?![A-Za-z0-9.-])"))
+            out.append(
+                re.compile(
+                    r"(?i)(?<![A-Za-z0-9-])(?:[A-Za-z0-9-]+\.)*"
+                    + re.escape(token)
+                    + r"(?![A-Za-z0-9])"
+                )
+            )
     return out
 
 
@@ -136,7 +142,7 @@ def sanitize_text(
     for literal in redact_literals:
         if literal:
             cleaned = cleaned.replace(literal, "[REDACTED]")
-    cleaned = URL_USERINFO_RE.sub(r"\1[REDACTED_CREDS]@", cleaned)
+    cleaned = URL_USERINFO_RE.sub(r"\1[REDACTED_CREDS]-at-", cleaned)
     for pattern, repl in (
         (PRIVATE_KEY_RE, "[REDACTED_KEY]"),
         (CREDENTIAL_TOKEN_RE, "[REDACTED_TOKEN]"),
