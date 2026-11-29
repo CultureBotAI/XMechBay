@@ -49,6 +49,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 MIN_INTERVAL_SECONDS = 30
+DEFAULT_MAX_LOG_BYTES = 256 * 1024
 DEFAULT_CONFIG_PATH = Path("~/.config/xmechbay-heartbeat.json")
 DEFAULT_LOG_PATH = Path("~/agent-work/XMechBay/.temp/vpn-status-heartbeat.log")
 DEFAULT_PLIST_PATH = Path("~/Library/LaunchAgents/com.xmechbay.vpn-status-heartbeat.plist")
@@ -75,7 +76,7 @@ AUTH_HEADER_RE = re.compile(
 )
 SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
-    r"password|passwd|secret|token)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9_+/=.-]{8,}['\"]?"
+    r"password|passwd|secret|token)(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?[A-Za-z0-9_+/=.-]{8,}(?:\\?['\"])?"
 )
 URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
 EMAIL_OR_USERHOST_RE = re.compile(
@@ -241,7 +242,7 @@ def classify_pane_screen(screen: str, vpn_domains: tuple[str, ...] = ()) -> tupl
                 worked_match = m
                 break
         elapsed = sanitize_text(worked_match.group(1), max_len=32, vpn_domains=vpn_domains) if worked_match else None
-        return "Idle", elapsed, _pick_milestone(non_empty, vpn_domains=vpn_domains)
+        return "idle", elapsed, _pick_milestone(non_empty, vpn_domains=vpn_domains)
 
     return "Unknown", None, _pick_milestone(non_empty, vpn_domains=vpn_domains)
 
@@ -487,6 +488,31 @@ def collect_heartbeat(
     }
 
 
+def trim_log_file(log_path: Path, max_bytes: int = DEFAULT_MAX_LOG_BYTES) -> None:
+    """Keep the LaunchAgent log bounded by retaining its trailing half when over max_bytes."""
+    if max_bytes <= 0:
+        return
+    try:
+        resolved = log_path.expanduser().resolve()
+        if not resolved.is_file() or not stat.S_ISREG(resolved.stat().st_mode):
+            return
+        size = resolved.stat().st_size
+        if size <= max_bytes:
+            return
+        keep = max(1024, max_bytes // 2)
+        with resolved.open("rb") as fh:
+            fh.seek(max(0, size - keep))
+            tail = fh.read()
+        nl = tail.find(b"\n")
+        if nl != -1 and nl + 1 < len(tail):
+            tail = tail[nl + 1 :]
+        with resolved.open("wb") as fh:
+            fh.write(tail)
+        os.chmod(resolved, 0o600)
+    except OSError:
+        return
+
+
 def _validate_config(data: dict) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Heartbeat config must be a JSON object")
@@ -512,6 +538,10 @@ def _validate_config(data: dict) -> dict:
         iv = data["interval_seconds"]
         if isinstance(iv, bool) or not isinstance(iv, int) or iv < MIN_INTERVAL_SECONDS:
             raise ValueError(f"Config field 'interval_seconds' must be an integer >= {MIN_INTERVAL_SECONDS}")
+    if "max_log_bytes" in data:
+        ml = data["max_log_bytes"]
+        if isinstance(ml, bool) or not isinstance(ml, int) or ml < 4096:
+            raise ValueError("Config field 'max_log_bytes' must be an integer >= 4096")
     return data
 
 
@@ -749,6 +779,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not gist_id:
         raise SystemExit("ERROR: --gist-id or config gist_id is required for --publish")
+    log_path = Path(cfg.get("log_path", str(DEFAULT_LOG_PATH))).expanduser()
+    max_log_bytes = cfg.get("max_log_bytes", DEFAULT_MAX_LOG_BYTES)
+    trim_log_file(log_path, max_bytes=max_log_bytes)
     publish_to_gist(gist_id, filename, payload, vpn_domains=vpn_domains)
     print(
         f"Published sanitized heartbeat for {payload['host_label']} "

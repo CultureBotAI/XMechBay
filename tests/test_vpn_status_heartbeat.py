@@ -142,7 +142,7 @@ class VpnStatusHeartbeatTests(unittest.TestCase):
             "› Ask Codex to do anything\n"
         )
         state, elapsed, milestone = hb.classify_pane_screen(idle_screen)
-        self.assertEqual(state, "Idle")
+        self.assertEqual(state, "idle")
         self.assertEqual(elapsed, "04m 10s")
         self.assertEqual(milestone, "Completed and stopped.")
 
@@ -284,13 +284,15 @@ class VpnStatusHeartbeatTests(unittest.TestCase):
             self.assertNotIn("pass1234", cleaned)
             hb.assert_payload_sanitized(json.dumps({"u": cleaned}))
 
-        # Quoted JSON/dict secret keys must be scrubbed and blocked.
+        # Quoted JSON/dict secret keys (both raw and JSON-escaped) must be scrubbed and blocked.
         json_secret = '{"' + "api_key" + '": "supersecretvalue123"}'
         cleaned_json = hb.sanitize_text(json_secret, max_len=200)
         self.assertNotIn("supersecretvalue123", cleaned_json)
         hb.assert_payload_sanitized(json.dumps({"s": cleaned_json}))
         with self.assertRaisesRegex(ValueError, "secret_assignment"):
             hb.assert_payload_sanitized(json_secret)
+        with self.assertRaisesRegex(ValueError, "secret_assignment"):
+            hb.assert_payload_sanitized(json.dumps({"nested": json_secret}))
 
         # Compressed global IPv6 with >1 trailing group and trailing :: scrubbed; C++ token kept.
         for addr in ("2001:db8::1:2", "2001:db8::"):
@@ -298,6 +300,15 @@ class VpnStatusHeartbeatTests(unittest.TestCase):
             self.assertNotIn("2001:db8", c)
             hb.assert_payload_sanitized(json.dumps({"a": c}))
         self.assertEqual(hb.sanitize_text("std::fade ok", max_len=120), "std::fade ok")
+
+    def test_trim_log_file_caps_oversized_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "hb.log"
+            log.write_text(("line-entry-0123456789\n") * 400, encoding="utf-8")
+            self.assertGreater(log.stat().st_size, 4096)
+            hb.trim_log_file(log, max_bytes=4096)
+            self.assertLessEqual(log.stat().st_size, 4096)
+            self.assertGreater(log.stat().st_size, 0)
 
     def test_publish_and_read_gist_mocked_and_error_redaction(self):
         gid = "0123456789abcdef0123456789abcdef"
