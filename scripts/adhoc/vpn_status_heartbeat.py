@@ -63,6 +63,7 @@ DEFAULT_QUEUE_DIRS = {
 
 GIST_ID_RE = re.compile(r"^[0-9a-f]{20,64}$")
 FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+TMUX_SESSION_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
 
 CREDENTIAL_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -301,8 +302,9 @@ def _run_cmd(args: list[str], timeout: int = 15, stdin_text: str | None = None) 
 def collect_tmux_sessions(
     session_prefix: str = "claw-",
     vpn_domains: tuple[str, ...] = (),
+    extra_sessions: set[str] | None = None,
 ) -> tuple[str, list[dict]]:
-    """Read local tmux visible panes matching session_prefix without exposing paths."""
+    """Read local tmux visible panes matching session_prefix or extra_sessions."""
     tmux_bin = _find_binary("tmux")
     if not tmux_bin:
         return "unavailable", []
@@ -322,13 +324,14 @@ def collect_tmux_sessions(
         return "error", []
     if not out.strip():
         return "ok", []
+    allowed_extra = set(extra_sessions or ())
     sessions = []
     for row in out.splitlines():
         parts = row.split("\t")
         if len(parts) != 4:
             continue
         sess, win, pane_id, cmd = parts
-        if session_prefix and not sess.startswith(session_prefix):
+        if session_prefix and not sess.startswith(session_prefix) and sess not in allowed_extra:
             continue
         # Capture visible pane only (no deep scrollback) so stale lines cannot mask live state.
         cap_rc, screen, _ = _run_cmd([tmux_bin, "-u", "capture-pane", "-p", "-t", pane_id])
@@ -371,14 +374,24 @@ def detect_vpn_likely_active(vpn_domains: tuple[str, ...] = ()) -> bool | None:
 
 
 def collect_recent_reports(
-    report_roots: list[str],
+    report_roots: list[str] | dict[str, str],
     limit: int = 12,
     vpn_domains: tuple[str, ...] = (),
 ) -> list[dict]:
-    """Scan fleet-ops report directories and emit relative run markers only."""
+    """Scan fleet-ops report directories and emit relative run markers only.
+
+    Accepts either a list of root paths (`<root>/<claw>/<run>/` or flat
+    `<root>/<run>/`) or a mapping `{explicit_claw_key: path}` so flat report
+    roots bind cleanly to their canonical claw key without reading parent dirs.
+    """
     found: list[tuple[float, dict]] = []
     markers = ("brief.md", "report.md", "summary.json", "canary.json")
-    for raw_root in report_roots:
+    root_items: list[tuple[str | None, str]] = (
+        [(k, v) for k, v in report_roots.items()]
+        if isinstance(report_roots, dict)
+        else [(None, r) for r in report_roots]
+    )
+    for explicit_claw, raw_root in root_items:
         root = Path(raw_root).expanduser()
         try:
             if not root.is_dir():
@@ -392,8 +405,9 @@ def collect_recent_reports(
                     continue
                 candidates = []
                 if any((child / m).is_file() for m in markers):
-                    # Use root.name (never root.parent.name, which can be the OS username).
-                    candidates.append((root.name, child.name, child))
+                    # Use explicit claw key if mapped, else root.name (never root.parent.name).
+                    label = explicit_claw if explicit_claw else root.name
+                    candidates.append((label, child.name, child))
                 else:
                     for run_dir in child.iterdir():
                         if run_dir.is_dir() and any((run_dir / m).is_file() for m in markers):
@@ -419,6 +433,59 @@ def collect_recent_reports(
                     continue
     found.sort(key=lambda pair: pair[0], reverse=True)
     return [item for _, item in found[:limit]]
+
+
+def reconcile_reports_with_sessions(
+    sessions: list[dict],
+    recent_reports: list[dict],
+    claw_sessions: dict[str, str] | None = None,
+    vpn_domains: tuple[str, ...] = (),
+) -> tuple[list[dict], list[dict], list[str], list[str]]:
+    """Bind sessions and reports via explicit claw_sessions map and flag hidden/missing runs."""
+    clean_map: dict[str, str] = {}
+    for claw_key, sess_name in (claw_sessions or {}).items():
+        ck = sanitize_text(str(claw_key), max_len=40, vpn_domains=vpn_domains)
+        sn = sanitize_text(str(sess_name), max_len=48, vpn_domains=vpn_domains)
+        if ck and sn:
+            clean_map[ck] = sn
+    session_to_claws: dict[str, list[str]] = {}
+    for ck, sn in sorted(clean_map.items()):
+        session_to_claws.setdefault(sn, []).append(ck)
+
+    visible_by_session: dict[str, str] = {}
+    annotated_sessions: list[dict] = []
+    for sess in sessions:
+        row = dict(sess)
+        sname = row.get("session", "")
+        wname = row.get("window", "")
+        display = f"{sname}:{wname}" if wname else sname
+        visible_by_session.setdefault(sname, display)
+        mapped = session_to_claws.get(sname) or []
+        row["claw"] = mapped[0] if len(mapped) == 1 else (",".join(mapped) if mapped else None)
+        annotated_sessions.append(row)
+
+    missing_sessions = [
+        f"{ck}->{sn}"
+        for ck, sn in sorted(clean_map.items())
+        if sn not in visible_by_session
+    ]
+
+    annotated_reports: list[dict] = []
+    unmapped_reports: list[str] = []
+    for rep in recent_reports:
+        row = dict(rep)
+        claw_name = row.get("claw", "")
+        target_session = clean_map.get(claw_name)
+        if not target_session and claw_name in visible_by_session:
+            target_session = claw_name
+        mapped_display = visible_by_session.get(target_session) if target_session else None
+        row["mapped_session"] = mapped_display
+        row["session_visible"] = mapped_display is not None
+        if not row["session_visible"]:
+            unmapped_reports.append(f"{claw_name}/{row.get('run', '')}")
+        annotated_reports.append(row)
+
+    return annotated_sessions, annotated_reports, unmapped_reports, missing_sessions
 
 
 def collect_queue_counts(
@@ -451,9 +518,10 @@ def collect_queue_counts(
 def collect_heartbeat(
     host_label: str,
     session_prefix: str = "claw-",
-    report_roots: list[str] | None = None,
+    report_roots: list[str] | dict[str, str] | None = None,
     queue_dirs: dict[str, str] | None = None,
     vpn_domains: tuple[str, ...] = (),
+    claw_sessions: dict[str, str] | None = None,
 ) -> dict:
     """Build the complete, allowlisted, sanitized heartbeat payload."""
     try:
@@ -465,8 +533,21 @@ def collect_heartbeat(
         load_1m: float | None = round(os.getloadavg()[0], 2)
     except (AttributeError, OSError):
         load_1m = None
-    tmux_status, sessions = collect_tmux_sessions(
-        session_prefix=session_prefix, vpn_domains=vpn_domains
+    extra_sessions = {str(v) for v in (claw_sessions or {}).values() if isinstance(v, str) and v}
+    tmux_status, raw_sessions = collect_tmux_sessions(
+        session_prefix=session_prefix,
+        vpn_domains=vpn_domains,
+        extra_sessions=extra_sessions or None,
+    )
+    raw_reports = collect_recent_reports(
+        report_roots if report_roots is not None else list(DEFAULT_REPORT_ROOTS),
+        vpn_domains=vpn_domains,
+    )
+    sessions, recent_reports, unmapped_reports, missing_sessions = reconcile_reports_with_sessions(
+        raw_sessions,
+        raw_reports,
+        claw_sessions=claw_sessions,
+        vpn_domains=vpn_domains,
     )
     return {
         "schema_version": SCHEMA_VERSION,
@@ -477,10 +558,10 @@ def collect_heartbeat(
         "load_avg_1m": load_1m,
         "tmux_status": tmux_status,
         "sessions": sessions,
-        "recent_reports": collect_recent_reports(
-            report_roots if report_roots is not None else list(DEFAULT_REPORT_ROOTS),
-            vpn_domains=vpn_domains,
-        ),
+        "recent_reports": recent_reports,
+        "unmapped_reports": unmapped_reports,
+        "hidden_report_count": len(unmapped_reports),
+        "missing_sessions": missing_sessions,
         "queues": collect_queue_counts(
             queue_dirs if queue_dirs is not None else dict(DEFAULT_QUEUE_DIRS),
             vpn_domains=vpn_domains,
@@ -521,8 +602,25 @@ def _validate_config(data: dict) -> dict:
             raise ValueError(f"Config field {key!r} must be a string")
     if "report_roots" in data:
         rr = data["report_roots"]
-        if not isinstance(rr, list) or not all(isinstance(x, str) and x.strip() for x in rr):
-            raise ValueError("Config field 'report_roots' must be a list of non-empty strings")
+        valid_list = isinstance(rr, list) and all(isinstance(x, str) and x.strip() for x in rr)
+        valid_dict = isinstance(rr, dict) and all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            for k, v in rr.items()
+        )
+        if not (valid_list or valid_dict):
+            raise ValueError(
+                "Config field 'report_roots' must be a list of non-empty strings or a {claw: path} mapping"
+            )
+    if "claw_sessions" in data:
+        cs = data["claw_sessions"]
+        if not isinstance(cs, dict) or not all(
+            isinstance(k, str) and k.strip() and k == k.strip()
+            and isinstance(v, str) and TMUX_SESSION_RE.fullmatch(v)
+            for k, v in cs.items()
+        ):
+            raise ValueError(
+                "Config field 'claw_sessions' must map non-empty claw names to valid tmux session names"
+            )
     if "vpn_domains" in data:
         vd = data["vpn_domains"]
         if not isinstance(vd, list) or not all(isinstance(x, str) and x.strip() for x in vd):
@@ -628,9 +726,10 @@ def format_read_report(payload: dict) -> str:
     ]
     for sess in payload.get("sessions") or []:
         el = f" ({sess['elapsed']})" if sess.get("elapsed") else ""
+        claw_tag = f", claw={sess['claw']}" if sess.get("claw") else ""
         ms = f" — {sess['last_milestone']}" if sess.get("last_milestone") else ""
         lines.append(
-            f"  - {sess['session']}:{sess['window']} ({sess['pane_id']}, {sess['command']}): "
+            f"  - {sess['session']}:{sess['window']} ({sess['pane_id']}, {sess['command']}{claw_tag}): "
             f"{sess['state']}{el}{ms}"
         )
     if not payload.get("sessions"):
@@ -639,7 +738,7 @@ def format_read_report(payload: dict) -> str:
     if reports:
         lines.append("")
         lines.append("Recent reports:")
-        for rep in reports[:8]:
+        for rep in reports[:12]:
             flags = []
             if rep.get("has_canary_json"):
                 flags.append("canary")
@@ -648,7 +747,19 @@ def format_read_report(payload: dict) -> str:
             if rep.get("has_summary_json"):
                 flags.append("summary")
             flag_str = ",".join(flags) if flags else "brief-only"
-            lines.append(f"  - {rep['claw']}/{rep['run']} [{flag_str}] @ {rep['updated_at_utc']}")
+            if "session_visible" in rep:
+                sess_note = f" -> {rep['mapped_session']}" if rep.get("session_visible") else " -> UNMAPPED (no visible session)"
+            else:
+                sess_note = ""
+            lines.append(f"  - {rep['claw']}/{rep['run']} [{flag_str}]{sess_note} @ {rep['updated_at_utc']}")
+    unmapped = payload.get("unmapped_reports") or []
+    if unmapped:
+        lines.append("")
+        lines.append(f"WARNING: {len(unmapped)} unmapped/hidden report(s) have no visible session: {', '.join(unmapped)}")
+    missing = payload.get("missing_sessions") or []
+    if missing:
+        lines.append("")
+        lines.append(f"WARNING: {len(missing)} configured claw session(s) not visible in tmux: {', '.join(missing)}")
     queues = payload.get("queues") or {}
     if queues:
         q_str = ", ".join(f"{k}={v}" for k, v in sorted(queues.items()))
@@ -725,6 +836,7 @@ def main(argv: list[str] | None = None) -> int:
     report_roots = cfg.get("report_roots")
     queue_dirs = cfg.get("queue_dirs")
     vpn_domains = tuple(cfg.get("vpn_domains") or ())
+    claw_sessions = cfg.get("claw_sessions")
 
     if args.print_launchagent or args.install_launchagent:
         log_path = Path(cfg.get("log_path", str(DEFAULT_LOG_PATH))).expanduser()
@@ -765,6 +877,7 @@ def main(argv: list[str] | None = None) -> int:
         report_roots=report_roots,
         queue_dirs=queue_dirs,
         vpn_domains=vpn_domains,
+        claw_sessions=claw_sessions,
     )
     serialized = json.dumps(payload, indent=2) + "\n"
     assert_payload_sanitized(
