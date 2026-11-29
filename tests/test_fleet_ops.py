@@ -1837,6 +1837,237 @@ class IssueBacklogDiscoveryAndMergeAuthorityTests(unittest.TestCase):
         self.assertIsNotNone(chosen_ok)
         self.assertEqual(chosen_ok["target"], "%4")
 
+    def test_claw_session_report_reconciliation_and_duplicate_binding_warnings(self):
+        cfg = config(
+            claws={
+                "worker-eco": {
+                    "host": "laptop-b",
+                    "repo": "sample-claw",
+                    "tmux_session": "claw-discovery",
+                    "brief_dir": "~/agent-work/claw/fleet-ops/worker-eco",
+                    "mechs": ["*"],
+                },
+                "worker-ptm": {
+                    "host": "laptop-b",
+                    "repo": "sample-claw",
+                    "target_hint": "claw-ptm:primary",
+                    "brief_dir": "~/agent-work/ptm/reports/",
+                    "mechs": ["*"],
+                },
+                "other-host-claw": {
+                    "host": "laptop-a",
+                    "repo": "sample-claw",
+                    "tmux_session": "claw-fleet",
+                    "brief_dir": "~/agent-work/claw/fleet-ops/other-host-claw",
+                    "mechs": ["*"],
+                },
+            },
+            mech_owner={},
+        )
+        self.assertEqual(
+            OPS.claw_session_map(cfg, host="laptop-b"),
+            {"worker-eco": "claw-discovery", "worker-ptm": "claw-ptm"},
+        )
+        self.assertEqual(
+            OPS.claw_report_roots(cfg, host="laptop-b"),
+            {
+                "worker-eco": "~/agent-work/claw/fleet-ops/worker-eco",
+                "worker-ptm": "~/agent-work/ptm/reports",
+            },
+        )
+        self.assertEqual(OPS.config_findings(cfg), [])
+
+        sessions = [
+            session("laptop-b", "claw", "sample-claw", "idle", target="%4", tmux="claw-discovery", window="primary"),
+            dict(
+                session("laptop-b", "claw", "sample-claw", "idle", target="alt:%9", tmux="claw-ptm", window="primary"),
+                tmux_socket="alt_server",
+            ),
+            session("laptop-b", "claw", "sample-claw", "idle", target="%8", tmux="claw-stale", window="primary", stale_cached=True),
+        ]
+        observed = [
+            {"claw": "worker-eco", "run": "20261129T0700Z", "has_report_md": True, "has_summary_json": True},
+            {"claw": "worker-ptm", "run": "20261129T0600Z", "has_report_md": True, "has_summary_json": False},
+            {"claw": "claw-stale", "run": "20261129T0500Z", "has_report_md": True, "has_summary_json": False},
+            {"claw": "mystery-worker", "run": "20261129T0700Z", "has_report_md": True, "has_summary_json": True},
+        ]
+        rows, findings = OPS.reconcile_claw_reports(cfg, sessions, observed, host="laptop-b")
+        by_run = {(r["observed_claw"], r["run"]): r for r in rows}
+        self.assertTrue(by_run[("worker-eco", "20261129T0700Z")]["session_visible"])
+        self.assertEqual(by_run[("worker-eco", "20261129T0700Z")]["visible_session"], "claw-discovery:primary")
+        # Non-default socket, stale cached session, and unmapped claw are all flagged as hidden/unmapped.
+        self.assertFalse(by_run[("worker-ptm", "20261129T0600Z")]["session_visible"])
+        self.assertFalse(by_run[("claw-stale", "20261129T0500Z")]["session_visible"])
+        self.assertFalse(by_run[("mystery-worker", "20261129T0700Z")]["session_visible"])
+        titles = [f["title"] for f in findings]
+        self.assertEqual(len(findings), 3)
+        self.assertIn("hidden/unmapped claw report mystery-worker/20261129T0700Z has no visible session", titles)
+        self.assertIn("hidden/unmapped claw report worker-ptm/20261129T0600Z has no visible session", titles)
+        self.assertIn("hidden/unmapped claw report claw-stale/20261129T0500Z has no visible session", titles)
+
+        # Duplicate tmux_session or brief_dir on the same host triggers config_findings warnings.
+        dup_cfg = config(
+            claws={
+                "claw-one": {
+                    "host": "laptop-b",
+                    "tmux_session": "claw-shared",
+                    "brief_dir": "~/agent-work/claw/fleet-ops/shared/",
+                    "mechs": ["*"],
+                },
+                "claw-two": {
+                    "host": "laptop-b",
+                    "tmux_session": "claw-shared",
+                    "brief_dir": "~/agent-work/claw/fleet-ops/shared",
+                    "mechs": ["*"],
+                },
+            }
+        )
+        dup_titles = [f["title"] for f in OPS.config_findings(dup_cfg)]
+        self.assertTrue(any("assigns tmux_session 'claw-shared' to multiple claws" in t for t in dup_titles), dup_titles)
+        self.assertTrue(any("assigns brief_dir '~/agent-work/claw/fleet-ops/shared' to multiple claws" in t for t in dup_titles), dup_titles)
+
+        # End-to-end observe --heartbeat-json includes Claw reports table and hidden-report warning in REPORT.md.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "fleet-ops.json"
+            cfg_path.write_text(json.dumps({
+                "schema_version": 1,
+                "claws": {
+                    "worker-eco": {
+                        "host": "laptop-b",
+                        "repo": "sample-claw",
+                        "tmux_session": "claw-discovery",
+                        "brief_dir": "~/agent-work/claw/fleet-ops/worker-eco",
+                        "mechs": ["*"],
+                    },
+                },
+            }))
+            status_path = tmp_path / "status.json"
+            status_path.write_text(json.dumps({"hosts": [{"key": "laptop-b", "reachable": True, "errors": []}], "sessions": []}))
+            hb_path = tmp_path / "hb.json"
+            hb_path.write_text(json.dumps({
+                "host_label": "laptop-b",
+                "sessions": [{"session": "claw-discovery", "window": "primary", "pane_id": "%4", "state": "idle"}],
+                "recent_reports": [
+                    {"claw": "worker-eco", "run": "20261129T0700Z", "has_canary_json": True, "has_report_md": True, "has_summary_json": True},
+                    {"claw": "orphan-worker", "run": "20261129T0700Z", "has_report_md": True, "has_summary_json": False},
+                ],
+            }))
+            out_dir = tmp_path / "run-hb"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = OPS.main([
+                    "--config", str(cfg_path), "observe",
+                    "--status-json", str(status_path),
+                    "--resources-json", str(EXAMPLES / "fleet-ops-resources.json"),
+                    "--no-issues",
+                    "--heartbeat-json", str(hb_path),
+                    "--out", str(out_dir),
+                ])
+            self.assertEqual(rc, 0)
+            rep_md = (out_dir / "REPORT.md").read_text()
+            self.assertIn("## Claw reports & session bindings", rep_md)
+            self.assertIn("| laptop-b | worker-eco | 20261129T0700Z | claw-discovery:primary | yes | canary,report,summary |", rep_md)
+            self.assertIn("| laptop-b | orphan-worker | 20261129T0700Z | unmapped | NO (hidden) | report |", rep_md)
+            self.assertIn("hidden/unmapped claw report orphan-worker/20261129T0700Z has no visible session", rep_md)
+
+    def test_reconcile_adversarial_cross_host_dedupe_basenames_and_missing_sessions(self):
+        cfg = config(
+            claws={
+                "worker-eco": {
+                    "host": "laptop-b",
+                    "tmux_session": "claw-discovery",
+                    "brief_dir": "~/repo-a/runs",
+                    "mechs": ["*"],
+                },
+                "worker-alt": {
+                    "host": "laptop-b",
+                    "target_hint": "claw-alt:primary",
+                    "brief_dir": "~/repo-b/runs",
+                    "mechs": ["*"],
+                },
+                "other-host": {
+                    "host": "laptop-a",
+                    "tmux_session": "claw-discovery",
+                    "brief_dir": "~/repo-c/other",
+                    "mechs": ["*"],
+                },
+            },
+            mech_owner={},
+        )
+        # 1. Unknown heartbeat host_label must NOT borrow laptop-a's claw-discovery session or re-attribute host,
+        # and must surface missing_sessions + non-ok tmux_status even with empty recent_reports.
+        payload = {
+            "sessions": [
+                session("laptop-a", "claw", "sample-claw", "idle", target="%1", tmux="claw-discovery", window="primary"),
+                # Hostless session row must never match a specific host.
+                {"role": "claw", "tmux_session": "claw-discovery", "tmux_window": "primary", "status": "idle"},
+            ],
+            "heartbeats": [
+                {
+                    "host_label": "vpn-alias",
+                    "tmux_status": "not_running",
+                    "sessions": [],
+                    "recent_reports": [{"claw": "worker-eco", "run": "20261129T0700Z", "has_report_md": True}],
+                    "missing_sessions": ["worker-eco->claw-discovery"],
+                },
+                # Duplicate heartbeat must not emit duplicate rows or duplicate findings.
+                {
+                    "host_label": "vpn-alias",
+                    "tmux_status": "not_running",
+                    "sessions": [],
+                    "recent_reports": [{"claw": "worker-eco", "run": "20261129T0700Z", "has_report_md": True}],
+                    "missing_sessions": ["worker-eco->claw-discovery"],
+                },
+                # Empty recent_reports heartbeat still surfaces missing_sessions and tmux_status.
+                {
+                    "host_label": "vpn-empty",
+                    "tmux_status": "error",
+                    "sessions": [],
+                    "recent_reports": [],
+                    "missing_sessions": ["worker-alt->claw-alt"],
+                },
+            ],
+            # Ambiguous basename "runs" shared by worker-eco and worker-alt must NOT misattribute to worker-eco.
+            "claw_reports": [
+                {"host": "laptop-b", "claw": "runs", "run": "20261129T0800Z", "has_report_md": True},
+            ],
+        }
+        rows, finds = OPS.reconcile_payload_reports(payload, cfg)
+        by_obs = {(r["host"], r["observed_claw"], r["run"]): r for r in rows}
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(by_obs[("vpn-alias", "worker-eco", "20261129T0700Z")]["session_visible"])
+        self.assertFalse(by_obs[("laptop-b", "runs", "20261129T0800Z")]["session_visible"])
+        titles = [f["title"] for f in finds]
+        self.assertEqual(titles.count("hidden/unmapped claw report worker-eco/20261129T0700Z has no visible session"), 1)
+        self.assertIn("hidden/unmapped claw report runs/20261129T0800Z has no visible session", titles)
+        self.assertIn("configured claw session missing in heartbeat: worker-eco->claw-discovery", titles)
+        self.assertIn("configured claw session missing in heartbeat: worker-alt->claw-alt", titles)
+        self.assertIn("heartbeat tmux status on vpn-alias is not_running", titles)
+        self.assertIn("heartbeat tmux status on vpn-empty is error", titles)
+
+        # 2. config_findings catches target_hint tmux collision, normalized brief_dir collision, and bad brief_dir type.
+        bad_cfg = config(
+            claws={
+                "c1": {"host": "laptop-b", "tmux_session": "claw-dup", "brief_dir": "~/a//b/", "mechs": ["*"]},
+                "c2": {"host": "laptop-b", "target_hint": "claw-dup:primary", "brief_dir": "~/a/b", "mechs": ["*"]},
+                "c3": {"host": "laptop-b", "brief_dir": 123, "mechs": ["*"]},
+            },
+            mech_owner={},
+        )
+        bad_titles = [f["title"] for f in OPS.config_findings(bad_cfg)]
+        self.assertTrue(any("assigns tmux_session 'claw-dup' to multiple claws" in t for t in bad_titles), bad_titles)
+        self.assertTrue(any("assigns brief_dir '~/a/b' to multiple claws" in t for t in bad_titles), bad_titles)
+        self.assertTrue(any("claw 'c3' brief_dir must be a non-empty string" in t for t in bad_titles), bad_titles)
+
+        # 3. Markdown cells escape pipe characters safely in render_report.
+        esc_payload = {
+            "hosts": [],
+            "sessions": [],
+            "claw_reports": [{"host": "h|1", "claw": "c|a", "run": "r|1", "has_report_md": True}],
+        }
+        md = OPS.render_report("r-esc", esc_payload, {}, {}, [], cfg)
+        self.assertIn("| h\\|1 | c\\|a | r\\|1 |", md)
+
 
 if __name__ == "__main__":
     unittest.main()
