@@ -1,16 +1,16 @@
-# Shared publication store
+# Shared publication and source store
 
 Each participating Mac has a private local `~/Literature` directory. One Mac is
-the hub: it retains complete publication objects acquired on any participating
+the hub: it retains complete source objects acquired on any participating
 worker. Each worker receives the whole metadata catalog and abstract objects.
-PDFs, full text and supplements download from the hub only when requested. A
+PDFs, full text, supplements and generic source artifacts download from the hub only when requested. A
 worker's new acquisitions upload to the hub on its next successful sync.
 
 This is a local object store replicated over existing SSH access. It does not
 mount a network filesystem, synchronize a live Zotero/SQLite database, replace
 an existing reference manager, or remove original downloads and caches. It
 does not discover publications or obtain publisher credentials. Existing
-acquisition tools continue to retrieve and validate a publication before an
+acquisition tools continue to retrieve and validate source material before an
 explicit import.
 
 ## Identity and storage
@@ -37,6 +37,116 @@ reports those missing objects without treating a catalog-only cache as corrupt.
 Sync is additive. It does not propagate deletion, evict downloaded objects or
 discard conflicting versions. Further sync runs may be needed to distribute
 an acquisition to every peer.
+
+## Generic source artifacts (record schema v2)
+
+Use the same store and service for API JSON, SDF structures, TSV tables, HTML
+pages and other explicitly selected evidence files. The bytes remain unchanged;
+`kind` is `artifact`, and the MIME type distinguishes representations. Generic
+records use schema version 2 and exactly one identifier of the form
+`source:<namespace>:<opaque-key>`. The namespace is 1–64 lowercase ASCII letters,
+digits, dots, underscores or hyphens, starting with a letter or digit. The key
+is case-sensitive, 1–1024 characters, starts with a letter or digit, and permits
+ASCII letters, digits and `._~:/%+-`. Choose a stable public provider/request
+identifier with an explicit representation suffix, such as
+`source:example:Record42-json`. It names a retrieval or artifact family; it does
+not assert chemical, biological or publication identity equivalence. No aliases
+are inferred or accepted for these records.
+
+Version 2 retains the original 11 record fields and adds exactly one
+`provenance` object. `acquired_at` is the time of entry into this store. The
+actual retrieval time and source modification time are separate fields; leave
+them `null` if unknown instead of inventing historical dates. A private,
+explicitly prepared provenance file has this exact shape:
+
+```json
+{
+  "provider": "Example provider",
+  "dataset": "Synthetic source records",
+  "dataset_version": "2026.1",
+  "retrieved_at": "2026-01-02T03:04:05Z",
+  "source_modified_at": null,
+  "request": {
+    "method": "GET",
+    "parameters": {},
+    "body_sha256": null,
+    "summary": "Public record 42 in JSON representation"
+  }
+}
+```
+
+All fields are required, with empty strings allowed for unknown dataset/version
+or summary. `provider` is nonempty and at most 80 characters; dataset/version
+are at most 200 each, and summary at most 1000. Non-null source timestamps must
+be UTC `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`. The request method is `GET`, `POST` or
+`LOCAL`. The optional body digest is 64 lowercase SHA-256 hex characters; it
+records the digest of a caller-selected public request body, never the body
+itself. `LOCAL` requires empty parameters and a null body digest.
+
+Parameters are an explicitly selected public descriptor, never a captured raw
+query. Only `id`, `accession`, `query`, `format`, `page`, `offset`, `limit`,
+`version` and `dataset` are allowed, with string values of at most 1024
+characters. There are at most 16 entries (currently at most nine distinct
+allowlisted names). Source URLs remain queryless and have no credentials or
+fragment. No headers, cookies, environment values, email addresses, personal
+paths or credentials belong in these descriptors. Structural checks reject
+unknown fields and known private-looking patterns, including common encoded
+forms; these checks cannot prove arbitrary free text is public. The caller
+must select and review safe public metadata. A digest/summary may intentionally
+omit details needed to reproduce a sensitive request; do not claim full
+reproducibility when the descriptor is incomplete.
+
+Import only bytes already acquired under the applicable rights, and supply
+`--rights` explicitly. The original file remains:
+
+```bash
+/usr/bin/python3 -B "$literature_release/literature_store.py" \
+  --root "$HOME/Literature" add-artifact acquisitions/example.json \
+  --id source:example:Record42-json --media-type application/json \
+  --rights unknown --source-url https://example.invalid/record/42 \
+  --provenance-file private/example-provenance.json
+
+/usr/bin/python3 -B "$literature_release/literature_sync.py" \
+  --config "$literature_config" get \
+  --id source:example:Record42-json --kind artifact
+```
+
+`Store.import_artifact(...)` is the equivalent Python API; `Store.import_file`
+and the existing `add` CLI continue to create publication-only version 1
+records. Multiple byte versions under one source identifier are retained and
+require an explicit object SHA-256 at retrieval. Payload validation, scientific
+interpretation and licensing checks belong to the acquisition workflow. Raw
+responses and private provenance files stay outside public Git.
+
+## Reader compatibility and bounds
+
+The upgraded reader accepts both record schemas without rewriting any version
+1 record, canonical bytes or hash. Inventory envelopes remain version 1 and
+advertise `record_schema_versions: [1, 2]` separately. A missing advertisement
+means publication-only version 1. Both hub and cache validate the incoming
+catalog and peer support for the local catalog snapshot before transferring
+objects or catalog additions. Unsupported incoming record versions, or sending
+version 2 to a version 1 peer, fail with an upgrade error. Concurrent hub
+acquisitions outside that checked snapshot wait for the next sync.
+
+Upgrade every reader and each pinned peer/gate runtime path before the first
+production version 2 import. First verify existing version 1 hashes, then run
+one synthetic artifact through the actual scheduled environment, including
+metadata-only replication, on-demand retrieval, upload and exact byte checks.
+Only then import production artifacts. Old readers cannot open version 2
+catalogs. Once version 2 data exists, rollback must use a reader that still
+supports version 2; restoring an old binary/config is not a valid rollback,
+and deleting new records to make it work violates append-only preservation.
+
+Each canonical record and provenance-file input is bounded to 64 KiB. The
+complete serialized inventory/catalog transfer is bounded to 32 MiB; there is
+no catalog pagination. The configurable object maximum is at most 256 MiB.
+Run byte/time limits and minimum free space further bound transfers. Full
+catalog replication therefore has a finite capacity: a larger catalog requires
+a separately reviewed protocol extension, not a silent partial view. These
+limits do not automatically shrink or delete existing data. Local imports do
+not impose the transport object limit; an oversized local acquisition remains
+private and retained but cannot synchronize until handled by an explicit policy.
 
 ## Private configuration
 

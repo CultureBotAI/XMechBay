@@ -22,18 +22,25 @@ import stat
 import sys
 import tempfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Union
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 PathLike = Union[str, Path]
 MAX_RECORD_BYTES = 65536
-KINDS = ("abstract", "fulltext", "pdf", "supplement")
+PUBLICATION_KINDS = ("abstract", "fulltext", "pdf", "supplement")
+KINDS = PUBLICATION_KINDS + ("artifact",)
+RECORD_SCHEMA_VERSIONS = (1, 2)
 RIGHTS = ("unknown", "open-access", "licensed")
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _FIELDS = {
     "schema_version", "identifiers", "kind", "media_type", "object_sha256",
     "size_bytes", "source_url", "rights", "title", "license", "acquired_at",
 }
+_PROVENANCE_FIELDS = {"provider", "dataset", "dataset_version", "retrieved_at",
+                      "source_modified_at", "request"}
+_REQUEST_FIELDS = {"method", "parameters", "body_sha256", "summary"}
+PUBLIC_REQUEST_PARAMETERS = frozenset({"id", "accession", "query", "format", "page",
+                                       "offset", "limit", "version", "dataset"})
 
 
 class StoreError(RuntimeError):
@@ -45,6 +52,10 @@ def normalize_identifier(identifier: str) -> str:
     if not isinstance(identifier, str):
         raise StoreError("identifier must be text")
     value = identifier.strip()
+    if re.fullmatch(r"source:[a-z0-9][a-z0-9._-]{0,63}:[A-Za-z0-9][A-Za-z0-9._~:/%+-]{0,1023}", value):
+        # The key denotes a retrieval/artifact family, not a scientific entity.
+        # Preserve its case; never infer aliases to publication or entity IDs.
+        return _public_text(value, "source identifier", 1200, empty=False)
     value = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", value, flags=re.I)
     value = re.sub(r"^doi:\s*", "", value, flags=re.I)
     if re.fullmatch(r"10\.[0-9]{4,9}/[^\s\x00-\x1f\x7f]+", value):
@@ -55,7 +66,7 @@ def normalize_identifier(identifier: str) -> str:
     match = re.fullmatch(r"(?:pmcid:)?\s*PMC([0-9]+)", value, flags=re.I)
     if match and int(match[1]) > 0:
         return "pmcid:PMC" + str(int(match[1]))
-    raise StoreError("expected a DOI, pmid:<number>, or pmcid:PMC<number>")
+    raise StoreError("expected a publication identifier or source:<namespace>:<key>")
 
 
 def canonical_bytes(record: Dict[str, Any]) -> bytes:
@@ -82,12 +93,80 @@ def _text(value: Any, name: str, limit: int, empty: bool = True) -> str:
     return value
 
 
+def _public_text(value: Any, name: str, limit: int, empty: bool = True) -> str:
+    """Guard explicit public descriptors; never capture or sanitize raw requests.
+
+    These structural/known-pattern checks cannot prove arbitrary text is public.
+    Callers remain responsible for selecting only non-secret scientific metadata.
+    """
+    value = _text(value, name, limit, empty)
+    decoded = value
+    for _ in range(3):
+        if any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+            raise StoreError("control character in " + name)
+        if (re.search(r"[^\s<>@]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", decoded)
+                or re.search(r"(?i)\b(?:api[_-]?key|access[_-]?token|authorization|bearer|password|secret|cookie|mailto)\b\s*(?:[:=]\s*|\s+)\S+", decoded)):
+            raise StoreError("private-looking content in " + name)
+        for url in re.findall(r"https?://[^\s<>\"']+", decoded, flags=re.I):
+            try:
+                parts = urlsplit(url)
+                if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+                    raise StoreError("request-bearing URL in " + name)
+            except ValueError:
+                raise StoreError("invalid public descriptor URL") from None
+        decoded = unquote(decoded)
+    return value
+
+
+def _optional_utc(value: Any, name: str) -> None:
+    if value is None:
+        return
+    value = _text(value, name, 40, empty=False)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", value):
+        raise StoreError("invalid UTC retrieval/source timestamp")
+    try:
+        datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        raise StoreError("invalid UTC retrieval/source timestamp") from None
+
+
+def validate_provenance(provenance: Any) -> None:
+    if not isinstance(provenance, dict) or set(provenance) != _PROVENANCE_FIELDS:
+        raise StoreError("unexpected artifact provenance fields")
+    _public_text(provenance["provider"], "provider", 80, empty=False)
+    for field in ("dataset", "dataset_version"):
+        _public_text(provenance[field], field, 200)
+    for field in ("retrieved_at", "source_modified_at"):
+        _optional_utc(provenance[field], field)
+    request = provenance["request"]
+    if not isinstance(request, dict) or set(request) != _REQUEST_FIELDS:
+        raise StoreError("unexpected public request descriptor fields")
+    if request["method"] not in ("GET", "POST", "LOCAL"):
+        raise StoreError("invalid public request method")
+    parameters = request["parameters"]
+    if not isinstance(parameters, dict) or len(parameters) > 16:
+        raise StoreError("invalid public request parameters")
+    for name, value in parameters.items():
+        if name not in PUBLIC_REQUEST_PARAMETERS:
+            raise StoreError("public request parameter name is not allowlisted")
+        _public_text(value, "public request parameter", 1024)
+    if request["body_sha256"] is not None:
+        _digest(request["body_sha256"])
+    _public_text(request["summary"], "public request summary", 1000)
+    if request["method"] == "LOCAL" and (parameters or request["body_sha256"] is not None):
+        raise StoreError("local acquisitions have no HTTP parameters or body")
+
+
 def validate_record(record: Dict[str, Any]) -> None:
     """Validate one canonical acquisition; presence of its object is optional."""
-    if not isinstance(record, dict) or set(record) != _FIELDS:
+    if not isinstance(record, dict):
         raise StoreError("unexpected acquisition record fields")
-    if type(record["schema_version"]) is not int or record["schema_version"] != 1:
-        raise StoreError("unsupported record schema")
+    version = record.get("schema_version")
+    if type(version) is not int or version not in RECORD_SCHEMA_VERSIONS:
+        raise StoreError("unsupported record schema; upgrade this reader")
+    expected_fields = _FIELDS if version == 1 else _FIELDS | {"provenance"}
+    if set(record) != expected_fields:
+        raise StoreError("unexpected acquisition record fields")
     identifiers = record["identifiers"]
     if not isinstance(identifiers, list) or not 1 <= len(identifiers) <= 16:
         raise StoreError("expected 1 to 16 explicit identifiers")
@@ -95,7 +174,12 @@ def validate_record(record: Dict[str, Any]) -> None:
         raise StoreError("invalid identifier")
     if identifiers != sorted(set(normalize_identifier(v) for v in identifiers)):
         raise StoreError("identifiers must be normalized, sorted, and unique")
-    if record["kind"] not in KINDS or record["rights"] not in RIGHTS:
+    if version == 1 and any(value.startswith("source:") for value in identifiers):
+        raise StoreError("publication records require publication identifiers")
+    if version == 2 and (len(identifiers) != 1 or not identifiers[0].startswith("source:")):
+        raise StoreError("artifact records require one explicit source identifier")
+    allowed_kinds = PUBLICATION_KINDS if version == 1 else ("artifact",)
+    if record["kind"] not in allowed_kinds or record["rights"] not in RIGHTS:
         raise StoreError("invalid kind or rights classification")
     media = _text(record["media_type"], "media_type", 200, empty=False)
     if not re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+", media):
@@ -115,6 +199,10 @@ def validate_record(record: Dict[str, Any]) -> None:
             raise StoreError("invalid source_url") from exc
     _text(record["title"], "title", 16384)
     _text(record["license"], "license", 4096)
+    if version == 2:
+        for field, limit in (("source_url", 8192), ("title", 16384), ("license", 4096)):
+            _public_text(record[field], field, limit)
+        validate_provenance(record["provenance"])
     timestamp = _text(record["acquired_at"], "acquired_at", 40, empty=False)
     try:
         if not timestamp.endswith("Z"):
@@ -296,6 +384,31 @@ class Store:
         self.install_records([record])
         return record
 
+    def import_artifact(self, source: PathLike, identifier: str, media_type: str,
+                        source_url: str, rights: str, provenance: Dict[str, Any],
+                        title: str = "", license: str = "",
+                        acquired_at: Optional[str] = None) -> Dict[str, Any]:
+        """Import explicit generic source bytes with separately supplied provenance.
+
+        The source identifier names a retrieval/artifact family. It never creates
+        aliases asserting scientific identity equivalence. Unknown retrieval and
+        source modification times remain null; acquired_at records store entry.
+        """
+        record = {
+            "schema_version": 2, "identifiers": [normalize_identifier(identifier)],
+            "kind": "artifact", "media_type": media_type,
+            "object_sha256": "0" * 64, "size_bytes": 1,
+            "source_url": source_url, "rights": rights, "title": title, "license": license,
+            "acquired_at": acquired_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "provenance": provenance,
+        }
+        validate_record(record)
+        record = json.loads(canonical_bytes(record))
+        validate_record(record)
+        _, record["object_sha256"], record["size_bytes"] = self._copy_object(source)
+        self.install_records([record])
+        return record
+
     def install_records(self, records: Iterable[Dict[str, Any]]) -> List[str]:
         """Add validated immutable records, including catalog-only entries.
 
@@ -417,6 +530,27 @@ class Store:
         return {"records": len(records), "present_objects": present, "missing_objects": missing}
 
 
+def load_provenance(path: PathLike) -> Dict[str, Any]:
+    """Read only an explicit bounded descriptor, never a request or environment."""
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise StoreError("duplicate provenance field")
+            result[key] = value
+        return result
+    with _reader(_absolute(path)) as stream:
+        raw = stream.read(MAX_RECORD_BYTES + 1)
+    if len(raw) > MAX_RECORD_BYTES:
+        raise StoreError("artifact provenance exceeds size bound")
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_pairs)
+    except (ValueError, TypeError, UnicodeError):
+        raise StoreError("malformed artifact provenance") from None
+    validate_provenance(value)
+    return value
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
@@ -426,13 +560,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     add.add_argument("source", type=Path)
     add.add_argument("--id", dest="identifier", required=True)
     add.add_argument("--alias", action="append", default=[])
-    add.add_argument("--kind", choices=KINDS, required=True)
+    add.add_argument("--kind", choices=PUBLICATION_KINDS, required=True)
     add.add_argument("--media-type", required=True)
     add.add_argument("--source-url", default="", help="public URL, without query or credentials")
     add.add_argument("--rights", choices=RIGHTS, required=True)
     add.add_argument("--title", default="")
     add.add_argument("--license", default="")
     add.add_argument("--acquired-at")
+    artifact = commands.add_parser("add-artifact", help="import explicitly selected generic source bytes")
+    artifact.add_argument("source", type=Path)
+    artifact.add_argument("--id", dest="identifier", required=True)
+    artifact.add_argument("--media-type", required=True)
+    artifact.add_argument("--provenance-file", required=True, type=Path)
+    artifact.add_argument("--source-url", default="", help="public URL, without query or credentials")
+    artifact.add_argument("--rights", choices=RIGHTS, required=True)
+    artifact.add_argument("--title", default="")
+    artifact.add_argument("--license", default="")
+    artifact.add_argument("--acquired-at", help="store-entry timestamp; actual retrieval time is in provenance")
     listing = commands.add_parser("list", help="print the validated metadata catalog")
     listing.add_argument("--id", dest="identifier")
     listing.add_argument("--kind", choices=KINDS)
@@ -451,6 +595,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             output = store.import_file(args.source, args.identifier, args.kind, args.media_type,
                                        args.source_url, args.rights, args.title, args.license,
                                        args.alias, args.acquired_at)
+        elif args.command == "add-artifact":
+            output = store.import_artifact(args.source, args.identifier, args.media_type,
+                                           args.source_url, args.rights, load_provenance(args.provenance_file),
+                                           args.title, args.license, args.acquired_at)
         elif args.command == "list":
             output = store.records()
             identifier = normalize_identifier(args.identifier) if args.identifier else None

@@ -349,5 +349,185 @@ class LiteratureStoreTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "")
 
 
+class ArtifactStoreTests(unittest.TestCase):
+    """Generic source schema, private persistence and v1 compatibility, 2026-11-29."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.store = Store(self.base / "catalog")
+        self.source = self.base / "synthetic.json"
+        self.source.write_bytes(b'{"id":42,"name":"synthetic"}\n')
+
+    def provenance(self):
+        return {"provider": "Example provider", "dataset": "Synthetic dataset",
+                "dataset_version": "2026.1", "retrieved_at": None,
+                "source_modified_at": None,
+                "request": {"method": "GET", "parameters": {},
+                            "body_sha256": None, "summary": "Retrieve public record 42"}}
+
+    def add(self, **overrides):
+        args = dict(source=self.source, identifier="source:example:Record42-json",
+                    media_type="application/json", source_url="https://example.invalid/record/42",
+                    rights="unknown", provenance=self.provenance(), acquired_at=STAMP)
+        args.update(overrides)
+        return self.store.import_artifact(**args)
+
+    def test_artifact_canary_persists_exact_bytes_and_private_catalog(self):
+        record = self.add()
+        path = self.store.resolve("source:example:Record42-json", "artifact")
+        self.assertEqual(path.read_bytes(), self.source.read_bytes())
+        self.assertGreater(path.stat().st_size, 0)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.store.root.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(record["schema_version"], 2)
+        self.assertIsNone(record["provenance"]["retrieved_at"])
+        self.assertEqual(list(self.store.records().values()), [record])
+        self.assertEqual(self.store.verify()["missing_objects"], [])
+        self.assertNotIn(str(self.source), json.dumps(record))
+
+    def test_existing_v1_canonical_bytes_hash_and_inode_survive_artifact_import(self):
+        # This independently authored v1 fixture is deliberately serialized
+        # without canonical_bytes, so a v1 encoding change fails the test.
+        body = b"Synthetic publication abstract.\n"
+        sha = hashlib.sha256(body).hexdigest()
+        expected = ('{"acquired_at":"2026-01-02T03:04:05Z",'
+                    '"identifiers":["doi:10.1234/example"],"kind":"abstract",'
+                    '"license":"","media_type":"text/plain","object_sha256":"' + sha + '",'
+                    '"rights":"unknown","schema_version":1,"size_bytes":32,'
+                    '"source_url":"https://example.invalid/article","title":"Synthetic publication"}\n').encode()
+        source = self.base / "abstract.txt"
+        source.write_bytes(body)
+        old = self.store.import_file(source, "doi:10.1234/example", "abstract", "text/plain",
+                                     "https://example.invalid/article", "unknown",
+                                     title="Synthetic publication", acquired_at=STAMP)
+        self.assertEqual(store_module.canonical_bytes(old), expected)
+        expected_hash = hashlib.sha256(expected).hexdigest()
+        self.assertEqual(store_module.record_hash(old), expected_hash)
+        path = self.store.root / "records" / (expected_hash + ".json")
+        before = (path.read_bytes(), path.stat().st_ino)
+        self.add()
+        self.assertEqual((path.read_bytes(), path.stat().st_ino), before)
+        self.assertEqual(self.store.records()[expected_hash], old)
+
+    def test_mime_preserves_json_sdf_tsv_html_without_transforming_bytes(self):
+        for name, media_type, payload in (("json", "application/json", b'{"id":42}\n'),
+                                          ("sdf", "chemical/x-mdl-sdfile", b"Synthetic\n$$$$\n"),
+                                          ("tsv", "text/tab-separated-values", b"id\tvalue\n42\t1\n"),
+                                          ("html", "text/html", b"<p>Synthetic evidence</p>\n")):
+            with self.subTest(name=name):
+                self.source.write_bytes(payload)
+                record = self.add(identifier="source:example:Record42-" + name, media_type=media_type)
+                self.assertEqual(record["media_type"], media_type)
+                self.assertEqual(self.store.object_path(record["object_sha256"]).read_bytes(), payload)
+        self.assertEqual(len(self.store.records()), 4)
+
+    def test_source_identifiers_preserve_key_case_and_never_become_publication_aliases(self):
+        normalize = store_module.normalize_identifier
+        self.assertNotEqual(normalize("source:example:Record42"), normalize("source:example:record42"))
+        for value in ("source:EXAMPLE:42", "source:example:", "source:example:bad key"):
+            with self.subTest(value=value), self.assertRaises(StoreError):
+                normalize(value)
+        with self.assertRaises(StoreError):
+            self.add(identifier="doi:10.1234/example")
+        with self.assertRaises(StoreError):
+            self.store.import_file(self.source, "source:example:42", "abstract", "text/plain", "", "unknown")
+        with self.assertRaises(StoreError):
+            self.store.import_file(self.source, "pmid:42", "artifact", "text/plain", "", "unknown")
+        record = self.add()
+        record["identifiers"].append("source:example:alias")
+        with self.assertRaises(StoreError):
+            self.store.install_records([record])
+
+    def test_private_or_unbounded_provenance_is_rejected_before_store_creation(self):
+        bad_values = []
+        for field, value in (("provider", ""), ("dataset_version", "x" * 201),
+                             ("dataset", "contact@example.invalid"),
+                             ("dataset", "contact%40example.invalid"),
+                             ("dataset", "https://example.invalid/?key=value"),
+                             ("dataset", "api_key=synthetic-placeholder"),
+                             ("dataset", "line%0abreak")):
+            bad = self.provenance()
+            bad[field] = value
+            bad_values.append(bad)
+        for field, value in (("headers", {}), ("method", "PUT"),
+                             ("parameters", {"token": "synthetic-placeholder"}),
+                             ("parameters", {"query": "x" * 1025}),
+                             ("summary", "Bearer synthetic-placeholder"),
+                             ("summary", "https://example.invalid/#private"),
+                             ("body_sha256", "A" * 64)):
+            bad = self.provenance()
+            bad["request"][field] = value
+            bad_values.append(bad)
+        for index, bad in enumerate(bad_values):
+            with self.subTest(index=index), self.assertRaises(StoreError):
+                self.add(provenance=bad)
+            self.assertFalse(self.store.root.exists())
+
+    def test_retrieval_timestamp_and_request_descriptor_remain_explicit(self):
+        provenance = self.provenance()
+        provenance["retrieved_at"] = "2025-12-01T12:34:56.123Z"
+        provenance["source_modified_at"] = "2025-11-01T00:00:00Z"
+        provenance["request"].update(method="POST", parameters={"id": "42", "format": "json"},
+                                      body_sha256=hashlib.sha256(b"synthetic request").hexdigest())
+        record = self.add(provenance=provenance)
+        provenance["request"]["parameters"]["id"] = "different"
+        self.assertEqual(record["provenance"]["request"]["parameters"]["id"], "42")
+        self.assertEqual(record["acquired_at"], STAMP)
+        self.assertNotEqual(record["provenance"]["retrieved_at"], STAMP)
+        for value in ("2026-01-01", "2026-01-01T00:00:00+00:00", "2026-02-30T00:00:00Z"):
+            bad = self.provenance()
+            bad["retrieved_at"] = value
+            with self.subTest(value=value), self.assertRaises(StoreError):
+                self.add(provenance=bad)
+        local = self.provenance()
+        local["request"]["method"] = "LOCAL"
+        self.add(provenance=local)
+        local["request"]["parameters"] = {"id": "42"}
+        with self.assertRaises(StoreError):
+            self.add(provenance=local)
+
+    def test_artifact_revisions_require_explicit_hash_selection(self):
+        first = self.add()
+        self.source.write_bytes(b'{"id":42,"revision":2}\n')
+        second = self.add()
+        with self.assertRaisesRegex(StoreError, "multiple content versions"):
+            self.store.resolve("source:example:Record42-json", "artifact")
+        self.assertNotEqual(first["object_sha256"], second["object_sha256"])
+        self.assertEqual(self.store.resolve("source:example:Record42-json", "artifact",
+                                           second["object_sha256"]).read_bytes(), self.source.read_bytes())
+
+    def test_provenance_reader_rejects_duplicate_oversized_and_linked_inputs(self):
+        path = self.base / "provenance.json"
+        for raw in (b'{"provider":"first","provider":"second"}', b"x" * 65537, b"\xff"):
+            path.write_bytes(raw)
+            with self.assertRaises(StoreError):
+                store_module.load_provenance(path)
+        path.write_text(json.dumps(self.provenance()))
+        linked = self.base / "linked.json"
+        linked.symlink_to(path)
+        with self.assertRaises(StoreError):
+            store_module.load_provenance(linked)
+        linked.unlink()
+        os.link(path, linked)
+        with self.assertRaises(StoreError):
+            store_module.load_provenance(path)
+
+    def test_artifact_cli_requires_explicit_rights_and_persists_json(self):
+        provenance = self.base / "provenance.json"
+        provenance.write_text(json.dumps(self.provenance()))
+        argv = [sys.executable, "-B", str(SCRIPT), "--root", str(self.store.root),
+                "add-artifact", str(self.source), "--id", "source:example:Record42-json",
+                "--media-type", "application/json", "--provenance-file", str(provenance)]
+        refused = subprocess.run(argv, capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(self.store.root.exists())
+        result = subprocess.run(argv + ["--rights", "unknown"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual(self.store.object_path(record["object_sha256"]).read_bytes(), self.source.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

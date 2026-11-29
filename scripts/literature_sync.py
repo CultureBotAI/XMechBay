@@ -25,7 +25,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-from literature_store import Store, normalize_identifier, record_hash
+from literature_store import KINDS, RECORD_SCHEMA_VERSIONS, Store, normalize_identifier, record_hash
 
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
@@ -135,7 +135,18 @@ def inventory(store):
             store.object_path(sha)
             objects.append(sha)
     objects.sort()
-    return {"schema_version": 1, "records": records, "objects": objects}
+    return {"schema_version": 1, "record_schema_versions": list(RECORD_SCHEMA_VERSIONS),
+            "records": records, "objects": objects}
+
+
+def peer_record_versions(value):
+    # An absent advertisement is the original, publication-only protocol.
+    versions = value.get("record_schema_versions", [1])
+    if (not isinstance(versions, list) or not 1 <= len(versions) <= 8
+            or any(type(v) is not int or v < 1 for v in versions)
+            or len(set(versions)) != len(versions)):
+        raise ValueError("Invalid peer record-schema capabilities")
+    return set(versions)
 
 
 def checked_inventory(value):
@@ -145,10 +156,15 @@ def checked_inventory(value):
     objects = value.get("objects")
     if not isinstance(records, dict) or not isinstance(objects, list):
         raise ValueError("Invalid peer catalog fields")
+    versions = peer_record_versions(value)
     for key, r in records.items():
         digest(key)
         if not isinstance(r, dict):
             raise ValueError("Invalid peer record")
+        if type(r.get("schema_version")) is not int or r["schema_version"] not in RECORD_SCHEMA_VERSIONS:
+            raise ValueError("Unsupported peer record schema; upgrade the local reader before synchronization")
+        if r["schema_version"] not in versions:
+            raise ValueError("Peer catalog exceeds its advertised record-schema capabilities")
         digest(r.get("object_sha256"))
         if type(r.get("size_bytes")) is not int or r["size_bytes"] < 1:
             raise ValueError("Invalid peer object length")
@@ -278,15 +294,22 @@ def ensure_local(store, peer, record, available, maxbytes):
 
 def sync_pair(store, peer, role, maxbytes=MAX_OBJECT_BYTES):
     remote = checked_inventory(peer.inventory())
+    local_records = store.records()
+    required_versions = {record["schema_version"] for record in local_records.values()}
+    if not required_versions <= peer_record_versions(remote):
+        raise ValueError("Peer lacks required record-schema support; upgrade it before synchronization")
     remote_have = set(remote["objects"])
     received = sent = 0
     if role == "hub":
+        # Keep the compatibility-checked snapshot. Concurrent acquisitions are
+        # sent on the next run, after checking their schemas against this peer.
+        local = dict(local_records)
         # A central record becomes visible only with its complete verified payload.
-        for record in remote["records"].values():
+        for key, record in remote["records"].items():
             if ensure_local(store, peer, record, remote_have, maxbytes):
                 store.install_records([record])
+                local[key] = record
                 received += 1
-        local = store.records()
         for record in local.values():
             sha = record["object_sha256"]
             if record["kind"] == "abstract" and sha not in remote_have and present(store, sha):
@@ -297,7 +320,7 @@ def sync_pair(store, peer, role, maxbytes=MAX_OBJECT_BYTES):
             peer.write_records(missing)
             sent += len(missing)
     elif role == "cache":
-        for key, record in store.records().items():
+        for key, record in local_records.items():
             sha = record["object_sha256"]
             if not present(store, sha):
                 continue  # Catalog-only entries are not worker acquisitions.
@@ -468,7 +491,7 @@ def main(argv=None):
     sub.add_parser("sync")
     fetch = sub.add_parser("get")
     fetch.add_argument("--id", required=True)
-    fetch.add_argument("--kind", required=True, choices=("abstract", "fulltext", "pdf", "supplement"))
+    fetch.add_argument("--kind", required=True, choices=KINDS)
     fetch.add_argument("--sha256")
     wire = sub.add_parser("serve")
     wire.add_argument("operation", choices=("inventory", "object-read", "object-write", "records-write", "records-write-complete"))

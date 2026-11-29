@@ -112,6 +112,19 @@ class LiteratureSyncTests(unittest.TestCase):
         return {"name": "example-peer", "host": "worker.example.invalid",
                 "root": str(remote.root), "python": sys.executable, "script": str(SCRIPT)}
 
+    def add_artifact(self, store, body=b'{"id":42}\n'):
+        self.sequence += 1
+        path = self.base / ("artifact-%d.json" % self.sequence)
+        path.write_bytes(body)
+        provenance = {"provider": "Example provider", "dataset": "Synthetic records",
+                      "dataset_version": "1", "retrieved_at": STAMP,
+                      "source_modified_at": None, "request": {
+                          "method": "GET", "parameters": {}, "body_sha256": None,
+                          "summary": "Public record 42"}}
+        return store.import_artifact(path, "source:example:Record42-json", "application/json",
+                                     "https://example.invalid/record/42", "unknown", provenance,
+                                     acquired_at=STAMP)
+
     def config(self, role="cache"):
         local, remote = (self.worker, self.hub) if role == "cache" else (self.hub, self.worker)
         return {"schema_version": 1, "role": role, "root": str(local.root),
@@ -376,6 +389,98 @@ class LiteratureSyncTests(unittest.TestCase):
             peer.read_object(record["object_sha256"], record["size_bytes"])
         self.assert_missing(self.worker, record)
         self.assertEqual(source.read_bytes(), b"corrupt")
+
+    def test_actual_server_artifact_catalog_is_on_demand_and_cached_get_is_offline(self):
+        record = self.add_artifact(self.hub)
+        peer = self.peer()
+        with mock.patch.object(sync_module.Peer, "command", local_server_command):
+            sync_module.sync_pair(self.worker, peer, "cache")
+            self.assertEqual(self.hub.records(), self.worker.records())
+            self.assert_missing(self.worker, record)
+            with mock.patch.object(sync_module, "make_peer", return_value=peer):
+                path = sync_module.get(self.config(), "source:example:Record42-json", "artifact")
+            self.assertEqual(path.read_bytes(), b'{"id":42}\n')
+            self.assertGreater(path.stat().st_size, 0)
+        with mock.patch.object(sync_module, "make_peer", side_effect=AssertionError("Network attempted")):
+            self.assertEqual(sync_module.get(self.config(), "source:example:Record42-json", "artifact"), path)
+
+    def test_worker_artifact_upload_is_complete_before_record_and_retains_revisions(self):
+        first = self.add_artifact(self.hub, b'{"revision":1}\n')
+        second = self.add_artifact(self.worker, b'{"revision":2}\n')
+        peer = LocalPeer(self.worker, self.hub)
+        sync_module.sync_pair(self.worker, peer, "cache")
+        self.assertEqual(peer.events[:2], [("write-object", second["object_sha256"]),
+                                         ("write-records", True)])
+        self.assertEqual(len(self.hub.records()), 2)
+        self.assertEqual(self.hub.records(), self.worker.records())
+        self.assert_missing(self.worker, first)
+        self.assertEqual(self.hub.verify()["missing_objects"], [])
+
+    def test_old_peer_refuses_v2_before_object_or_catalog_mutation_in_both_roles(self):
+        self.add_artifact(self.hub)
+        self.add_artifact(self.worker, b'{"worker":true}\n')
+        before = (self.content_snapshot(self.hub), self.content_snapshot(self.worker))
+        for role in ("hub", "cache"):
+            local, remote = (self.hub, self.worker) if role == "hub" else (self.worker, self.hub)
+            for caps in (None, [1]):
+                inventory = {"schema_version": 1, "records": {}, "objects": []}
+                if caps is not None:
+                    inventory["record_schema_versions"] = caps
+                peer = LocalPeer(local, remote)
+                with self.subTest(role=role, caps=caps), \
+                        mock.patch.object(peer, "inventory", return_value=inventory), \
+                        self.assertRaisesRegex(ValueError, "upgrade it"):
+                    sync_module.sync_pair(local, peer, role)
+                self.assertEqual(peer.events, [])
+                self.assertEqual(before, (self.content_snapshot(self.hub), self.content_snapshot(self.worker)))
+
+    def test_legacy_absent_capability_keeps_publication_sync_working_in_both_roles(self):
+        self.add(self.hub, identifier="pmid:101")
+        self.add(self.worker, identifier="pmid:102")
+        for role in ("hub", "cache"):
+            local, remote = (self.hub, self.worker) if role == "hub" else (self.worker, self.hub)
+            peer = LocalPeer(local, remote)
+            def legacy_inventory():
+                value = sync_module.inventory(remote)
+                del value["record_schema_versions"]
+                return value
+            with mock.patch.object(peer, "inventory", side_effect=legacy_inventory):
+                sync_module.sync_pair(local, peer, role)
+        self.assertEqual(self.hub.records(), self.worker.records())
+        self.assertEqual(len(self.hub.records()), 2)
+
+    def test_incompatible_or_misadvertised_incoming_schema_causes_no_mutation(self):
+        record = self.add_artifact(self.hub)
+        before = (self.content_snapshot(self.hub), self.content_snapshot(self.worker))
+        for role in ("hub", "cache"):
+            for caps, version in (([1], 2), ([1, 2, 3], 3), ([], 2), ([True], 2), ([1, 1], 2)):
+                bad = sync_module.inventory(self.hub)
+                bad["record_schema_versions"] = caps
+                bad["records"][record_hash(record)]["schema_version"] = version
+                peer = LocalPeer(self.worker, self.hub)
+                with self.subTest(role=role, caps=caps, version=version), \
+                        mock.patch.object(peer, "inventory", return_value=bad), self.assertRaises(ValueError):
+                    sync_module.sync_pair(self.worker, peer, role)
+                self.assertEqual(peer.events, [])
+                self.assertEqual(before, (self.content_snapshot(self.hub), self.content_snapshot(self.worker)))
+
+    def test_hub_defers_concurrent_v2_acquisition_after_legacy_capability_snapshot(self):
+        self.add(self.worker)
+        peer = LocalPeer(self.hub, self.worker)
+        remote = peer.inventory()
+        del remote["record_schema_versions"]
+        original_install = self.hub.install_records
+        def concurrent_install(records):
+            result = original_install(records)
+            with mock.patch.object(self.hub, "install_records", original_install):
+                self.add_artifact(self.hub)
+            return result
+        with mock.patch.object(peer, "inventory", return_value=remote), \
+                mock.patch.object(self.hub, "install_records", side_effect=concurrent_install):
+            sync_module.sync_pair(self.hub, peer, "hub")
+        self.assertEqual(len(self.hub.records()), 2)
+        self.assertEqual(len(self.worker.records()), 1)
+        self.assertTrue(all(row["schema_version"] == 1 for row in self.worker.records().values()))
 
 
 if __name__ == "__main__":
