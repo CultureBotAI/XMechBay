@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -668,6 +669,260 @@ def live_claws(sessions: list | None, config: dict) -> set:
     return {key for key, claw in config["claws"].items() if claw_matching_targets({"sessions": sessions or []}, claw)}
 
 
+def _normalize_brief_dir(value: str) -> str:
+    text = value.strip()
+    if text.startswith("~/"):
+        rest = posixpath.normpath(text[2:])
+        return "~" if rest in ("", ".") else f"~/{rest}"
+    return posixpath.normpath(text)
+
+
+def _claw_effective_tmux_session(claw: dict) -> str | None:
+    sess = valid_tmux_session_name(claw.get("tmux_session"))
+    if not sess:
+        hint = str(claw.get("target_hint") or "").strip()
+        if ":" in hint:
+            sess = valid_tmux_session_name(hint.split(":", 1)[0])
+    return sess
+
+
+def claw_session_map(config: dict, host: str | None = None) -> dict:
+    """Deterministic {claw_key: tmux_session} mapping derived from fleet-ops config."""
+    out = {}
+    for key, claw in sorted((config.get("claws") or {}).items()):
+        if not isinstance(claw, dict):
+            continue
+        if host is not None and claw.get("host") != host:
+            continue
+        sess = _claw_effective_tmux_session(claw)
+        if sess:
+            out[key] = sess
+    return out
+
+
+def claw_report_roots(config: dict, host: str | None = None) -> dict:
+    """Deterministic {claw_key: brief_dir} mapping derived from fleet-ops config."""
+    out = {}
+    for key, claw in sorted((config.get("claws") or {}).items()):
+        if not isinstance(claw, dict):
+            continue
+        if host is not None and claw.get("host") != host:
+            continue
+        raw_bdir = claw.get("brief_dir")
+        if isinstance(raw_bdir, str) and raw_bdir.strip():
+            out[key] = _normalize_brief_dir(raw_bdir)
+    return out
+
+
+def reconcile_claw_reports(
+    config: dict,
+    sessions: list | None,
+    observed_reports: list,
+    host: str | None = None,
+    fallback_host: str | None = None,
+) -> tuple:
+    """Bind every observed claw report run to a visible live session and flag hidden runs.
+
+    Returns `(rollup_rows, findings)` where every row in `rollup_rows` carries
+    its canonical `claw`, `run`, `tmux_session`, `target`, and `session_visible`
+    boolean, and any run without a visible session produces a `warning` finding.
+    """
+    claws_cfg = config.get("claws") or {}
+    host_claws = {
+        key: claw
+        for key, claw in sorted(claws_cfg.items())
+        if isinstance(claw, dict) and (host is None or claw.get("host") == host)
+    }
+    sess_map = claw_session_map(config, host=host)
+    basename_to_claws = defaultdict(list)
+    for key, claw in host_claws.items():
+        raw_bdir = claw.get("brief_dir")
+        if isinstance(raw_bdir, str) and raw_bdir.strip():
+            base = Path(_normalize_brief_dir(raw_bdir)).name
+            if base and base not in ("reports", "fleet-ops"):
+                basename_to_claws[base].append(key)
+    by_brief_basename = {
+        base: keys[0] for base, keys in basename_to_claws.items() if len(keys) == 1
+    }
+
+    visible_by_session = {}
+    for row in sessions or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("stale_cached") or row.get("tmux_socket"):
+            continue
+        row_host = row.get("host_key") or row.get("host")
+        if host is not None and row_host != host:
+            continue
+        sname = valid_tmux_session_name(row.get("tmux_session")) or valid_tmux_session_name(row.get("session"))
+        if not sname:
+            continue
+        wname = row.get("tmux_window") or row.get("window") or ""
+        target = f"{sname}:{wname}" if wname else sname
+        visible_by_session.setdefault(sname, target)
+
+    rollup_rows = []
+    findings = []
+    for rep in observed_reports or []:
+        if not isinstance(rep, dict):
+            continue
+        raw_claw = str(rep.get("claw") or "").strip()
+        run_id = str(rep.get("run") or "").strip()
+        canonical_claw = raw_claw if raw_claw in host_claws else by_brief_basename.get(raw_claw, raw_claw)
+        tmux_sess = sess_map.get(canonical_claw)
+        if not tmux_sess and raw_claw in visible_by_session:
+            tmux_sess = raw_claw
+        visible_target = visible_by_session.get(tmux_sess) if tmux_sess else None
+        is_visible = visible_target is not None
+        row_host_val = host or fallback_host or (host_claws.get(canonical_claw) or {}).get("host")
+        row_out = {
+            "host": row_host_val,
+            "claw": canonical_claw,
+            "observed_claw": raw_claw,
+            "run": run_id,
+            "tmux_session": tmux_sess,
+            "visible_session": visible_target,
+            "session_visible": is_visible,
+            "has_report_md": bool(rep.get("has_report_md")),
+            "has_summary_json": bool(rep.get("has_summary_json")),
+            "has_canary_json": bool(rep.get("has_canary_json")),
+        }
+        rollup_rows.append(row_out)
+        if not is_visible:
+            findings.append(
+                finding(
+                    "warning",
+                    "observation",
+                    f"hidden/unmapped claw report {raw_claw}/{run_id} has no visible session",
+                    "Bind this claw's brief_dir and tmux_session in fleet-ops.json / heartbeat claw_sessions "
+                    "and ensure its tmux session is observable so roll-ups never miss a run.",
+                    owner("user", "config"),
+                    host=row_host_val,
+                    evidence={
+                        "observed_claw": raw_claw,
+                        "canonical_claw": canonical_claw,
+                        "run": run_id,
+                        "expected_tmux_session": tmux_sess,
+                    },
+                )
+            )
+    return rollup_rows, findings
+
+
+def reconcile_payload_reports(payload: dict, config: dict) -> tuple:
+    """Reconcile any observed claw_reports or heartbeats attached to an observe payload."""
+    base_sessions = [r for r in (payload.get("sessions") or []) if isinstance(r, dict)]
+    configured_hosts = {
+        c.get("host") for c in (config.get("claws") or {}).values()
+        if isinstance(c, dict) and isinstance(c.get("host"), str) and c.get("host")
+    }
+    all_rows = []
+    all_findings = []
+    seen_keys = set()
+    seen_finding_keys = set()
+
+    def add_finding(item: dict) -> None:
+        fkey = (item.get("host"), item.get("title"))
+        if fkey not in seen_finding_keys:
+            seen_finding_keys.add(fkey)
+            all_findings.append(item)
+
+    for hb in payload.get("heartbeats") or []:
+        if not isinstance(hb, dict):
+            continue
+        raw_host = hb.get("host") or hb.get("host_label")
+        safe_raw_host = raw_host if isinstance(raw_host, str) and raw_host.strip() else None
+        matched_host = safe_raw_host if safe_raw_host in configured_hosts else None
+        effective_host = matched_host or safe_raw_host
+
+        tmux_status = hb.get("tmux_status")
+        if isinstance(tmux_status, str) and tmux_status and tmux_status != "ok":
+            add_finding(
+                finding(
+                    "warning",
+                    "observation",
+                    f"heartbeat tmux status on {effective_host or 'host'} is {tmux_status}",
+                    "Check tmux on the VPN host so claw sessions remain observable in heartbeats and roll-ups.",
+                    owner("user", "config"),
+                    host=effective_host,
+                    evidence={"tmux_status": tmux_status},
+                )
+            )
+
+        for miss in hb.get("missing_sessions") or []:
+            if isinstance(miss, str) and miss.strip():
+                add_finding(
+                    finding(
+                        "warning",
+                        "observation",
+                        f"configured claw session missing in heartbeat: {miss.strip()}",
+                        "Restart the missing tmux session or update claw_sessions in the heartbeat config.",
+                        owner("user", "config"),
+                        host=effective_host,
+                        evidence={"missing_session": miss.strip()},
+                    )
+                )
+
+        reports = hb.get("recent_reports") or []
+        if not isinstance(reports, list) or not reports:
+            continue
+        hb_sessions = []
+        for s in hb.get("sessions") or []:
+            if isinstance(s, dict):
+                row = dict(s)
+                if matched_host and not row.get("host_key") and not row.get("host"):
+                    row["host_key"] = matched_host
+                hb_sessions.append(row)
+        # Never mix other hosts' base_sessions when matched_host is unknown.
+        if matched_host is not None:
+            scoped_base = [r for r in base_sessions if (r.get("host_key") or r.get("host")) == matched_host]
+            candidate_sessions = scoped_base + hb_sessions
+        else:
+            candidate_sessions = hb_sessions
+        rows, finds = reconcile_claw_reports(
+            config,
+            candidate_sessions,
+            reports,
+            host=matched_host,
+            fallback_host=safe_raw_host,
+        )
+        for r in rows:
+            dedup = (r.get("host"), r.get("observed_claw"), r.get("run"))
+            if dedup not in seen_keys:
+                seen_keys.add(dedup)
+                all_rows.append(r)
+        for f in finds:
+            add_finding(f)
+
+    direct_reports = payload.get("claw_reports") or []
+    if isinstance(direct_reports, list) and direct_reports:
+        by_host = defaultdict(list)
+        for rep in direct_reports:
+            if isinstance(rep, dict):
+                rh = rep.get("host")
+                safe_rh = rh if isinstance(rh, str) and rh.strip() else None
+                by_host[safe_rh].append(rep)
+        for rh, reps in sorted(by_host.items(), key=lambda kv: kv[0] or ""):
+            matched_host = rh if rh in configured_hosts else None
+            scoped_base = (
+                [r for r in base_sessions if (r.get("host_key") or r.get("host")) == matched_host]
+                if matched_host is not None
+                else ([] if rh is not None else base_sessions)
+            )
+            rows, finds = reconcile_claw_reports(
+                config, scoped_base, reps, host=matched_host, fallback_host=rh
+            )
+            for r in rows:
+                dedup = (r.get("host"), r.get("observed_claw"), r.get("run"))
+                if dedup not in seen_keys:
+                    seen_keys.add(dedup)
+                    all_rows.append(r)
+            for f in finds:
+                add_finding(f)
+
+    return all_rows, all_findings
+
+
 def owner(kind: str, key: str | None = None) -> dict:
     return {"kind": kind, "key": key}
 
@@ -693,6 +948,8 @@ def config_findings(config: dict) -> list:
         out.append(finding("warning", "observation", "thresholds.discover_ignores_issue_backlog must be a boolean",
                            "Set it to true or false; any other value is treated as false.", owner("user", "config")))
     roles_by_host = defaultdict(lambda: defaultdict(list))
+    tmux_by_host = defaultdict(lambda: defaultdict(list))
+    brief_dir_by_host = defaultdict(lambda: defaultdict(list))
     for key, claw in sorted(config["claws"].items()):
         if not isinstance(claw, dict) or not claw.get("host"):
             out.append(finding("warning", "observation", f"claw {key!r} has no host", "Set its host in the config.", owner("user", "config")))
@@ -725,6 +982,16 @@ def config_findings(config: dict) -> list:
         if raw_tmux is not None and not valid_tmux_session_name(raw_tmux):
             out.append(finding("warning", "observation", f"claw {key!r} tmux_session must be a valid session name",
                                "Set tmux_session to match ^[A-Za-z0-9_][A-Za-z0-9_-]*$ or omit it.", owner("user", "config")))
+        eff_tmux = _claw_effective_tmux_session(claw)
+        if eff_tmux:
+            tmux_by_host[claw["host"]][eff_tmux].append(key)
+        raw_brief_dir = claw.get("brief_dir")
+        if raw_brief_dir is not None:
+            if not isinstance(raw_brief_dir, str) or not raw_brief_dir.strip():
+                out.append(finding("warning", "observation", f"claw {key!r} brief_dir must be a non-empty string",
+                                   "Set brief_dir to a unique directory path for this claw or omit it.", owner("user", "config")))
+            else:
+                brief_dir_by_host[claw["host"]][_normalize_brief_dir(raw_brief_dir)].append(key)
         raw_roles = claw.get("roles")
         if raw_roles is not None:
             if not isinstance(raw_roles, list) or any(not isinstance(r, str) or not r.strip() for r in raw_roles):
@@ -741,6 +1008,16 @@ def config_findings(config: dict) -> list:
             if len(keys) >= 2:
                 out.append(finding("warning", "observation", f"host {host!r} assigns role {role!r} to multiple claws ({', '.join(keys)})",
                                    "Give at most one claw per host each role so delegation is unambiguous.", owner("user", "config"), host=host))
+    for host, sess_map in sorted(tmux_by_host.items()):
+        for sess_name, keys in sorted(sess_map.items()):
+            if len(keys) >= 2:
+                out.append(finding("warning", "observation", f"host {host!r} assigns tmux_session {sess_name!r} to multiple claws ({', '.join(keys)})",
+                                   "Give each claw its own tmux_session so reports and sessions map one-to-one.", owner("user", "config"), host=host))
+    for host, bdir_map in sorted(brief_dir_by_host.items()):
+        for bdir, keys in sorted(bdir_map.items()):
+            if len(keys) >= 2:
+                out.append(finding("warning", "observation", f"host {host!r} assigns brief_dir {bdir!r} to multiple claws ({', '.join(keys)})",
+                                   "Give each claw its own brief_dir so run reports never collide or become unattributed.", owner("user", "config"), host=host))
     return out
 
 
@@ -1337,10 +1614,12 @@ def analyze(payload: dict, resources: dict, issues: dict, config: dict) -> list:
     by_mech = mech_sessions(sessions)
     live = live_claws(sessions, config)
     mechs = {m for m in (payload.get("canonical_mechs") or []) if isinstance(m, str) and m} | set(issues or {})
+    _, report_findings = reconcile_payload_reports(payload, config)
     findings = (config_findings(config) + host_observation_findings(payload, config, live=live)
                 + resource_findings(resources or {}, config, by_mech, mechs, issues=issues, live=live)
                 + activity_findings(payload, config, by_mech, issues=issues, live=live)
-                + backlog_findings(issues or {}, config, by_mech, live=live))
+                + backlog_findings(issues or {}, config, by_mech, live=live)
+                + report_findings)
     ranked = rank(findings)
     for number, item in enumerate(ranked, 1):
         item["id"] = f"F{number:03d}"
@@ -1432,6 +1711,32 @@ def render_report(run_id: str, payload: dict, resources: dict, issues: dict, fin
             prs = repo.get("prs", [])
             lines.append(f"| {mech} | {repo.get('repo')} | {repo.get('open_issues', '?')} | {repo.get('open_prs', '?')} | "
                          f"{sum(p['draft'] for p in prs)} | {sum(p['checks'] in ('FAILURE', 'ERROR') for p in prs)} |")
+    report_rows, _ = reconcile_payload_reports(payload, config)
+    if report_rows:
+        lines += [
+            "", "## Claw reports & session bindings", "",
+            "| Host | Claw | Run | Session | Visible | Artifacts |",
+            "|---|---|---|---|---|---|",
+        ]
+        def _md_cell(val: object) -> str:
+            return str(val).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+        for rr in report_rows:
+            arts = [
+                name for flag, name in (
+                    ("has_canary_json", "canary"),
+                    ("has_report_md", "report"),
+                    ("has_summary_json", "summary"),
+                )
+                if rr.get(flag)
+            ]
+            art_str = ",".join(arts) if arts else "brief-only"
+            sess_str = rr.get("visible_session") or rr.get("tmux_session") or "unmapped"
+            vis_str = "yes" if rr.get("session_visible") else "NO (hidden)"
+            lines.append(
+                f"| {_md_cell(rr.get('host') or '—')} | {_md_cell(rr.get('claw'))} | {_md_cell(rr.get('run'))} "
+                f"| {_md_cell(sess_str)} | {vis_str} | {art_str} |"
+            )
     lines += ["", "## Findings", "", "| ID | Severity | Category | Owner | Finding | Action |", "|---|---|---|---|---|---|"]
     for f in findings:
         lines.append(f"| {f['id']} | {f['severity']} | {f['category']} | {owner_label(f['owner'])} | {f['title']} | {f['action']} |")
@@ -2736,6 +3041,8 @@ def main(argv=None) -> int:
     obs.add_argument("--resources-json", type=Path, help="use saved probe results {host: probe} instead of probing")
     obs.add_argument("--issues-json", type=Path, help="use saved backlog data instead of querying GitHub")
     obs.add_argument("--no-issues", action="store_true", help="skip the GitHub backlog")
+    obs.add_argument("--heartbeat-json", type=Path, action="append", default=[],
+                     help="merge sanitized VPN heartbeat JSON (recent_reports + sessions) into report reconciliation")
     pl = sub.add_parser("plan", help="write claw briefs, goals, decisions and dispatch commands for a run")
     pl.add_argument("run_dir", type=Path)
     rc = sub.add_parser("recommend", help="synthesize systemic conclusions, reconcile open issues and draft non-duplicate GitHub issues")
@@ -2764,7 +3071,17 @@ def main(argv=None) -> int:
         write_private_file(run_dir / name, json.dumps(data, indent=1) + "\n")
         return data
 
-    payload = save("sessions.json", collect_sessions(args, config))
+    payload_raw = collect_sessions(args, config)
+    if args.heartbeat_json:
+        heartbeats = list(payload_raw.get("heartbeats") or [])
+        for hb_path in args.heartbeat_json:
+            hb_data = json.loads(hb_path.read_text())
+            if not isinstance(hb_data, dict):
+                raise SystemExit(f"heartbeat JSON {hb_path} must be a JSON object")
+            heartbeats.append(hb_data)
+        payload_raw = dict(payload_raw)
+        payload_raw["heartbeats"] = heartbeats
+    payload = save("sessions.json", payload_raw)
     host_keys = [h["key"] for h in (payload.get("hosts") or []) if isinstance(h, dict) and isinstance(h.get("key"), str) and h["key"]]
     resources = save("resources.json", json.loads(args.resources_json.read_text()) if args.resources_json
                      else collect_resources(config, host_keys))

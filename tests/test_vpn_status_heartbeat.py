@@ -340,7 +340,174 @@ class VpnStatusHeartbeatTests(unittest.TestCase):
         self.assertEqual(payload["schema_version"], hb.SCHEMA_VERSION)
         self.assertEqual(payload["host_label"], "h1")
         self.assertEqual(payload["tmux_status"], "ok")
+        self.assertEqual(payload["unmapped_reports"], [])
+        self.assertEqual(payload["hidden_report_count"], 0)
+        self.assertEqual(payload["missing_sessions"], [])
         hb.assert_payload_sanitized(json.dumps(payload))
+
+    def test_reconcile_reports_with_sessions_maps_claws_and_flags_hidden_reports(self):
+        sessions = [
+            {"session": "claw-discovery", "window": "primary", "pane_id": "%4", "command": "codex", "state": "idle", "elapsed": "1h", "last_milestone": "Stopped."},
+            {"session": "claw-ptm-examples", "window": "primary", "pane_id": "%7", "command": "codex", "state": "idle", "elapsed": "50m", "last_milestone": "Opened PR #42."},
+        ]
+        reports = [
+            {"claw": "worker-eco", "run": "20261129T0700Z", "has_canary_json": True, "has_report_md": True, "has_summary_json": True, "updated_at_utc": "2026-11-29T08:30:00Z"},
+            {"claw": "worker-ptm", "run": "20261129T0600Z", "has_canary_json": False, "has_report_md": True, "has_summary_json": True, "updated_at_utc": "2026-11-29T07:07:00Z"},
+            {"claw": "orphan-worker", "run": "20261129T0700Z", "has_canary_json": False, "has_report_md": True, "has_summary_json": True, "updated_at_utc": "2026-11-29T08:00:00Z"},
+        ]
+        claw_map = {
+            "worker-eco": "claw-discovery",
+            "worker-ptm": "claw-ptm-examples",
+            "worker-down": "claw-dead",
+        }
+        ann_sess, ann_rep, unmapped, missing = hb.reconcile_reports_with_sessions(
+            sessions, reports, claw_sessions=claw_map
+        )
+
+        self.assertEqual(ann_sess[0]["claw"], "worker-eco")
+        self.assertEqual(ann_sess[1]["claw"], "worker-ptm")
+        self.assertTrue(ann_rep[0]["session_visible"])
+        self.assertEqual(ann_rep[0]["mapped_session"], "claw-discovery:primary")
+        self.assertTrue(ann_rep[1]["session_visible"])
+        self.assertEqual(ann_rep[1]["mapped_session"], "claw-ptm-examples:primary")
+        self.assertFalse(ann_rep[2]["session_visible"])
+        self.assertIsNone(ann_rep[2]["mapped_session"])
+        self.assertEqual(unmapped, ["orphan-worker/20261129T0700Z"])
+        self.assertEqual(missing, ["worker-down->claw-dead"])
+
+        rendered = hb.format_read_report(
+            {
+                "host_label": "h1",
+                "collected_at_utc": "2026-11-29T09:00:00Z",
+                "sessions": ann_sess,
+                "recent_reports": ann_rep,
+                "unmapped_reports": unmapped,
+                "missing_sessions": missing,
+            }
+        )
+        self.assertIn("claw=worker-eco", rendered)
+        self.assertIn("-> claw-discovery:primary", rendered)
+        self.assertIn("UNMAPPED (no visible session)", rendered)
+        self.assertIn("WARNING: 1 unmapped/hidden report(s)", rendered)
+        self.assertIn("WARNING: 1 configured claw session(s) not visible in tmux: worker-down->claw-dead", rendered)
+
+    def test_collect_tmux_sessions_includes_configured_extra_sessions(self):
+        panes_out = "claw-a\tprimary\t%1\tcodex\ncustom-worker\tprimary\t%2\tcodex\nother-app\tmain\t%3\tzsh\n"
+        with mock.patch.object(hb, "_find_binary", return_value="/usr/bin/tmux"):
+            with mock.patch.object(
+                hb,
+                "_run_cmd",
+                side_effect=[
+                    (0, panes_out, ""),
+                    (0, "› Ask Codex to do anything\n", ""),
+                    (0, "› Ask Codex to do anything\n", ""),
+                ],
+            ):
+                status, sessions = hb.collect_tmux_sessions(
+                    session_prefix="claw-", extra_sessions={"custom-worker"}
+                )
+        self.assertEqual(status, "ok")
+        self.assertEqual([s["session"] for s in sessions], ["claw-a", "custom-worker"])
+
+    def test_collect_recent_reports_dict_roots_bind_explicit_claw_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flat_root = Path(tmp) / "reports"
+            run_dir = flat_root / "20261129T0600Z"
+            run_dir.mkdir(parents=True)
+            (run_dir / "report.md").write_text("ok", encoding="utf-8")
+            reports = hb.collect_recent_reports({"worker-ptm": str(flat_root)})
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["claw"], "worker-ptm")
+            self.assertEqual(reports[0]["run"], "20261129T0600Z")
+
+    def test_load_config_validates_claw_sessions_and_dict_report_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "hb.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "claw_sessions": {"worker-eco": "claw-discovery"},
+                        "report_roots": {"worker-ptm": "~/agent-work/worker/reports"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(cfg_path, 0o600)
+            loaded = hb.load_config(cfg_path)
+            self.assertEqual(loaded["claw_sessions"]["worker-eco"], "claw-discovery")
+
+            cfg_path.write_text(json.dumps({"claw_sessions": {"worker-eco": "bad session!"}}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "claw_sessions"):
+                hb.load_config(cfg_path)
+
+            cfg_path.write_text(
+                json.dumps({"claw_sessions": {"worker-a": "claw-shared", "worker-b": "claw-shared"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "distinct tmux session"):
+                hb.load_config(cfg_path)
+
+    def test_adversarial_regressions_empty_prefix_nested_dict_root_dedupe_and_eviction(self):
+        # 1. Empty session_prefix + extra_sessions must remain allowlist-only (never capture personal sessions).
+        panes_out = "claw-a\tprimary\t%1\tcodex\npersonal-bank\tmain\t%2\tzsh\n"
+        with mock.patch.object(hb, "_find_binary", return_value="/usr/bin/tmux"):
+            with mock.patch.object(
+                hb,
+                "_run_cmd",
+                side_effect=[(0, panes_out, ""), (0, "› Ask Codex to do anything\n", "")],
+            ):
+                status, sessions = hb.collect_tmux_sessions(session_prefix="", extra_sessions={"claw-a"})
+        self.assertEqual(status, "ok")
+        self.assertEqual([s["session"] for s in sessions], ["claw-a"])
+
+        # 2. Dict report_roots ignores nested archive subdirs, deduplicates overlapping roots,
+        # and does not let 15 active runs evict an older unmapped/hidden report.
+        with tempfile.TemporaryDirectory() as tmp:
+            root_ptm = Path(tmp) / "ptm"
+            (root_ptm / "20261129T0600Z").mkdir(parents=True)
+            (root_ptm / "20261129T0600Z" / "report.md").write_text("ok", encoding="utf-8")
+            # Nested subdir under dict root must NOT become bogus claw "archive".
+            (root_ptm / "archive" / "20261120T0100Z").mkdir(parents=True)
+            (root_ptm / "archive" / "20261120T0100Z" / "report.md").write_text("old", encoding="utf-8")
+            dict_reports = hb.collect_recent_reports({"worker-ptm": str(root_ptm)}, limit=None)
+            self.assertEqual([(r["claw"], r["run"]) for r in dict_reports], [("worker-ptm", "20261129T0600Z")])
+
+            # Overlapping roots must deduplicate by (claw, run).
+            fleet_root = Path(tmp) / "fleet-ops"
+            active_dir = fleet_root / "worker-active"
+            for idx in range(15):
+                rdir = active_dir / f"20261129T{idx:02d}00Z"
+                rdir.mkdir(parents=True)
+                p = rdir / "report.md"
+                p.write_text("ok", encoding="utf-8")
+                os.utime(p, (2000000000 + idx * 10, 2000000000 + idx * 10))
+            orphan_dir = fleet_root / "worker-orphan" / "20261128T0100Z"
+            orphan_dir.mkdir(parents=True)
+            op = orphan_dir / "report.md"
+            op.write_text("hidden", encoding="utf-8")
+            os.utime(op, (1900000000, 1900000000))
+
+            deduped = hb.collect_recent_reports([str(fleet_root), str(fleet_root)], limit=None)
+            self.assertEqual(len(deduped), 16)
+
+            fake_sessions = [
+                {"session": "claw-active", "window": "primary", "pane_id": "%1", "command": "codex", "state": "idle", "elapsed": "", "last_milestone": ""}
+            ]
+            with mock.patch.object(hb, "collect_tmux_sessions", return_value=("ok", fake_sessions)):
+                with mock.patch.object(hb, "detect_vpn_likely_active", return_value=True):
+                    payload = hb.collect_heartbeat(
+                        "h1",
+                        report_roots=[str(fleet_root)],
+                        queue_dirs={},
+                        claw_sessions={"worker-active": "claw-active"},
+                    )
+            self.assertEqual(payload["hidden_report_count"], 1)
+            self.assertEqual(payload["unmapped_reports"], ["worker-orphan/20261128T0100Z"])
+            self.assertEqual(len(payload["recent_reports"]), 12)
+            self.assertIn(
+                ("worker-orphan", "20261128T0100Z"),
+                [(r["claw"], r["run"]) for r in payload["recent_reports"]],
+            )
 
 
 if __name__ == "__main__":
