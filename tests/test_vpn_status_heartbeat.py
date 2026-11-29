@@ -440,6 +440,75 @@ class VpnStatusHeartbeatTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "claw_sessions"):
                 hb.load_config(cfg_path)
 
+            cfg_path.write_text(
+                json.dumps({"claw_sessions": {"worker-a": "claw-shared", "worker-b": "claw-shared"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "distinct tmux session"):
+                hb.load_config(cfg_path)
+
+    def test_adversarial_regressions_empty_prefix_nested_dict_root_dedupe_and_eviction(self):
+        # 1. Empty session_prefix + extra_sessions must remain allowlist-only (never capture personal sessions).
+        panes_out = "claw-a\tprimary\t%1\tcodex\npersonal-bank\tmain\t%2\tzsh\n"
+        with mock.patch.object(hb, "_find_binary", return_value="/usr/bin/tmux"):
+            with mock.patch.object(
+                hb,
+                "_run_cmd",
+                side_effect=[(0, panes_out, ""), (0, "› Ask Codex to do anything\n", "")],
+            ):
+                status, sessions = hb.collect_tmux_sessions(session_prefix="", extra_sessions={"claw-a"})
+        self.assertEqual(status, "ok")
+        self.assertEqual([s["session"] for s in sessions], ["claw-a"])
+
+        # 2. Dict report_roots ignores nested archive subdirs, deduplicates overlapping roots,
+        # and does not let 15 active runs evict an older unmapped/hidden report.
+        with tempfile.TemporaryDirectory() as tmp:
+            root_ptm = Path(tmp) / "ptm"
+            (root_ptm / "20261129T0600Z").mkdir(parents=True)
+            (root_ptm / "20261129T0600Z" / "report.md").write_text("ok", encoding="utf-8")
+            # Nested subdir under dict root must NOT become bogus claw "archive".
+            (root_ptm / "archive" / "20261120T0100Z").mkdir(parents=True)
+            (root_ptm / "archive" / "20261120T0100Z" / "report.md").write_text("old", encoding="utf-8")
+            dict_reports = hb.collect_recent_reports({"worker-ptm": str(root_ptm)}, limit=None)
+            self.assertEqual([(r["claw"], r["run"]) for r in dict_reports], [("worker-ptm", "20261129T0600Z")])
+
+            # Overlapping roots must deduplicate by (claw, run).
+            fleet_root = Path(tmp) / "fleet-ops"
+            active_dir = fleet_root / "worker-active"
+            for idx in range(15):
+                rdir = active_dir / f"20261129T{idx:02d}00Z"
+                rdir.mkdir(parents=True)
+                p = rdir / "report.md"
+                p.write_text("ok", encoding="utf-8")
+                os.utime(p, (2000000000 + idx * 10, 2000000000 + idx * 10))
+            orphan_dir = fleet_root / "worker-orphan" / "20261128T0100Z"
+            orphan_dir.mkdir(parents=True)
+            op = orphan_dir / "report.md"
+            op.write_text("hidden", encoding="utf-8")
+            os.utime(op, (1900000000, 1900000000))
+
+            deduped = hb.collect_recent_reports([str(fleet_root), str(fleet_root)], limit=None)
+            self.assertEqual(len(deduped), 16)
+
+            fake_sessions = [
+                {"session": "claw-active", "window": "primary", "pane_id": "%1", "command": "codex", "state": "idle", "elapsed": "", "last_milestone": ""}
+            ]
+            with mock.patch.object(hb, "collect_tmux_sessions", return_value=("ok", fake_sessions)):
+                with mock.patch.object(hb, "detect_vpn_likely_active", return_value=True):
+                    payload = hb.collect_heartbeat(
+                        "h1",
+                        report_roots=[str(fleet_root)],
+                        queue_dirs={},
+                        claw_sessions={"worker-active": "claw-active"},
+                    )
+            self.assertEqual(payload["hidden_report_count"], 1)
+            self.assertEqual(payload["unmapped_reports"], ["worker-orphan/20261128T0100Z"])
+            self.assertEqual(len(payload["recent_reports"]), 12)
+            self.assertIn(
+                ("worker-orphan", "20261128T0100Z"),
+                [(r["claw"], r["run"]) for r in payload["recent_reports"]],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

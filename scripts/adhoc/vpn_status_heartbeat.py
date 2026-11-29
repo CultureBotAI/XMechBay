@@ -331,7 +331,9 @@ def collect_tmux_sessions(
         if len(parts) != 4:
             continue
         sess, win, pane_id, cmd = parts
-        if session_prefix and not sess.startswith(session_prefix) and sess not in allowed_extra:
+        if (session_prefix or allowed_extra) and not (
+            (session_prefix and sess.startswith(session_prefix)) or sess in allowed_extra
+        ):
             continue
         # Capture visible pane only (no deep scrollback) so stale lines cannot mask live state.
         cap_rc, screen, _ = _run_cmd([tmux_bin, "-u", "capture-pane", "-p", "-t", pane_id])
@@ -375,7 +377,7 @@ def detect_vpn_likely_active(vpn_domains: tuple[str, ...] = ()) -> bool | None:
 
 def collect_recent_reports(
     report_roots: list[str] | dict[str, str],
-    limit: int = 12,
+    limit: int | None = 12,
     vpn_domains: tuple[str, ...] = (),
 ) -> list[dict]:
     """Scan fleet-ops report directories and emit relative run markers only.
@@ -384,7 +386,7 @@ def collect_recent_reports(
     `<root>/<run>/`) or a mapping `{explicit_claw_key: path}` so flat report
     roots bind cleanly to their canonical claw key without reading parent dirs.
     """
-    found: list[tuple[float, dict]] = []
+    deduped: dict[tuple[str, str], tuple[float, dict]] = {}
     markers = ("brief.md", "report.md", "summary.json", "canary.json")
     root_items: list[tuple[str | None, str]] = (
         [(k, v) for k, v in report_roots.items()]
@@ -408,7 +410,7 @@ def collect_recent_reports(
                     # Use explicit claw key if mapped, else root.name (never root.parent.name).
                     label = explicit_claw if explicit_claw else root.name
                     candidates.append((label, child.name, child))
-                else:
+                elif not explicit_claw:
                     for run_dir in child.iterdir():
                         if run_dir.is_dir() and any((run_dir / m).is_file() for m in markers):
                             candidates.append((child.name, run_dir.name, run_dir))
@@ -418,9 +420,11 @@ def collect_recent_reports(
                 try:
                     mtimes = [(rdir / f).stat().st_mtime for f in markers if (rdir / f).is_file()]
                     latest = max(mtimes) if mtimes else rdir.stat().st_mtime
+                    safe_claw = sanitize_text(claw_name, max_len=40, vpn_domains=vpn_domains)
+                    safe_run = sanitize_text(run_name, max_len=48, vpn_domains=vpn_domains)
                     entry = {
-                        "claw": sanitize_text(claw_name, max_len=40, vpn_domains=vpn_domains),
-                        "run": sanitize_text(run_name, max_len=48, vpn_domains=vpn_domains),
+                        "claw": safe_claw,
+                        "run": safe_run,
                         "has_canary_json": (rdir / "canary.json").is_file(),
                         "has_report_md": (rdir / "report.md").is_file(),
                         "has_summary_json": (rdir / "summary.json").is_file(),
@@ -428,11 +432,43 @@ def collect_recent_reports(
                             "%Y-%m-%dT%H:%M:%SZ"
                         ),
                     }
-                    found.append((latest, entry))
+                    key = (safe_claw, safe_run)
+                    prev = deduped.get(key)
+                    if prev is None or latest > prev[0]:
+                        deduped[key] = (latest, entry)
                 except OSError:
                     continue
-    found.sort(key=lambda pair: pair[0], reverse=True)
-    return [item for _, item in found[:limit]]
+    found = sorted(deduped.values(), key=lambda pair: pair[0], reverse=True)
+    items = [item for _, item in found]
+    return items[:limit] if limit is not None else items
+
+
+def _select_bounded_reports(reports: list[dict], limit: int = 12) -> list[dict]:
+    """Keep up to `limit` newest reports while prioritizing unmapped runs and each claw's latest run."""
+    if len(reports) <= limit:
+        return reports
+    chosen_indices: list[int] = []
+    chosen_set: set[int] = set()
+    # 1. Preserve unmapped/hidden reports first so active claws cannot evict them.
+    for idx, rep in enumerate(reports):
+        if not rep.get("session_visible", True) and len(chosen_indices) < limit:
+            chosen_indices.append(idx)
+            chosen_set.add(idx)
+    # 2. Preserve the newest report per claw.
+    seen_claws: set[str] = {reports[i].get("claw", "") for i in chosen_indices}
+    for idx, rep in enumerate(reports):
+        cname = rep.get("claw", "")
+        if idx not in chosen_set and cname not in seen_claws and len(chosen_indices) < limit:
+            chosen_indices.append(idx)
+            chosen_set.add(idx)
+            seen_claws.add(cname)
+    # 3. Fill remaining slots by recency.
+    for idx in range(len(reports)):
+        if idx not in chosen_set and len(chosen_indices) < limit:
+            chosen_indices.append(idx)
+            chosen_set.add(idx)
+    chosen_indices.sort()
+    return [reports[i] for i in chosen_indices]
 
 
 def reconcile_reports_with_sessions(
@@ -461,7 +497,12 @@ def reconcile_reports_with_sessions(
         display = f"{sname}:{wname}" if wname else sname
         visible_by_session.setdefault(sname, display)
         mapped = session_to_claws.get(sname) or []
-        row["claw"] = mapped[0] if len(mapped) == 1 else (",".join(mapped) if mapped else None)
+        raw_claw_label = mapped[0] if len(mapped) == 1 else (",".join(mapped) if mapped else None)
+        row["claw"] = (
+            sanitize_text(raw_claw_label, max_len=64, vpn_domains=vpn_domains)
+            if raw_claw_label
+            else None
+        )
         annotated_sessions.append(row)
 
     missing_sessions = [
@@ -541,14 +582,16 @@ def collect_heartbeat(
     )
     raw_reports = collect_recent_reports(
         report_roots if report_roots is not None else list(DEFAULT_REPORT_ROOTS),
+        limit=None,
         vpn_domains=vpn_domains,
     )
-    sessions, recent_reports, unmapped_reports, missing_sessions = reconcile_reports_with_sessions(
+    sessions, all_recent_reports, unmapped_reports, missing_sessions = reconcile_reports_with_sessions(
         raw_sessions,
         raw_reports,
         claw_sessions=claw_sessions,
         vpn_domains=vpn_domains,
     )
+    recent_reports = _select_bounded_reports(all_recent_reports, limit=12)
     return {
         "schema_version": SCHEMA_VERSION,
         "host_label": sanitize_text(host_label, max_len=32, vpn_domains=vpn_domains),
@@ -620,6 +663,10 @@ def _validate_config(data: dict) -> dict:
         ):
             raise ValueError(
                 "Config field 'claw_sessions' must map non-empty claw names to valid tmux session names"
+            )
+        if len(set(cs.values())) != len(cs):
+            raise ValueError(
+                "Config field 'claw_sessions' must map each claw to a distinct tmux session name"
             )
     if "vpn_domains" in data:
         vd = data["vpn_domains"]
