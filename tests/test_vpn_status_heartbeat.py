@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import sys
 import tempfile
@@ -17,106 +18,213 @@ import vpn_status_heartbeat as hb  # noqa: E402
 
 
 class VpnStatusHeartbeatTests(unittest.TestCase):
-    def test_sanitize_text_scrubs_secrets_paths_emails_hosts_and_ips(self):
+    def test_sanitize_text_scrubs_secrets_paths_emails_hosts_ips_and_domains(self):
         tok = "ghp_" + "a1b2c3d4e5" * 3
+        jwt = "eyJ" + "abc123def456" + ".eyJ" + "ghi789jkl012" + "." + "sig1234567890"
+        auth = "Authorization: Bearer " + "secretTok987654321"
+        url_creds = "https://devuser:" + "pass1234" + "@git.example.test/repo"
+        ssh_target = "devuser" + "@buildbox"
         home_path = "/Us" + "ers/example/secret/file.txt"
+        win_path = "C:\\Us" + "ers\\example\\secret.txt"
         mail = "user" + "@" + "example.org"
         mention = "@" + "handle"
         lan_host = "workstation" + ".local"
         ts_host = "node.tail000" + ".ts.net"
         cgnat_ip = "100." + "64.1.2"
+        ipv6_ula = "fd7a:" + "115c:a1e0::1"
         kv = "api_key" + "=supersecretvalue123"
-        raw = " ".join([tok, home_path, mail, mention, lan_host, ts_host, cgnat_ip, kv])
+        pgp = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"
+        ansi = "\x1b[38:2::255:0:0mhello\x1b[0m \x1b]8;;https://example.test\x07link\x1b]8;;\x07"
+        raw = " ".join(
+            [
+                tok,
+                jwt,
+                auth,
+                url_creds,
+                ssh_target,
+                home_path,
+                win_path,
+                mail,
+                mention,
+                lan_host,
+                ts_host,
+                cgnat_ip,
+                ipv6_ula,
+                kv,
+                pgp,
+                ansi,
+                "corp.example.net",
+            ]
+        )
 
-        cleaned = hb.sanitize_text(raw, max_len=400)
-        self.assertNotIn("ghp_", cleaned)
-        self.assertNotIn("/Us" + "ers/example", cleaned)
-        self.assertNotIn("example.org", cleaned)
-        self.assertNotIn(mention, cleaned)
-        self.assertNotIn(lan_host, cleaned)
-        self.assertNotIn(ts_host, cleaned)
-        self.assertNotIn(cgnat_ip, cleaned)
-        self.assertNotIn("supersecretvalue123", cleaned)
-        hb.assert_payload_sanitized(json.dumps({"text": cleaned}))
+        cleaned = hb.sanitize_text(raw, max_len=1000, vpn_domains=("corp.example.net",))
+        for banned in (
+            "ghp_",
+            "eyJ",
+            "secretTok987654321",
+            "devuser",
+            "pass1234",
+            "buildbox",
+            "/Us" + "ers/example",
+            "C:\\Us" + "ers",
+            "example.org",
+            mention,
+            lan_host,
+            ts_host,
+            cgnat_ip,
+            "fd7a:",
+            "supersecretvalue123",
+            "PRIVATE KEY",
+            "\x1b",
+            "corp.example.net",
+        ):
+            self.assertNotIn(banned, cleaned)
+        hb.assert_payload_sanitized(json.dumps({"text": cleaned}), vpn_domains=("corp.example.net",))
 
-    def test_assert_payload_sanitized_rejects_leaks(self):
-        with self.assertRaisesRegex(ValueError, "unix_local_path"):
-            hb.assert_payload_sanitized(json.dumps({"msg": "/Us" + "ers/someone/work/foo"}))
-        with self.assertRaisesRegex(ValueError, "email_or_mention"):
-            hb.assert_payload_sanitized(json.dumps({"msg": "ping " + "@" + "teammate"}))
-        with self.assertRaisesRegex(ValueError, "local_or_ts_hostname"):
-            hb.assert_payload_sanitized(json.dumps({"msg": "box" + ".local"}))
-        with self.assertRaisesRegex(ValueError, "credential_token"):
-            hb.assert_payload_sanitized(json.dumps({"msg": "sk-" + "a" * 30}))
-        with self.assertRaisesRegex(ValueError, "private_ip"):
-            hb.assert_payload_sanitized(json.dumps({"msg": "192." + "168.1.5"}))
+    def test_host_regex_preserves_local_dot_json_filenames(self):
+        cleaned = hb.sanitize_text("Updated settings.local.json cleanly", max_len=120)
+        self.assertIn("settings.local.json", cleaned)
+        hb.assert_payload_sanitized(json.dumps({"msg": cleaned}))
 
-    def test_classify_pane_screen_working_idle_and_prompt(self):
+    def test_assert_payload_sanitized_rejects_all_leak_classes(self):
+        cases = [
+            ("unix_local_path", "/Us" + "ers/someone/work/foo"),
+            ("win_local_path", "C:\\Us" + "ers\\someone\\foo.txt"),
+            ("email_or_userhost", "ping " + "@" + "teammate"),
+            ("email_or_userhost", "ssh dev" + "@box1"),
+            ("local_or_ts_hostname", "box" + ".local"),
+            ("credential_token", "sk-" + "a" * 30),
+            ("auth_header", "Bearer " + "mytoken123456"),
+            ("secret_assignment", "password" + "=supersecret123"),
+            ("ipv4_address", "192." + "168.1.5"),
+            ("ipv6_address", "fe80:" + ":1234:5678"),
+            ("url_userinfo", "https://user:" + "pw@host/path"),
+        ]
+        for expected_err, sample in cases:
+            with self.assertRaisesRegex(ValueError, expected_err):
+                hb.assert_payload_sanitized(json.dumps({"msg": sample}))
+        with self.assertRaisesRegex(ValueError, "vpn_domain"):
+            hb.assert_payload_sanitized(
+                json.dumps({"msg": "corp.example.net"}), vpn_domains=("corp.example.net",)
+            )
+        with self.assertRaisesRegex(ValueError, "forbidden_literal"):
+            hb.assert_payload_sanitized(
+                json.dumps({"msg": "abcd1234" * 4}), forbidden_literals=("abcd1234" * 4,)
+            )
+
+    def test_validate_filename_rejects_hostnames_and_traversal(self):
+        self.assertEqual(hb.validate_filename("intel-status.json"), "intel-status.json")
+        for bad in ("", "../evil.json", "dir/file.json", "box" + ".local" + "-status.json", "a..b.json"):
+            with self.assertRaises(ValueError):
+                hb.validate_filename(bad)
+
+    def test_classify_pane_screen_working_idle_prompt_and_no_user_prompt_echo(self):
         home_dir = "/Us" + "ers/example/repo"
+        # Incidental prompt wording earlier in output must not override active Working line.
         working_screen = (
-            f"• Opened PR #1391 in {home_dir}\n"
-            "• Working (32m 09s • esc to interrupt)\n"
+            "diff: added check for authentication required\n"
+            f"• Opened PR #42 in {home_dir}\n"
+            "• Working (05m 00s • esc to interrupt)\n"
             "› Ask Codex to do anything\n"
         )
         state, elapsed, milestone = hb.classify_pane_screen(working_screen)
         self.assertEqual(state, "Working")
-        self.assertEqual(elapsed, "32m 09s")
-        self.assertIn("PR #1391", milestone)
+        self.assertEqual(elapsed, "05m 00s")
+        self.assertIn("PR #42", milestone)
         self.assertNotIn(home_dir, milestone)
 
         idle_screen = (
+            "› private user prompt text that must not become milestone\n"
             "• Completed and stopped.\n"
-            "  Worked for 28m 20s • 10:31 AM\n"
+            "  Worked for 04m 10s • 09:00 AM\n"
             "› Ask Codex to do anything\n"
         )
         state, elapsed, milestone = hb.classify_pane_screen(idle_screen)
         self.assertEqual(state, "Idle")
-        self.assertEqual(elapsed, "28m 20s")
-        self.assertIn("Completed and stopped.", milestone)
+        self.assertEqual(elapsed, "04m 10s")
+        self.assertEqual(milestone, "Completed and stopped.")
 
         prompt_screen = "Do you trust the contents of this directory?\n1. Yes\n"
         state, _, _ = hb.classify_pane_screen(prompt_screen)
         self.assertEqual(state, "TRUST-PROMPT")
 
-    def test_collect_recent_reports_and_queue_counts(self):
+    def test_collect_recent_reports_flat_layout_never_leaks_parent_username(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            run_dir = tmp_path / "fleet-ops" / "worker-a" / "20261129T0700Z"
+            fake_home = Path(tmp) / "fake_os_username"
+            flat_root = fake_home / "reports"
+            run_dir = flat_root / "20261129T0700Z"
             run_dir.mkdir(parents=True)
             (run_dir / "brief.md").write_text("brief", encoding="utf-8")
             (run_dir / "canary.json").write_text("{}", encoding="utf-8")
 
-            q_dir = tmp_path / "queues" / "leads"
-            q_dir.mkdir(parents=True)
-            (q_dir / "SampleMech.jsonl").write_text('{"a":1}\n{"a":2}\n\n', encoding="utf-8")
-
-            reports = hb.collect_recent_reports([str(tmp_path / "fleet-ops")])
+            reports = hb.collect_recent_reports([str(flat_root)])
             self.assertEqual(len(reports), 1)
-            self.assertEqual(reports[0]["claw"], "worker-a")
-            self.assertEqual(reports[0]["run"], "20261129T0700Z")
+            self.assertEqual(reports[0]["claw"], "reports")
+            self.assertNotIn("fake_os_username", json.dumps(reports))
             self.assertTrue(reports[0]["has_canary_json"])
             self.assertFalse(reports[0]["has_report_md"])
             hb.assert_payload_sanitized(json.dumps(reports))
 
-            counts = hb.collect_queue_counts({"cross_mech_leads": str(q_dir)})
-            self.assertEqual(counts, {"cross_mech_leads": 2})
-
-    def test_build_launchagent_plist_avoids_tmp(self):
+    def test_collect_queue_counts_sanitizes_keys_and_skips_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            script = tmp_path / "vpn_status_heartbeat.py"
-            script.write_text("# stub", encoding="utf-8")
-            cfg = tmp_path / "cfg.json"
-            log = tmp_path / "agent-work" / "hb.log"
-            raw = hb.build_launchagent_plist(script, cfg, log, interval_seconds=180)
+            q_dir = Path(tmp) / "queues"
+            q_dir.mkdir(parents=True)
+            (q_dir / "SampleMech.jsonl").write_text('{"a":1}\n{"a":2}\n\n', encoding="utf-8")
+            (q_dir / "dir_named.jsonl").mkdir()
+
+            counts = hb.collect_queue_counts({"leads_for_box" + ".local": str(q_dir)})
+            self.assertEqual(counts, {"leads_for_[HOST]": 2})
+            hb.assert_payload_sanitized(json.dumps(counts))
+
+    def test_build_launchagent_plist_resolves_paths_and_rejects_tmp_and_bad_interval(self):
+        self.assertNotIn("/tmp", str(hb.DEFAULT_LOG_PATH))
+        with tempfile.TemporaryDirectory() as tmp:
+            # Put test files under a non-/tmp parent by using REPO_ROOT/.temp if needed,
+            # or verify rejection of /tmp explicitly and acceptance of a non-/tmp log path.
+            non_tmp_log = REPO_ROOT / ".temp" / "test-hb.log"
+            script = Path(tmp) / "vpn_status_heartbeat.py"
+            cfg = Path(tmp) / "cfg.json"
+            raw = hb.build_launchagent_plist(script, cfg, non_tmp_log, interval_seconds=180)
             parsed = plistlib.loads(raw)
             self.assertEqual(parsed["Label"], "com.xmechbay.vpn-status-heartbeat")
             self.assertEqual(parsed["StartInterval"], 180)
-            self.assertTrue(parsed["RunAtLoad"])
-            self.assertIn("--publish", parsed["ProgramArguments"])
-            self.assertEqual(parsed["StandardOutPath"], str(log))
+            self.assertTrue(Path(parsed["ProgramArguments"][1]).is_absolute())
+            self.assertTrue(Path(parsed["ProgramArguments"][3]).is_absolute())
+            self.assertEqual(parsed["StandardOutPath"], str(non_tmp_log.resolve()))
 
-    def test_detect_vpn_likely_active_uses_configured_domains(self):
+            with self.assertRaisesRegex(ValueError, "/tmp"):
+                hb.build_launchagent_plist(script, cfg, Path("/tmp/bad.log"), interval_seconds=180)
+            with self.assertRaisesRegex(ValueError, "interval_seconds"):
+                hb.build_launchagent_plist(script, cfg, non_tmp_log, interval_seconds=0)
+
+    def test_load_config_enforces_0600_and_validates_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "hb.json"
+            cfg_path.write_text(json.dumps({"gist_id": "a" * 32}), encoding="utf-8")
+            os.chmod(cfg_path, 0o644)
+            with self.assertRaises(PermissionError):
+                hb.load_config(cfg_path)
+
+            os.chmod(cfg_path, 0o600)
+            self.assertEqual(hb.load_config(cfg_path)["gist_id"], "a" * 32)
+
+            cfg_path.write_text(json.dumps({"report_roots": "~/scalar-string"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "report_roots"):
+                hb.load_config(cfg_path)
+
+            cfg_path.write_text(json.dumps({"vpn_domains": "corp.example.net"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "vpn_domains"):
+                hb.load_config(cfg_path)
+
+    def test_collect_tmux_sessions_reports_unavailable_when_missing(self):
+        with mock.patch.object(hb, "_find_binary", return_value=None):
+            status, sessions = hb.collect_tmux_sessions()
+            self.assertEqual(status, "unavailable")
+            self.assertEqual(sessions, [])
+
+    def test_detect_vpn_likely_active_handles_missing_scutil_and_domains(self):
+        with mock.patch.object(hb, "_run_cmd", return_value=(127, "", "not found")):
+            self.assertIsNone(hb.detect_vpn_likely_active())
         with mock.patch.object(
             hb,
             "_run_cmd",
@@ -135,6 +243,22 @@ class VpnStatusHeartbeatTests(unittest.TestCase):
             ],
         ):
             self.assertTrue(hb.detect_vpn_likely_active(vpn_domains=("corp.example.net",)))
+
+    def test_format_read_report_handles_malformed_and_naive_timestamps(self):
+        out_none = hb.format_read_report({"host_label": "h1", "collected_at_utc": None})
+        self.assertIn("Host: h1 | Collected: unknown", out_none)
+        out_naive = hb.format_read_report({"host_label": "h1", "collected_at_utc": "2026-11-29T00:00:00"})
+        self.assertIn("Host: h1 | Collected: 2026-11-29T00:00:00", out_naive)
+
+    def test_cli_session_prefix_overrides_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "hb.json"
+            cfg_path.write_text(json.dumps({"session_prefix": "from-cfg-"}), encoding="utf-8")
+            os.chmod(cfg_path, 0o600)
+            with mock.patch.object(hb, "collect_heartbeat", return_value={"sessions": []}) as mocked:
+                rc = hb.main(["--config", str(cfg_path), "--session-prefix", "from-cli-", "--dry-run"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(mocked.call_args.kwargs["session_prefix"], "from-cli-")
 
 
 if __name__ == "__main__":
