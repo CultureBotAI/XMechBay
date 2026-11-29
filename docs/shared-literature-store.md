@@ -187,6 +187,82 @@ module's `get` for on-demand access. Keep an acquisition in its durable original
 location until its bytes and central copy have been verified; importing does
 not authorize cleanup.
 
+## Dedicated SSH service authorization
+
+When a worker needs a new SSH identity for this service, use a dedicated key
+whose private part stays on that worker. Do not grant it unrestricted shell
+access to the hub. OpenSSH's `restrict` option disables forwarding, PTY requests
+and user SSH startup hooks, but does not restrict the requested command by
+itself. Pair it with the forced-command gate in `scripts/literature_ssh_gate.py`
+(issue #45). The existing store, sync protocol and runtime release are unchanged.
+
+Deploy the reviewed gate separately, for example under an absolute
+`ssh-gates/<gate-file-sha256>/` directory. Verify its exact source hash and
+readback; use a user-owned directory with mode `0500` and gate file `0444`.
+Do not add the gate to an existing runtime release: that release must still
+contain exactly its original two files. The configured runtime script must
+point to `literature_sync.py` inside its content-addressed, user-owned `0500`
+release; the gate rechecks both `0444` source files and the aggregate release
+hash before every operation. Allowed stores must already exist as real,
+user-owned `0700` directories without symlink ancestors.
+
+The following authorization-line template is illustrative, not a command to
+append automatically. Replace all example paths and the public-key placeholder
+with the reviewed private deployment values, preserving one physical line:
+
+```text
+restrict,command="/usr/bin/python3 -I -B /example/ssh-gates/GATE_SHA/literature_ssh_gate.py --python /usr/bin/python3 --script /example/runtime/releases/RUNTIME_SHA/literature_sync.py --root /example/Literature" ssh-ed25519 PUBLIC_KEY literature-sync
+```
+
+The gate accepts only the exact existing peer command shape and the operations
+`inventory`, `object-read`, `object-write`, and `records-write-complete`.
+Object operations require one lowercase SHA-256 digest. Shell/subsystem
+requests, alternate interpreters or releases, unlisted roots, extra arguments,
+and incomplete-record writes are refused. The gate parses the requested
+command without evaluating it, reconstructs fixed execution arguments, clears
+inherited environment values, disables Python environment and user-site
+injection, and closes descriptors other than protocol stdin/stdout/stderr.
+Refusals do not print the original command or configured paths.
+
+`--root` can be repeated for up to eight explicitly reviewed roots, allowing an
+isolated synthetic canary and production store during setup. After verifying
+the canary, tighten the authorization line to the production root only. Each
+allowed root grants access to its complete publication store; this is not
+per-article authorization. The gate neither installs keys nor changes SSH
+daemon settings.
+
+Back up the client's SSH configuration and the server's effective
+authorized-keys file beside their originals before additive edits. Preserve
+existing entries. Add the service public key with its forced command and use
+an owner-only authorization file. Keep the service identity and authorization
+files outside Git. A service-specific client alias can select the key and a
+private known-hosts file containing a separately verified server public key:
+
+```text
+Host literature-hub
+    HostName hub.example.invalid
+    User example-user
+    IdentityFile ~/.ssh/literature_sync_ed25519
+    IdentitiesOnly yes
+    BatchMode yes
+    StrictHostKeyChecking yes
+    UserKnownHostsFile ~/.ssh/literature_known_hosts
+```
+
+Place the alias before matching general defaults and inspect its effective
+configuration; SSH identity-file entries can accumulate across matching
+blocks. Use this alias as the hub's `host` in the worker's backed-up private
+sync configuration. A private `known_hosts_file` in that configuration can
+also pin the server trust used by the sync transport. Authentication must work
+without prompts in the actual scheduled environment.
+
+Canary one synthetic publication through the actual alias and forced command,
+verify nonempty exact persisted bytes, and confirm that arbitrary commands and
+alternate-root requests fail. Local gate tests alone do not establish SSH
+authentication, authorized-key restrictions, or remote deployment. Revoke this
+service's authorization by removing only its exact public-key entry after
+preserving the current file; do not remove unrelated keys or publications.
+
 ## Updating or restoring an installation
 
 An identical apply verifies the existing loaded job without rewriting files.
