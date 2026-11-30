@@ -2069,5 +2069,264 @@ class IssueBacklogDiscoveryAndMergeAuthorityTests(unittest.TestCase):
         self.assertIn("| h\\|1 | c\\|a | r\\|1 |", md)
 
 
+class CohortRolesDraftClosureTests(unittest.TestCase):
+    """Synthetic tests for disjoint cohort_mechs, held_mechs, green_drafts, and 9-step closure_policy briefs."""
+
+    def _cohort_cfg(self, **extra):
+        claws = {
+            "io-eco": {
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-eco",
+                "brief_dir": "~/agent-work/claw/fleet-ops/io-eco",
+                "roles": ["discovery_supervisor"], "cohort_mechs": ["EcoMechA", "EcoMechB"],
+            },
+            "io-chem": {
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-chem",
+                "brief_dir": "~/agent-work/claw/fleet-ops/io-chem",
+                "roles": ["discovery_supervisor"], "cohort_mechs": ["ChemMechA"], "mechs": [],
+            },
+            "io-cell": {
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-cell",
+                "brief_dir": "~/agent-work/claw/fleet-ops/io-cell",
+                "roles": ["discovery_supervisor"], "cohort_mechs": ["CellMechA"],
+            },
+            "io-spec": {
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-spec",
+                "brief_dir": "~/agent-work/claw/fleet-ops/io-spec",
+                "roles": ["cycle_supervisor"], "mechs": ["PinnedSpecMech"],
+            },
+            "compute-steward": {
+                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "claw-steward",
+                "brief_dir": "~/agent-work/claw/fleet-ops/compute-steward",
+                "roles": ["stewardship_supervisor"], "mechs": ["*"],
+            },
+            "compute-infra": {
+                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "claw-infra",
+                "brief_dir": "~/agent-work/claw/fleet-ops/compute-infra",
+                "roles": ["infrastructure_supervisor"], "mechs": [], "accept_infra_cohorts": True,
+            },
+            "compute-closure": {
+                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "claw-closure",
+                "brief_dir": "~/agent-work/claw/fleet-ops/compute-closure",
+                "roles": ["closure_steward"], "mechs": [],
+            },
+        }
+        base = {"claws": claws, "mech_owner": {}, "held_mechs": ["HeldMech"]}
+        base.update(extra)
+        return config(**base)
+
+    def test_disjoint_same_host_cohorts_route_by_lane_without_pinned_bypass(self):
+        cfg = self._cohort_cfg()
+        self.assertEqual(OPS.config_findings(cfg), [])
+        # Omitting `mechs` alongside `cohort_mechs` never makes the claw a catch-all
+        self.assertEqual(OPS.claw_mechs(cfg["claws"]["io-eco"]), [])
+
+        cohort_fail_prs = [
+            {"number": n, "title": f"Fail {n}", "draft": False, "updated_at": "2026-11-29T00:00:00Z",
+             "mergeable": "MERGEABLE", "review": None, "checks": "FAILURE"}
+            for n in range(1, 7)
+        ]
+        issues = {
+            "EcoMechA": {
+                "repo": "example-org/EcoMechA", "open_issues": 4, "open_prs": 1,
+                "prs": [{"number": 1, "title": "Green PR", "draft": False, "updated_at": "2026-11-29T00:00:00Z",
+                         "mergeable": "MERGEABLE", "review": "APPROVED", "checks": "SUCCESS"}],
+            },
+            "EcoMechB": {
+                "repo": "example-org/EcoMechB", "open_issues": 2, "open_prs": 1,
+                "prs": [{"number": 9, "title": "Broken", "draft": False, "updated_at": "2026-11-29T00:00:00Z",
+                         "mergeable": "MERGEABLE", "review": None, "checks": "FAILURE"}],
+            },
+            "ChemMechA": {"repo": "example-org/ChemMechA", "open_issues": 1, "open_prs": 6, "prs": cohort_fail_prs},
+            "CellMechA": {"repo": "example-org/CellMechA", "open_issues": 0, "open_prs": 0, "prs": []},
+            "UnlistedMech": {"repo": "example-org/UnlistedMech", "open_issues": 0, "open_prs": 0, "prs": []},
+            "PinnedSpecMech": {"repo": "example-org/PinnedSpecMech", "open_issues": 0, "open_prs": 1, "prs": [
+                {"number": 2, "title": "Fail", "draft": False, "updated_at": "2026-11-29T00:00:00Z",
+                 "mergeable": "MERGEABLE", "review": None, "checks": "FAILURE"}
+            ]},
+        }
+        live = set(cfg["claws"])
+
+        # Healthy cohort Mechs stay in `discover` lane and route to their matching cohort claw
+        self.assertEqual(OPS.mech_lane_label("EcoMechA", cfg, issues=issues), "discover")
+        self.assertEqual(OPS.claw_for_mech("EcoMechA", {}, cfg, live=live, issues=issues), "io-eco")
+        self.assertEqual(OPS.claw_for_mech("CellMechA", {}, cfg, live=live, issues=issues), "io-cell")
+        # Failing PR in EcoMechB moves to `steward` lane -> compute-steward, NEVER io-eco
+        self.assertEqual(OPS.mech_lane_label("EcoMechB", cfg, issues=issues), "steward")
+        self.assertEqual(OPS.claw_for_mech("EcoMechB", {}, cfg, live=live, issues=issues), "compute-steward")
+        # Systemic CI cohort in ChemMechA moves to `infra` lane -> compute-infra, NEVER io-chem
+        self.assertEqual(OPS.mech_lane_label("ChemMechA", cfg, issues=issues), "infra")
+        self.assertEqual(OPS.claw_for_mech("ChemMechA", {}, cfg, live=live, issues=issues), "compute-infra")
+        # Pinned specialist Mech remains `pinned` on io-spec even with a failing PR
+        self.assertEqual(OPS.mech_lane_label("PinnedSpecMech", cfg, issues=issues), "pinned")
+        self.assertEqual(OPS.claw_for_mech("PinnedSpecMech", {}, cfg, live=live, issues=issues), "io-spec")
+        # Unlisted healthy Mech is NOT captured by cohort claws
+        self.assertIsNone(OPS.claw_for_mech("UnlistedMech", {}, cfg, live=live, issues=issues))
+
+    def test_ambiguous_cohort_and_pinned_overlaps_are_flagged_and_rejected(self):
+        cfg = config(
+            claws={
+                "eco-h1": {"host": "h1", "roles": ["discovery_supervisor"], "cohort_mechs": ["OverlapMech", "OnlyH1"]},
+                "eco-h2": {"host": "h2", "roles": ["discovery_supervisor"], "cohort_mechs": ["OverlapMech", "OnlyH2"]},
+                "pin-1": {"host": "h1", "roles": ["cycle_supervisor"], "mechs": ["DualPinMech"]},
+                "pin-2": {"host": "h2", "roles": ["cycle_supervisor"], "mechs": ["DualPinMech"]},
+                "bad-cohort": {
+                    "host": "h3", "roles": ["closure_steward"], "cohort_mechs": ["*"], "mechs": ["ExtraMech"],
+                },
+            },
+            mech_owner={},
+        )
+        titles = [f["title"] for f in OPS.config_findings(cfg)]
+        self.assertIn("role 'discovery_supervisor' assigns OverlapMech to multiple claws (eco-h1, eco-h2)", titles)
+        self.assertIn("pinned ownership for DualPinMech is claimed by multiple claws (pin-1, pin-2)", titles)
+        self.assertTrue(any("bad-cohort" in t and "cohort_mechs must be a list" in t for t in titles), titles)
+        self.assertTrue(any("bad-cohort" in t and "without a supervisor role" in t for t in titles), titles)
+        self.assertTrue(any("bad-cohort" in t and "both cohort_mechs and non-empty mechs" in t for t in titles), titles)
+
+        issues = {
+            "OverlapMech": {"repo": "example-org/OverlapMech", "open_issues": 0, "open_prs": 0, "prs": []},
+            "DualPinMech": {"repo": "example-org/DualPinMech", "open_issues": 0, "open_prs": 0, "prs": []},
+        }
+        # Ambiguous ownership returns None instead of silently picking sorted first claw
+        self.assertIsNone(OPS.claw_for_mech("OverlapMech", {}, cfg, live=set(cfg["claws"]), issues=issues))
+        self.assertIsNone(OPS.claw_for_mech("DualPinMech", {}, cfg, live=set(cfg["claws"]), issues=issues))
+
+    def test_held_mechs_suppress_writer_delegation_but_keep_blockers_and_errors(self):
+        cfg = self._cohort_cfg(held_mechs=["HeldMech", "HeldErrMech"])
+        self.assertEqual(OPS.mech_lane_label("HeldMech", cfg), "held")
+        self.assertIsNone(OPS.claw_for_mech("HeldMech", {}, cfg, live=set(cfg["claws"])))
+        self.assertIsNone(OPS.closure_claw_for_mech("HeldMech", cfg, live=set(cfg["claws"])))
+        self.assertIsNone(OPS.issue_triage_claw_for_mech("HeldMech", cfg, live=set(cfg["claws"])))
+
+        payload = {
+            "mode": "live",
+            "generated_at": "2026-11-29T20:00:00Z",
+            "hosts": [{"key": "laptop-a", "reachable": True, "errors": [], "health": {"status": "ok", "process_status": "ok"}}],
+            "canonical_mechs": ["HeldMech", "HeldErrMech", "EcoMechA"],
+            "sessions": [
+                session("laptop-a", "claw", "sample-claw", "idle", repo="sample-claw", target="%1", tmux="claw-steward", window="primary"),
+                session("laptop-a", "mech", "HeldMech", "APPROVAL", target="T5/1"),
+                session("laptop-a", "mech", "HeldMech", "Goal stalled", target="T6/1"),
+                session("laptop-a", "mech", "HeldMech", "Goal hit usage limits", target="T7/1"),
+            ],
+        }
+        issues = {
+            "HeldMech": {
+                "repo": "example-org/HeldMech", "open_issues": 250, "open_prs": 40,
+                "prs": [{"number": 1, "title": "Broken", "draft": False, "updated_at": "2026-11-29T00:00:00Z",
+                         "mergeable": "MERGEABLE", "review": None, "checks": "FAILURE"}],
+            },
+            "HeldErrMech": {"repo": "example-org/HeldErrMech", "error": "gh timeout"},
+        }
+        findings = OPS.analyze(payload, {}, issues, cfg)
+        titles = [f["title"] for f in findings]
+        # Human blockers, usage limits, and observation errors STAY visible for held Mechs
+        self.assertTrue(any("HeldMech on laptop-a waits for a human (APPROVAL)" in t for t in titles), titles)
+        self.assertIn("HeldMech on laptop-a hit usage limits", titles)
+        self.assertIn("HeldErrMech: GitHub query failed", titles)
+        # Ordinary writer & backlog findings are SUPPRESSED for held Mechs
+        self.assertFalse(any("HeldMech" in t and ("goal stalled" in t or "failing checks" in t or "open PRs" in t) for t in titles), titles)
+        self.assertFalse(any("HeldErrMech" in str(f.get("evidence")) and "no session" in f["title"] for f in findings))
+
+        report = OPS.render_report("run-held", payload, {}, issues, findings, cfg)
+        self.assertIn("| HeldMech | held |", report)
+        self.assertIn("| held |", report)
+
+        # Invalid held_mechs and held_mechs + mech_owner conflict are reported
+        bad_held = config(claws=cfg["claws"], held_mechs=["*", "HeldMech"], mech_owner={"HeldMech": "compute-steward"})
+        bad_titles = [f["title"] for f in OPS.config_findings(bad_held)]
+        self.assertIn("held_mechs must be a list of explicit non-empty Mech names", bad_titles)
+        self.assertTrue(any("held_mechs includes HeldMech" in t for t in bad_titles), bad_titles)
+
+    def test_green_draft_classification_dedup_wip_and_fallback(self):
+        cfg_with_closure = self._cohort_cfg()
+        cfg_with_merge = self._cohort_cfg()
+        cfg_with_merge["claws"]["compute-closure"]["merge_authority"] = "after_per_pr_review"
+        issues = {
+            "EcoMechA": {
+                "repo": "example-org/EcoMechA",
+                "open_issues": 1,
+                "open_prs": 6,
+                "reviewed_draft_heads": ["sha-reviewed-repo"],
+                "prs": [
+                    {"number": 10, "title": "Add candidate record", "draft": True, "updated_at": "2026-11-29T00:00:00Z",
+                     "mergeable": "MERGEABLE", "review": None, "checks": "SUCCESS", "head_sha": "sha-10"},
+                    {"number": 10, "title": "Add candidate record", "draft": True, "updated_at": "2026-11-29T00:00:00Z",
+                     "mergeable": "MERGEABLE", "review": None, "checks": "SUCCESS", "head_sha": "sha-10"},
+                    {"number": 11, "title": "[WIP] Exploring schema ideas", "draft": True, "updated_at": "2026-11-29T00:00:00Z",
+                     "mergeable": "MERGEABLE", "review": None, "checks": "SUCCESS", "head_sha": "sha-11"},
+                    {"number": 12, "title": "Already reviewed draft", "draft": True, "updated_at": "2026-11-29T00:00:00Z",
+                     "mergeable": "MERGEABLE", "review": None, "checks": "SUCCESS", "head_sha": "sha-12", "reviewed_head_sha": "sha-12"},
+                    {"number": 13, "title": "Repo-level reviewed draft", "draft": True, "updated_at": "2026-11-29T00:00:00Z",
+                     "mergeable": "MERGEABLE", "review": None, "checks": "SUCCESS", "head_sha": "sha-reviewed-repo"},
+                    {"number": 14, "title": "Unknown mergeable draft", "draft": True, "updated_at": "2026-11-29T00:00:00Z",
+                     "mergeable": "UNKNOWN", "review": None, "checks": "SUCCESS", "head_sha": "sha-14"},
+                ],
+            }
+        }
+        # Live closure_steward gets pre-undraft classification even when merge_authority is set (never merges drafts)
+        finds = OPS.backlog_findings(issues, cfg_with_merge, {}, live={"compute-closure"})
+        gd = [f for f in finds if "green draft PRs awaiting pre-undraft classification" in f["title"]]
+        self.assertEqual(len(gd), 1)
+        self.assertEqual(gd[0]["owner"], OPS.owner("claw", "compute-closure"))
+        self.assertEqual(gd[0]["evidence"]["prs"], [10])
+        self.assertEqual(gd[0]["evidence"]["draft_heads"], [{"number": 10, "head_sha": "sha-10"}])
+        self.assertEqual(gd[0]["evidence"]["intentional_wip_skipped"], [11])
+        self.assertIn("never undraft or merge automatically", gd[0]["action"])
+        self.assertFalse(any("PRs mergeable with green checks" in f["title"] for f in finds))
+
+        # No live closure_steward -> falls back cleanly to user:merges
+        finds_offline = OPS.backlog_findings(issues, cfg_with_closure, {}, live=set())
+        gd_offline = [f for f in finds_offline if "green draft PRs awaiting pre-undraft classification" in f["title"]]
+        self.assertEqual(len(gd_offline), 1)
+        self.assertEqual(gd_offline[0]["owner"], OPS.owner("user", "merges"))
+        self.assertIn("No live closure_steward in scope", gd_offline[0]["action"])
+
+        # collect_issues captures commit oid as head_sha
+        fake_data = {
+            "r0": {
+                "nameWithOwner": "example-org/EcoMechA",
+                "issues": {"totalCount": 0},
+                "pullRequests": {
+                    "totalCount": 1,
+                    "nodes": [{
+                        "number": 42, "title": "Draft", "isDraft": True, "updatedAt": "2026-11-29T00:00:00Z",
+                        "mergeable": "MERGEABLE", "reviewDecision": None,
+                        "commits": {"nodes": [{"commit": {"oid": "deadbeef1234", "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                    }],
+                },
+            }
+        }
+        with mock.patch.object(OPS, "graphql", lambda chunk: (fake_data, "")):
+            collected = OPS.collect_issues({"EcoMechA": "example-org/EcoMechA"}, batch=1)
+        self.assertEqual(collected["EcoMechA"]["prs"][0]["head_sha"], "deadbeef1234")
+
+    def test_role_briefs_declare_stage_boundaries_and_9step_closure_policy(self):
+        cfg = self._cohort_cfg()
+        disc_brief = OPS.render_brief("r1", "io-eco", cfg["claws"]["io-eco"], [], "~/out", cfg["thresholds"])
+        self.assertIn("Stage 2 `add_records` only", disc_brief)
+        self.assertIn("Stages 3-4 `causal_graphs`/`protein_examples` belong to `stewardship_supervisor`", disc_brief)
+
+        stew_brief = OPS.render_brief("r1", "compute-steward", cfg["claws"]["compute-steward"], [], "~/out", cfg["thresholds"])
+        self.assertIn("Stage 1 `open_issue_triage`", stew_brief)
+        self.assertIn("Stages 3-4 `causal_graphs`/`protein_examples`", stew_brief)
+
+        clos_brief = OPS.render_brief("r1", "compute-closure", cfg["claws"]["compute-closure"], [], "~/out", cfg["thresholds"])
+        for token in (
+            "9-step `closure_policy`", "intentional_wip", "ready_for_undraft_review",
+            "pr_url", "head_sha", "review_verdict", "issues_filed", "checks_verified",
+            "remote_merge_sha", "remote_branch_obligation", "local_cleanup_obligation",
+            "no `--allow-pending-cleanup` bypass", "Never merge, push to another session's branch",
+        ):
+            self.assertIn(token, clos_brief, token)
+
+        merge_claw = dict(cfg["claws"]["compute-closure"], merge_authority="after_per_pr_review")
+        merge_brief = OPS.render_brief("r1", "compute-closure", merge_claw, [], "~/out", cfg["thresholds"])
+        for token in (
+            "9-step `closure_policy`", "Never auto-undraft green drafts",
+            "remote_branch_obligation", "local_cleanup_obligation", "no `--allow-pending-cleanup` bypass",
+        ):
+            self.assertIn(token, merge_brief, token)
+
+
 if __name__ == "__main__":
     unittest.main()

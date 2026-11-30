@@ -15,26 +15,37 @@ must not claim the same ownership boundary without an explicit handoff.
 | --- | --- | --- | --- |
 | Coordinator | *(coordinator session)* | Observe activity, resources and backlog; route findings; prepare a decision list and briefs for the owning supervisors | Does not perform domain work or send input to another supervisor's workers |
 | Cycle supervisor | `cycle_supervisor` | Track all configured stages for its assigned repositories in smaller single-lane deployments; verify closure receipts; diagnose stalls and escalate prompts | Controls only explicitly bound sessions; does not acquire merge or restart authority from its role |
-| Discovery supervisor | `discovery_supervisor` | Run bounded `source_discovery` and net-new `add_records` (`add/...` branches and discovery saturation ledgers) for repositories in the `discover` lane | Does not edit existing records, schemas or workflows; stops opening PRs when a repository reaches its open-PR cap or fails checks |
-| Stewardship supervisor | `stewardship_supervisor` | Run `record_review`, `resolve_review_findings`, `open_issue_triage` and non-cohort failing-PR repair for repositories in the `steward` lane; triage-only issue work (label, deduplicate, close obsolete) for `discover`-lane repositories kept there by `discover_ignores_issue_backlog` | Pauses net-new record additions until open PRs and status checks clear; never edits records or opens PRs for a triage-only repository; does not merge PRs |
-| Infrastructure supervisor | `infrastructure_supervisor` | Fix shared CI, schema and workflow causes once on `main`, maintain shared exporters/infrastructure tasks, and bootstrap explicitly assigned repositories (`infra` lane) | Does not mass-edit scientific claims across open PR branches when one base-branch fix resolves the cohort |
-| Closure steward | `closure_steward` | Review mergeable green PR heads and triage stale drafts read-only via `gh`; file defect issues; record verified merge candidates for the operator; with an owner-granted `merge_authority`, merge Mech-repository PRs after its own review of the exact head | Never merges without that grant, never merges infrastructure repositories, never pushes to another session's branch, substitutes batch sampling for per-PR diff review, or edits repository checkouts |
+| Discovery supervisor | `discovery_supervisor` | Run Stage 2 bounded `source_discovery` and net-new `add_records` (`add/...` branches and discovery saturation ledgers) for repositories in the `discover` lane (optionally scoped to disjoint `cohort_mechs`) | Does not edit existing records (Stages 3–4 `causal_graphs`/`protein_examples` belong to `stewardship_supervisor`), schemas or workflows; stops opening PRs when a repository reaches its open-PR cap or fails checks |
+| Stewardship supervisor | `stewardship_supervisor` | Run Stage 1 `open_issue_triage`, Stages 3–4 existing-record curation (`causal_graphs`, `protein_examples`), Stage 5 `record_review`, Stage 6 `resolve_review_findings` and non-cohort failing-PR repair for repositories in the `steward` lane; triage-only issue work (label, deduplicate, close obsolete) for `discover`-lane repositories kept there by `discover_ignores_issue_backlog` | Pauses net-new record additions until open PRs and status checks clear; never edits records or opens PRs for a triage-only repository; does not merge PRs |
+| Infrastructure supervisor | `infrastructure_supervisor` | Run Stage 7 `infra_tasks` (`INFRA_TASKS.md`), fix shared CI, schema and workflow causes once on `main`, maintain shared exporters/infrastructure tasks, and bootstrap explicitly assigned repositories (`infra` lane) | Does not mass-edit scientific claims across open PR branches when one base-branch fix resolves the cohort |
+| Closure steward | `closure_steward` | Enforce the 9-step `closure_policy` read-only via `gh`: review mergeable green PR heads, classify green draft PRs (`intentional_wip` vs `ready_for_undraft_review`), triage stale drafts, file defect issues, and record exact-head per-PR closure evidence (`pr_url`, `head_sha`, `review_verdict`, `issues_filed`, `checks_verified`, `remote_merge_sha`, `remote_branch_obligation`, `local_cleanup_obligation`); with an owner-granted `merge_authority`, merge non-draft Mech-repository PRs after its own review of the exact head | Never merges without that grant, never auto-undrafts green drafts, never bypasses cleanup (`--allow-pending-cleanup` is disallowed; strict `blocked_closure_holds_goal`), never merges infrastructure repositories, never pushes to another session's branch, substitutes batch sampling for per-PR diff review, or edits repository checkouts |
 | Fleet maintainer | `fleet_maintainer` | Run read-only space/session inventories first, clean approved regenerable scratch on its host, refresh checkouts at idle checkpoints, and retire duplicate/completed loops via graceful exit | Does not change scientific content, touch unreachable hosts, or treat generic maintenance guidance as permission to remove data |
 
 The owning repository session remains responsible for its changes and evidence.
-A closure receipt should identify the reviewed head, checks, findings and their
-disposition, and any human decision still required. A supervisor verifies the
+A 9-step `closure_policy` receipt records per-PR exact-head evidence: `pr_url`,
+`head_sha`, `review_verdict`, `issues_filed`, `checks_verified`,
+`remote_merge_sha` (distinguishing merge-queue submission from actual remote
+merge), and separate `remote_branch_obligation` and writer-host
+`local_cleanup_obligation` states (`pending`, `unverified_offline`, `verified`).
+`blocked_closure_holds_goal` remains strict with no `--allow-pending-cleanup`
+bypass: if a writer host is offline when a PR merges remotely, record
+`local_cleanup_obligation: unverified_offline` and route local branch/worktree
+cleanup back to that host when connectivity returns. A supervisor verifies the
 receipt against the actual repository state before advancing the cycle.
 
 **Merge authority is explicit and specific to the current task.** Green CI,
 historical approval, a role assignment or a policy document does not authorize
-a merge. Without the owner's approval, record the PR and decision needed, mark
-the closure as held, and route it to the owner's decision list. Subsequent work
-may proceed only if the configured cycle permits that held state. An owner who
-wants a closure steward to merge records that grant in private configuration
-(`merge_authority: "after_per_pr_review"`): Mech repositories only, after the
-steward's own adversarial review of the exact head SHA, with every check green
-and nothing awaiting the owner's decision. Each merge is pinned with
+a merge or an undraft. Without the owner's approval, record the PR and decision
+needed, mark the closure as held, and route it to the owner's decision list.
+Green draft PRs (`mergeable == "MERGEABLE"` and `checks == "SUCCESS"`,
+excluding intentional WIP drafts and already-reviewed heads) are classified
+read-only as `intentional_wip` vs `ready_for_undraft_review`; undraft authority
+stays separate from merge authority. Subsequent work may proceed only if the
+configured cycle permits that held state. An owner who wants a closure steward
+to merge records that grant in private configuration
+(`merge_authority: "after_per_pr_review"`): non-draft Mech repositories only,
+after the steward's own adversarial review of the exact head SHA, with every
+check green and nothing awaiting the owner's decision. Each merge is pinned with
 `--match-head-commit` and logged in the steward's report. Related
 external discussion: [held closure handling](https://github.com/CultureBotAI/culturebotai-claw/issues/1248).
 
@@ -60,10 +71,11 @@ backlog state (unless pinned via `mech_owner` or an explicit writer
 
 | Lane | Entry condition | Active writer | Concurrent read-only / hygiene lanes |
 | --- | --- | --- | --- |
-| `pinned` | Explicit `mech_owner` entry or writer `claws.<key>.mechs` list (for example, bootstrap repositories) | Configured supervisor claw | `closure_steward` (read-only diff/draft review via `gh`), `fleet_maintainer` (host-local hygiene) |
-| `infra` | Systemic check-failure cohort (`>= pr_ci_cohort_min` and `>= pr_ci_cohort_ratio` failing PRs) | `infrastructure_supervisor` (when `accept_infra_cohorts` is enabled; falls back to `stewardship_supervisor` / `cycle_supervisor`) | `closure_steward` (stale-draft classification via `gh`), `fleet_maintainer` (host-local duplicate-loop inventory) |
-| `steward` | Open PRs `>= pr_backlog_warn`, any non-cohort failing check, truncated PR sample (`open_prs > len(prs)`), or open issues `>= issue_steward_warn` (ignored when `discover_ignores_issue_backlog` is true) | `stewardship_supervisor` (or `cycle_supervisor`) | `closure_steward` (read-only diff review of green PRs via `gh`) |
-| `discover` | Open PRs `< pr_backlog_warn`, zero failing checks across all open PRs, and open issues `< issue_steward_warn` (any issue count when `discover_ignores_issue_backlog` is true) | `discovery_supervisor` (or `cycle_supervisor`) | `closure_steward` (diff review of green PRs via `gh`); with the opt-in, `stewardship_supervisor` triages issues without editing records |
+| `held` | Listed in top-level `held_mechs` (isolated from ordinary fleet delegation) | None (ordinary writer findings suppressed; human blockers and observation errors remain visible) | Coordinator / user handle explicit prompts or observation errors only |
+| `pinned` | Explicit `mech_owner` entry or single writer `claws.<key>.mechs` list (for example, bootstrap or specialist repositories; ambiguous multi-claw claims are rejected) | Configured supervisor claw | `closure_steward` (read-only diff/draft review via `gh`), `fleet_maintainer` (host-local hygiene) |
+| `infra` | Systemic check-failure cohort (`>= pr_ci_cohort_min` and `>= pr_ci_cohort_ratio` failing PRs) | `infrastructure_supervisor` (when `accept_infra_cohorts` is enabled; falls back to `stewardship_supervisor` / `cycle_supervisor`) | `closure_steward` (green-draft and stale-draft classification via `gh`), `fleet_maintainer` (host-local duplicate-loop inventory) |
+| `steward` | Open PRs `>= pr_backlog_warn`, any non-cohort failing check, truncated PR sample (`open_prs > len(prs)`), or open issues `>= issue_steward_warn` (ignored when `discover_ignores_issue_backlog` is true) | `stewardship_supervisor` (or `cycle_supervisor`); also owns Stage 1 `open_issue_triage`, Stages 3–4 existing-record curation (`causal_graphs`, `protein_examples`), and Stages 5–6 review/resolution | `closure_steward` (read-only diff review of green PRs and green-draft classification via `gh`) |
+| `discover` | Open PRs `< pr_backlog_warn`, zero failing checks across all open PRs, and open issues `< issue_steward_warn` (any issue count when `discover_ignores_issue_backlog` is true) | `discovery_supervisor` (Stage 2 net-new `add_records` only; multiple same-host claws may share this role when their `cohort_mechs` lists are explicit, non-wildcard and pairwise disjoint — `cohort_mechs` scopes role routing without creating a `pinned`-lane bypass) or `cycle_supervisor` | `closure_steward` (diff review of green PRs and green-draft classification via `gh`); with the opt-in, `stewardship_supervisor` triages issues without editing records |
 | `unknown` | Backlog unobserved (`--no-issues` or query failure) | `stewardship_supervisor` / `cycle_supervisor` (never triggers blind discovery) | Coordinator restores backlog observation |
 
 **Workload-matched host placement.** Because `discover`, `steward` and `infra`

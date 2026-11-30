@@ -86,6 +86,8 @@ KNOWN_CLAW_ROLES = frozenset({
 })
 # Owner-granted merge scopes a closure_steward claw may hold (private config `merge_authority`).
 MERGE_AUTHORITY_VALUES = frozenset({"after_per_pr_review"})
+CLOSURE_OBLIGATION_STATES = ("pending", "unverified_offline", "verified")
+INTENTIONAL_WIP_RE = re.compile(r"(?i)(?:^|[\s\[\(])(?:wip|do not merge|dnm)(?:[\s\]\):,-]|$)")
 SUPERVISOR_ROLES = frozenset({
     "cycle_supervisor",
     "discovery_supervisor",
@@ -172,6 +174,7 @@ def load_config(path: Path) -> dict:
     config["hosts"] = sections["hosts"]
     for key in ("mech_owner", "repos"):
         config[key] = dict(sections[key])
+    config["held_mechs"] = [] if config.get("held_mechs") is None else config.get("held_mechs")
     return config
 
 
@@ -358,7 +361,7 @@ ISSUES_QUERY_PART = """
     pullRequests(states: OPEN, first: 100, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
       totalCount
       nodes {{ number title isDraft updatedAt mergeable reviewDecision
-               commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }}
+               commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ state }} }} }} }} }}
     }}
   }}"""
 
@@ -401,10 +404,14 @@ def collect_issues(repos: dict, batch: int = 3) -> dict:
             prs = []
             for node in repo["pullRequests"]["nodes"]:
                 commits = node.get("commits", {}).get("nodes") or [{}]
-                rollup = ((commits[-1].get("commit") or {}).get("statusCheckRollup") or {}).get("state")
-                prs.append({"number": node["number"], "title": node["title"], "draft": node["isDraft"],
-                            "updated_at": node["updatedAt"], "mergeable": node["mergeable"],
-                            "review": node["reviewDecision"], "checks": rollup})
+                commit_obj = commits[-1].get("commit") or {}
+                rollup = (commit_obj.get("statusCheckRollup") or {}).get("state")
+                pr_row = {"number": node["number"], "title": node["title"], "draft": node["isDraft"],
+                          "updated_at": node["updatedAt"], "mergeable": node["mergeable"],
+                          "review": node["reviewDecision"], "checks": rollup}
+                if commit_obj.get("oid"):
+                    pr_row["head_sha"] = commit_obj["oid"]
+                prs.append(pr_row)
             out[mech] = {"repo": full, "open_issues": repo["issues"]["totalCount"],
                          "open_prs": repo["pullRequests"]["totalCount"], "prs": prs}
     return out
@@ -452,17 +459,44 @@ def is_writer_claw(claw: object) -> bool:
     return not roles or bool(roles & SUPERVISOR_ROLES)
 
 
+def held_mechs_set(config: dict) -> set:
+    """Valid Mech names explicitly isolated via top-level `held_mechs`."""
+    raw = config.get("held_mechs")
+    if not isinstance(raw, list):
+        return set()
+    return {m.strip() for m in raw if isinstance(m, str) and m.strip() and m.strip() != "*"}
+
+
+def claw_cohort_mechs(claw: object) -> list:
+    """Explicit non-wildcard cohort scope for stage-scoped role routing (never triggers pinned-lane bypass)."""
+    if not isinstance(claw, dict):
+        return []
+    raw = claw.get("cohort_mechs")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for m in raw:
+        if isinstance(m, str):
+            name = m.strip()
+            if name and name != "*" and name not in out:
+                out.append(name)
+    return out
+
+
 def claw_mechs(claw: object) -> list:
-    """Configured Mech scope for a claw.
+    """Configured pinned/catch-all Mech scope for a claw.
 
     An explicit list (`["AlphaMech"]`, `["*"]`, or `[]`) is respected verbatim so `[]` never
-    becomes a catch-all. When `mechs` is omitted (`None`), roleless claws and supervisor claws
+    becomes a catch-all. When `mechs` is omitted (`None`), a claw that declares `cohort_mechs`
+    defaults to `[]` (never becoming a catch-all), roleless claws and supervisor claws
     (`cycle_supervisor`, `discovery_supervisor`, `stewardship_supervisor`) default to `["*"]`,
     while pure `closure_steward`, `fleet_maintainer` and `infrastructure_supervisor` claws default to `[]`."""
     if not isinstance(claw, dict):
         return []
     raw = claw.get("mechs")
     if raw is None:
+        if claw.get("cohort_mechs") is not None:
+            return []
         roles = set(claw_roles(claw))
         if not roles or (roles & {"cycle_supervisor", "discovery_supervisor", "stewardship_supervisor"}):
             return ["*"]
@@ -470,6 +504,34 @@ def claw_mechs(claw: object) -> list:
     if not isinstance(raw, list):
         return []
     return [m.strip() for m in raw if isinstance(m, str) and m.strip()]
+
+
+def claw_role_scope(claw: object) -> list:
+    """Effective Mech scope used during role-based lane routing (cohort_mechs takes precedence over mechs)."""
+    if not isinstance(claw, dict):
+        return []
+    if claw.get("cohort_mechs") is not None:
+        return claw_cohort_mechs(claw)
+    return claw_mechs(claw)
+
+
+def _has_explicit_disjoint_scope(claw: object) -> bool:
+    """True when a claw declares an explicit, non-empty, non-wildcard Mech scope for role sharing."""
+    if not isinstance(claw, dict):
+        return False
+    raw_cohort = claw.get("cohort_mechs")
+    raw_mechs = claw.get("mechs")
+    if raw_cohort is not None:
+        if not isinstance(raw_cohort, list) or not raw_cohort:
+            return False
+        if any(not isinstance(m, str) or not m.strip() or m.strip() == "*" for m in raw_cohort):
+            return False
+        if raw_mechs is not None and (not isinstance(raw_mechs, list) or len(claw_mechs(claw)) > 0):
+            return False
+        return True
+    if not isinstance(raw_mechs, list) or not raw_mechs:
+        return False
+    return not any(not isinstance(m, str) or not m.strip() or m.strip() == "*" for m in raw_mechs)
 
 
 def accepts_infra_cohorts(claw: object) -> bool:
@@ -544,11 +606,27 @@ def mech_mode(mech: str, repo_data: dict | None, thresholds: dict) -> str:
 def issue_triage_claw_for_mech(mech: str, config: dict, live: set | None = None) -> str | None:
     """A stewardship claw (else a cycle supervisor) whose scope covers the Mech, for triage-only
     issue work while the Mech's writer lane is `discover`. Live claws are preferred."""
+    if mech in held_mechs_set(config):
+        return None
     claws = config["claws"]
-    pools = [[key for key, claw in sorted(claws.items())
-              if isinstance(claw, dict) and claw.get("host") and role in claw_roles(claw)
-              and ("*" in claw_mechs(claw) or mech in claw_mechs(claw))]
-             for role in ("stewardship_supervisor", "cycle_supervisor")]
+    pools = []
+    for role in ("stewardship_supervisor", "cycle_supervisor"):
+        explicit_pool = []
+        catchall_pool = []
+        for key, claw in sorted(claws.items()):
+            if not isinstance(claw, dict) or not claw.get("host") or role not in claw_roles(claw):
+                continue
+            scope = claw_role_scope(claw)
+            if mech in scope:
+                explicit_pool.append(key)
+            elif "*" in scope:
+                catchall_pool.append(key)
+        if len(explicit_pool) >= 2:
+            return None  # ambiguous explicit role ownership; never resolve by sort order
+        if explicit_pool:
+            pools.append(explicit_pool)
+        if catchall_pool:
+            pools.append(catchall_pool)
     if live is not None:
         for pool in pools:
             chosen = pick_claw(pool, live, require_live=True)
@@ -561,12 +639,19 @@ def issue_triage_claw_for_mech(mech: str, config: dict, live: set | None = None)
 
 
 def claw_for_mech(mech: str, by_mech: dict, config: dict, live: set | None = None, issues: dict | None = None) -> str | None:
-    """Explicit writer owner, then a writer claw listing the Mech, then role-based lane (`discover`/`steward`/`infra`),
-    then a catch-all supervisor claw on the host of its busiest loop.
+    """Shared writer-routing precedence:
+    1. `held_mechs` -> None (suppressed; never routes ordinary writer work),
+    2. explicit `mech_owner` (must be a writer claw),
+    3. single writer claw listing the Mech in explicit `mechs` (`pinned` lane; >=2 is ambiguous -> None),
+    4. role-based lane (`infra` / `discover` / `steward` / `unknown`, preferring explicit `cohort_mechs`
+       over catch-all `["*"]` and rejecting ambiguous explicit cohort overlap),
+    5. catch-all supervisor claw on the host of its busiest loop.
 
     Only configured writer claws are returned (unknown or non-writer `mech_owner` values are ignored; config_findings
-    reports them). An explicit `mechs: []` or a claw holding only non-writer roles (`closure_steward`, `fleet_maintainer`)
-    never acts as a primary Mech writer."""
+    reports them). An explicit `mechs: []`, `cohort_mechs` without matching lane, or a claw holding only non-writer
+    roles (`closure_steward`, `fleet_maintainer`) never acts as a catch-all primary Mech writer."""
+    if mech in held_mechs_set(config):
+        return None
     claws = config["claws"]
     explicit = config["mech_owner"].get(mech)
     if explicit in claws and is_writer_claw(claws[explicit]):
@@ -577,29 +662,43 @@ def claw_for_mech(mech: str, by_mech: dict, config: dict, live: set | None = Non
         key for key, claw in sorted(claws.items())
         if is_writer_claw(claw) and mech in claw_mechs(claw)
     ]
-    if listed:
-        return pick_claw(listed, live, preferred_hosts, claws)
+    if len(listed) == 1:
+        return listed[0]
+    if len(listed) >= 2:
+        return None  # ambiguous pinned ownership; config_findings reports the overlap
 
     role_mode = has_role_routing(config)
     mode = mech_mode(mech, (issues or {}).get(mech), config["thresholds"]) if role_mode else "unknown"
     if role_mode:
-        def _role_pool(role_name: str, allow_infra_cohorts: bool = False) -> list:
-            out = []
+        def _role_pools(role_name: str, allow_infra_cohorts: bool = False) -> tuple:
+            explicit_pool = []
+            catchall_pool = []
             for key, claw in sorted(claws.items()):
                 if not isinstance(claw, dict) or not claw.get("host") or role_name not in claw_roles(claw):
                     continue
-                scope = claw_mechs(claw)
-                if "*" in scope or mech in scope or (allow_infra_cohorts and accepts_infra_cohorts(claw)):
-                    out.append(key)
-            return out
+                scope = claw_role_scope(claw)
+                if mech in scope:
+                    explicit_pool.append(key)
+                elif "*" in scope or (allow_infra_cohorts and accepts_infra_cohorts(claw)):
+                    catchall_pool.append(key)
+            return explicit_pool, catchall_pool
 
         if mode == "infra":
-            pools = [_role_pool("infrastructure_supervisor", allow_infra_cohorts=True),
-                     _role_pool("stewardship_supervisor"), _role_pool("cycle_supervisor")]
+            role_order = [("infrastructure_supervisor", True), ("stewardship_supervisor", False), ("cycle_supervisor", False)]
         elif mode == "discover":
-            pools = [_role_pool("discovery_supervisor"), _role_pool("cycle_supervisor")]
+            role_order = [("discovery_supervisor", False), ("cycle_supervisor", False)]
         else:
-            pools = [_role_pool("stewardship_supervisor"), _role_pool("cycle_supervisor")]
+            role_order = [("stewardship_supervisor", False), ("cycle_supervisor", False)]
+
+        pools = []
+        for role_name, allow_infra in role_order:
+            explicit_pool, catchall_pool = _role_pools(role_name, allow_infra_cohorts=allow_infra)
+            if len(explicit_pool) >= 2:
+                return None  # ambiguous explicit role ownership; never resolve by sort order
+            if explicit_pool:
+                pools.append(explicit_pool)
+            if catchall_pool:
+                pools.append(catchall_pool)
 
         if live is not None:
             for pool in pools:
@@ -626,6 +725,8 @@ def claw_for_mech(mech: str, by_mech: dict, config: dict, live: set | None = Non
 
 
 def closure_claw_for_mech(mech: str, config: dict, by_mech: dict | None = None, live: set | None = None) -> str | None:
+    if mech in held_mechs_set(config):
+        return None
     claws = config["claws"]
     candidates = []
     for key, claw in sorted(claws.items()):
@@ -935,6 +1036,14 @@ def mech_owner(mech: str, by_mech: dict, config: dict, live: set | None = None, 
 def config_findings(config: dict) -> list:
     """Configuration errors that would misroute work."""
     out = []
+    raw_held = config.get("held_mechs")
+    if raw_held is not None and (
+        not isinstance(raw_held, list)
+        or any(not isinstance(m, str) or not m.strip() or m.strip() == "*" for m in raw_held)
+    ):
+        out.append(finding("warning", "observation", "held_mechs must be a list of explicit non-empty Mech names",
+                           "Set held_mechs to a list of Mech names (not '*') or [].", owner("user", "config")))
+    held = held_mechs_set(config)
     for mech, key in sorted(config["mech_owner"].items()):
         if key not in config["claws"]:
             out.append(finding("warning", "observation", f"mech_owner names unknown claw {key!r} for {mech}",
@@ -943,6 +1052,10 @@ def config_findings(config: dict) -> list:
             out.append(finding("warning", "observation", f"mech_owner assigns {mech} to non-writer claw {key!r}",
                                "Assign a supervisor claw or add a supervisor role; the Mech falls back to default writer routing.",
                                owner("user", "config"), mech=mech))
+        if mech in held:
+            out.append(finding("warning", "observation", f"held_mechs includes {mech}, which is also configured in mech_owner",
+                               "Remove the Mech from mech_owner while it is held, or remove it from held_mechs to resume delegation.",
+                               owner("user", "config"), mech=mech))
     opt_in = config["thresholds"].get("discover_ignores_issue_backlog")
     if not isinstance(opt_in, bool):
         out.append(finding("warning", "observation", "thresholds.discover_ignores_issue_backlog must be a boolean",
@@ -950,6 +1063,8 @@ def config_findings(config: dict) -> list:
     roles_by_host = defaultdict(lambda: defaultdict(list))
     tmux_by_host = defaultdict(lambda: defaultdict(list))
     brief_dir_by_host = defaultdict(lambda: defaultdict(list))
+    pinned_by_mech = defaultdict(list)
+    role_mech_claims = defaultdict(lambda: defaultdict(list))
     for key, claw in sorted(config["claws"].items()):
         if not isinstance(claw, dict) or not claw.get("host"):
             out.append(finding("warning", "observation", f"claw {key!r} has no host", "Set its host in the config.", owner("user", "config")))
@@ -958,6 +1073,19 @@ def config_findings(config: dict) -> list:
         if raw_mechs is not None and (not isinstance(raw_mechs, list) or any(not isinstance(m, str) or not m.strip() for m in raw_mechs)):
             out.append(finding("warning", "observation", f"claw {key!r} mechs must be a list of non-empty strings",
                                "Set mechs to a list of Mech names, ['*'], or [].", owner("user", "config")))
+        raw_cohort = claw.get("cohort_mechs")
+        if raw_cohort is not None:
+            if not isinstance(raw_cohort, list) or any(not isinstance(m, str) or not m.strip() or m.strip() == "*" for m in raw_cohort):
+                out.append(finding("warning", "observation", f"claw {key!r} cohort_mechs must be a list of explicit non-empty Mech names (not '*')",
+                                   "Set cohort_mechs to explicit Mech names or omit it.", owner("user", "config")))
+            if not (is_writer_claw(claw) and (set(claw_roles(claw)) & SUPERVISOR_ROLES)):
+                out.append(finding("warning", "observation", f"claw {key!r} sets cohort_mechs without a supervisor role",
+                                   "cohort_mechs only applies to supervisor claws; add a supervisor role or remove cohort_mechs.",
+                                   owner("user", "config")))
+            if raw_mechs is not None and isinstance(raw_mechs, list) and len(claw_mechs(claw)) > 0:
+                out.append(finding("warning", "observation", f"claw {key!r} sets both cohort_mechs and non-empty mechs",
+                                   "Use cohort_mechs with mechs: [] (or omitted) for role-scoped cohorts, or mechs alone for pinned ownership.",
+                                   owner("user", "config")))
         raw_closure = claw.get("closure_mechs")
         if raw_closure is not None and (not isinstance(raw_closure, list) or any(not isinstance(m, str) or not m.strip() for m in raw_closure)):
             out.append(finding("warning", "observation", f"claw {key!r} closure_mechs must be a list of non-empty strings",
@@ -1003,11 +1131,36 @@ def config_findings(config: dict) -> list:
                                        f"Use roles from {sorted(KNOWN_CLAW_ROLES)}.", owner("user", "config")))
                 else:
                     roles_by_host[claw["host"]][role].append(key)
+                    if role in SUPERVISOR_ROLES:
+                        for mech in sorted({m for m in claw_role_scope(claw) if m != "*"}):
+                            role_mech_claims[role][mech].append(key)
+        if is_writer_claw(claw):
+            for mech in sorted({m for m in claw_mechs(claw) if m != "*"}):
+                pinned_by_mech[mech].append(key)
     for host, role_map in sorted(roles_by_host.items()):
         for role, keys in sorted(role_map.items()):
             if len(keys) >= 2:
+                if role in SUPERVISOR_ROLES:
+                    scopes = [claw_role_scope(config["claws"][k]) for k in keys]
+                    all_explicit = all(_has_explicit_disjoint_scope(config["claws"][k]) for k in keys)
+                    all_sets = [set(s) for s in scopes]
+                    disjoint = all_explicit and sum(len(s) for s in all_sets) == len(set().union(*all_sets))
+                    if disjoint:
+                        continue
                 out.append(finding("warning", "observation", f"host {host!r} assigns role {role!r} to multiple claws ({', '.join(keys)})",
-                                   "Give at most one claw per host each role so delegation is unambiguous.", owner("user", "config"), host=host))
+                                   "Give at most one claw per host each role, or give same-host supervisor claws explicit, non-wildcard, pairwise-disjoint Mech scopes.",
+                                   owner("user", "config"), host=host))
+    for mech, keys in sorted(pinned_by_mech.items()):
+        if len(keys) >= 2 and mech not in config["mech_owner"]:
+            out.append(finding("warning", "observation", f"pinned ownership for {mech} is claimed by multiple claws ({', '.join(sorted(keys))})",
+                               "List the Mech in at most one writer claw's mechs list or disambiguate with mech_owner.",
+                               owner("user", "config"), mech=mech))
+    for role, mech_map in sorted(role_mech_claims.items()):
+        for mech, keys in sorted(mech_map.items()):
+            if len(keys) >= 2:
+                out.append(finding("warning", "observation", f"role {role!r} assigns {mech} to multiple claws ({', '.join(sorted(keys))})",
+                                   "Keep explicit cohort_mechs/mechs pairwise disjoint across all claws sharing a supervisor role (including across hosts).",
+                                   owner("user", "config"), mech=mech))
     for host, sess_map in sorted(tmux_by_host.items()):
         for sess_name, keys in sorted(sess_map.items()):
             if len(keys) >= 2:
@@ -1387,7 +1540,9 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                 out.append(build_human_blocker_finding(row, role_subj, role, host, None, where, "agent_message"))
             elif has_composer_draft(row):
                 out.append(build_human_blocker_finding(row, role_subj, role, host, None, where, "pasted_prompt"))
+    held = held_mechs_set(config)
     for mech, rows in sorted(by_mech.items()):
+        is_held = mech in held
         for row in rows:
             status, host = str(row.get("status", "")), row.get("host_key")
             where = {"host": host, "target": row.get("target_short"), "agent": row.get("agent")}
@@ -1395,15 +1550,17 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                 out.append(build_human_blocker_finding(row, mech, "mech", host, mech, where, "keystroke"))
             elif status.startswith("Goal hit usage limits"):
                 out.append(finding("warning", "activity", f"{mech} on {host} hit usage limits", "Decide whether and when to resume; resumes spend usage.", owner("user", "usage"), host, mech, where))
-            elif status.startswith("Goal stalled"):
+            elif not is_held and status.startswith("Goal stalled"):
                 out.append(finding("warning", "activity", f"{mech} on {host}: goal stalled", "Diagnose the stall from authoritative state (ledger, receipts, GitHub); repair with verified facts or report the blocker.", mech_owner(mech, by_mech, config, live=live, issues=issues), host, mech, where))
-            elif status.startswith("Goal paused"):
+            elif not is_held and status.startswith("Goal paused"):
                 out.append(finding("info", "activity", f"{mech} on {host}: goal paused", "Propose resume or close with the reason; do not resume without approval.", mech_owner(mech, by_mech, config, live=live, issues=issues), host, mech, where))
             if not is_keystroke_prompt_row(row):
                 if is_agent_message_row(row):
                     out.append(build_human_blocker_finding(row, mech, "mech", host, mech, where, "agent_message"))
                 elif has_composer_draft(row):
                     out.append(build_human_blocker_finding(row, mech, "mech", host, mech, where, "pasted_prompt"))
+        if is_held:
+            continue
         states = [str(r.get("status", "")) for r in rows]
         flagged = any(
             s.startswith(("Goal stalled", "Goal paused", "Goal hit usage limits") + HUMAN_PROMPTS)
@@ -1425,7 +1582,7 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
             if lane != "unknown":
                 evidence["mode"] = lane
             out.append(finding("info", "activity", f"{mech}: no session is working", action, m_owner, None, mech, evidence))
-    absent = [mech for mech in (payload.get("canonical_mechs") or []) if isinstance(mech, str) and mech and mech not in by_mech]
+    absent = [mech for mech in (payload.get("canonical_mechs") or []) if isinstance(mech, str) and mech and mech not in by_mech and mech not in held]
     observed_hosts = [h for h in (payload.get("hosts") or ()) if isinstance(h, dict)]
     observed_host_keys = {h.get("key") for h in observed_hosts if isinstance(h.get("key"), str) and h.get("key")}
     expected_hosts = (
@@ -1539,9 +1696,12 @@ def backlog_findings(issues: dict, config: dict, by_mech: dict, live: set | None
     t, out = config["thresholds"], []
     now = datetime.now(timezone.utc)
     coord_maint = owner("xmechbay", "maintenance")
+    held = held_mechs_set(config)
     for mech, repo in sorted(issues.items()):
         if repo.get("error"):
             out.append(finding("warning", "observation", f"{mech}: GitHub query failed", "Check gh authentication and the repository name.", coord_maint, mech=mech, evidence={"error": repo["error"]}))
+            continue
+        if mech in held:
             continue
         prs = repo.get("prs", [])
         open_ready = [p for p in prs if not p["draft"] and p["mergeable"] == "MERGEABLE" and p.get("review") != "CHANGES_REQUESTED"]
@@ -1550,6 +1710,32 @@ def backlog_findings(issues: dict, config: dict, by_mech: dict, live: set | None
         unchecked = [p["number"] for p in open_ready if p["checks"] is None]  # no checks ran: not "green"
         failing = [p["number"] for p in prs if p["checks"] in ("FAILURE", "ERROR")]
         stale = [p["number"] for p in prs if p["draft"] and (now - parse_time(p["updated_at"])).days >= t["pr_stale_days"]]
+        reviewed_draft_heads = {
+            h.strip() for h in (repo.get("reviewed_draft_heads") or ())
+            if isinstance(h, str) and h.strip()
+        }
+        green_drafts = []
+        green_draft_heads = []
+        wip_drafts_skipped = []
+        seen_draft_keys = set()
+        for p in prs:
+            if not (p.get("draft") and p.get("mergeable") == "MERGEABLE"
+                    and p.get("checks") == "SUCCESS" and p.get("review") != "CHANGES_REQUESTED"):
+                continue
+            title = str(p.get("title") or "")
+            if p.get("intentional_wip") is True or INTENTIONAL_WIP_RE.search(title):
+                wip_drafts_skipped.append(p["number"])
+                continue
+            raw_sha = p.get("head_sha")
+            head_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+            if head_sha and (p.get("reviewed_head_sha") == head_sha or head_sha in reviewed_draft_heads):
+                continue
+            dedup_key = (p["number"], head_sha)
+            if dedup_key in seen_draft_keys:
+                continue
+            seen_draft_keys.add(dedup_key)
+            green_drafts.append(p["number"])
+            green_draft_heads.append({"number": p["number"], "head_sha": head_sha})
         closure_key = closure_claw_for_mech(mech, config, by_mech=by_mech, live=live)
         merging_key = (closure_key if closure_key and has_merge_authority(config["claws"].get(closure_key))
                        and not is_infra_repo(config, repo.get("repo")) else None)
@@ -1568,6 +1754,26 @@ def backlog_findings(issues: dict, config: dict, by_mech: dict, live: set | None
                                "Review each exact PR head read-only via gh, file issues for any defects, and record verified merge candidates without merging or editing branches.",
                                owner("claw", closure_key), mech=mech,
                                evidence={"repo": repo["repo"], "prs": unreviewed_ready[:30], "mergeable_without_checks": unchecked[:30]}))
+        if green_drafts:
+            gd_owner = owner("claw", closure_key) if closure_key else owner("user", "merges")
+            gd_action = (
+                "Inspect each green draft PR head read-only via gh, classify intentional_wip vs ready_for_undraft_review, "
+                "record exact head SHA and findings, and leave undraft/merge decisions to the owner (never undraft or merge automatically)."
+                if closure_key else
+                "No live closure_steward in scope: inspect each green draft PR head to classify intentional_wip vs "
+                "ready_for_undraft_review before undrafting; undrafting and merging stay separate owner decisions."
+            )
+            out.append(finding(
+                "info", "backlog", f"{mech}: {len(green_drafts)} green draft PRs awaiting pre-undraft classification",
+                gd_action, gd_owner, mech=mech,
+                evidence={
+                    "repo": repo["repo"],
+                    "prs": green_drafts[:30],
+                    "draft_heads": green_draft_heads[:30],
+                    "classification": "pre_undraft_readiness",
+                    "intentional_wip_skipped": wip_drafts_skipped[:30],
+                },
+            ))
         if failing:
             out.append(finding("warning", "backlog", f"{mech}: {len(failing)} PRs with failing checks",
                                "Fix or close each failing PR; file an issue for any infrastructure cause.", mech_owner(mech, by_mech, config, live=live, issues=issues), mech=mech, evidence={"repo": repo["repo"], "prs": failing[:30]}))
@@ -1633,6 +1839,8 @@ def owner_label(o: dict) -> str:
 
 
 def mech_lane_label(mech: str, config: dict, issues: dict | None = None) -> str:
+    if mech in held_mechs_set(config):
+        return "held"
     explicit = config["mech_owner"].get(mech)
     if explicit in config["claws"] and is_writer_claw(config["claws"][explicit]):
         return "pinned"
@@ -1689,6 +1897,7 @@ def render_report(run_id: str, payload: dict, resources: dict, issues: dict, fin
             f"{hb_counts['agent_message']} agent messages awaiting reply, "
             f"{hb_counts['pasted_prompt']} pasted/unsent composer prompts)."
         )
+    held = held_mechs_set(config)
     if role_mode:
         lines += ["", "### Claw roles", ""]
         for key, claw in sorted(config["claws"].items()):
@@ -1699,12 +1908,14 @@ def render_report(run_id: str, payload: dict, resources: dict, issues: dict, fin
         for mech in sorted(set(by_mech) | {m for m in (payload.get("canonical_mechs") or []) if isinstance(m, str) and m}):
             states = ", ".join(session_state_cell(r) for r in by_mech.get(mech, [])) or "none"
             lane = mech_lane_label(mech, config, issues=issues)
-            lines.append(f"| {mech} | {lane} | {states} | {claw_for_mech(mech, by_mech, config, live, issues=issues) or 'unassigned'} |")
+            resp = "held" if mech in held else (claw_for_mech(mech, by_mech, config, live, issues=issues) or "unassigned")
+            lines.append(f"| {mech} | {lane} | {states} | {resp} |")
     else:
         lines += ["", "| Mech | Sessions (host: state) | Responsible claw |", "|---|---|---|"]
         for mech in sorted(set(by_mech) | {m for m in (payload.get("canonical_mechs") or []) if isinstance(m, str) and m}):
             states = ", ".join(session_state_cell(r) for r in by_mech.get(mech, [])) or "none"
-            lines.append(f"| {mech} | {states} | {claw_for_mech(mech, by_mech, config, live, issues=issues) or 'unassigned'} |")
+            resp = "held" if mech in held else (claw_for_mech(mech, by_mech, config, live, issues=issues) or "unassigned")
+            lines.append(f"| {mech} | {states} | {resp} |")
     if issues:
         lines += ["", "## Backlog", "", "| Mech | Repository | Open issues | Open PRs | Drafts | Failing checks |", "|---|---|---:|---:|---:|---:|"]
         for mech, repo in sorted(issues.items()):
@@ -1749,31 +1960,43 @@ def render_report(run_id: str, payload: dict, resources: dict, issues: dict, fin
 
 ROLE_BRIEF_RULES = {
     "discovery_supervisor": (
-        "- Discovery lane: create net-new record files and source saturation ledgers only (`add/...` branches under "
-        "`~/agent-work/<Mech>-discovery/`). Do not edit existing records, schemas or workflows, and stop opening new PRs "
-        "on any Mech that reaches {pr_cap} open PRs or a failing check."
+        "- Discovery lane (Stage 2 `add_records` only): create net-new record files and source saturation ledgers only "
+        "(`add/...` branches under `~/agent-work/<Mech>-discovery/`). Do not edit existing records (Stages 3-4 "
+        "`causal_graphs`/`protein_examples` belong to `stewardship_supervisor`), schemas or workflows, and stop opening "
+        "new PRs on any Mech that reaches {pr_cap} open PRs or a failing check."
     ),
     "stewardship_supervisor": (
-        "- Stewardship lane: run `record_review`, `resolve_review_findings`, `open_issue_triage` and failing-PR repairs "
-        "under `~/agent-work/<Mech>-steward/`. Pause new record additions on these Mechs until open PRs drop below {pr_cap} "
+        "- Stewardship lane (Stage 1 `open_issue_triage`, Stages 3-4 `causal_graphs`/`protein_examples` existing-record "
+        "edits, Stage 5 `record_review`, Stage 6 `resolve_review_findings`, and non-cohort failing-PR repairs): work under "
+        "`~/agent-work/<Mech>-steward/`. Pause new record additions on these Mechs until open PRs drop below {pr_cap} "
         "and status checks pass."
     ),
     "infrastructure_supervisor": (
-        "- Infrastructure lane: fix shared CI/workflow/schema causes once on `main`, advance `INFRA_TASKS.md` and shared "
-        "exporters, and bootstrap explicitly assigned repositories."
+        "- Infrastructure lane (Stage 7 `infra_tasks`): fix shared CI/workflow/schema causes once on `main`, advance "
+        "`INFRA_TASKS.md` and shared exporters, and bootstrap explicitly assigned repositories."
     ),
     "closure_steward": (
-        "- Closure lane: inspect PR diffs and checks read-only via `gh`, file issues for defects, and prepare per-Mech "
-        "verified merge lists for the user. Never merge, push to another session's branch, or edit Mech checkouts."
+        "- Closure lane (9-step `closure_policy`, read-only): inspect PR diffs and checks on each exact head SHA via `gh`, "
+        "classify green drafts (`intentional_wip` vs `ready_for_undraft_review`) without undrafting, file issues for "
+        "every review defect, verify required fixes on the reviewed head, and record per-PR closure evidence (`pr_url`, "
+        "`head_sha`, `review_verdict`, `issues_filed`, `checks_verified`, `remote_merge_sha`, `remote_branch_obligation`, "
+        "`local_cleanup_obligation` with states `pending`/`unverified_offline`/`verified`; strict `blocked_closure_holds_goal` "
+        "with no `--allow-pending-cleanup` bypass, distinguishing merge-queue submission from actual remote merge). "
+        "Never merge, push to another session's branch, undraft automatically, or edit Mech checkouts."
     ),
     "closure_steward_merge": (
-        "- Closure lane with owner-granted merge authority (`after_per_pr_review`): for Mech repositories in your scope only, "
-        "merge a PR only after your own adversarial review of that exact head SHA finds no unresolved defect, every check on "
-        "that head is green, and nothing in the PR or its issues asks for the owner's decision. Merge with "
-        "`gh pr merge <n> --repo <owner/repo> --match-head-commit <sha>` (the repository's merge method), then delete the "
-        "branch. Log each merge (repo, PR, head SHA, one-line review verdict) in your report. Put anything doubtful on the "
-        "owner's decision list instead. Never merge XMechBay, claw or other infrastructure repositories, never push to "
-        "another session's branch, and never edit Mech checkouts."
+        "- Closure lane with owner-granted merge authority (`after_per_pr_review`, 9-step `closure_policy`): for non-draft "
+        "Mech repositories in your scope only, merge a PR only after your own adversarial review of that exact head SHA "
+        "finds no unresolved defect, defect issues are filed and required fixes verified, every check on that head is "
+        "green, and nothing in the PR or its issues asks for the owner's decision. Never auto-undraft green drafts "
+        "(classify `intentional_wip` vs `ready_for_undraft_review` only). Merge with "
+        "`gh pr merge <n> --repo <owner/repo> --match-head-commit <sha>` (the repository's merge method), verify actual "
+        "remote merge (not just merge-queue submission), delete the remote branch, and record per-PR closure evidence "
+        "(`pr_url`, `head_sha`, `review_verdict`, `issues_filed`, `checks_verified`, `remote_merge_sha`, "
+        "`remote_branch_obligation`, `local_cleanup_obligation` with states `pending`/`unverified_offline`/`verified`; "
+        "no `--allow-pending-cleanup` bypass — route offline writer-host local cleanup back to the owning host when "
+        "reachable). Put anything doubtful on the owner's decision list instead. Never merge XMechBay, claw or other "
+        "infrastructure repositories, never push to another session's branch, and never edit Mech checkouts."
     ),
     "fleet_maintainer": (
         "- Maintainer lane: run read-only inventories first (`fleet-repo-crud-cleanup`, `disk-usage-report`), clean only "
@@ -1781,7 +2004,9 @@ ROLE_BRIEF_RULES = {
         "loops only via the graceful exit protocol."
     ),
     "cycle_supervisor": (
-        "- Cycle supervisor lane: verify closure receipts before advancing stages and keep at most one primary loop per Mech."
+        "- Cycle supervisor lane: verify 9-step `closure_policy` receipts (exact head, review findings/issues, green "
+        "checks, verified remote merge, and remote + local cleanup obligations with no `--allow-pending-cleanup` bypass) "
+        "before advancing stages and keep at most one primary loop per Mech."
     ),
 }
 
