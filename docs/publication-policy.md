@@ -90,9 +90,12 @@ them separately; a JSON file in this tree does not establish enforcement.
 | Every branch | Linear history and no force pushes |
 | Branches outside `main` and `public/` descendants | Creation and updates restricted with no bypass actors |
 | Every tag | Creation, updates and deletion restricted with no bypass actors |
-| `main` | Pull request, resolved review threads, linear history, no force push/deletion, and both required CI checks against the current base |
+| `main` | Pull request, resolved review threads, linear history, no force push/deletion, and the three required CI checks against the current base |
 
-Required check contexts are exactly `checks` and `Python 3.9 stdlib checks`.
+Required check contexts are exactly `checks`, `Python 3.9 stdlib checks` and
+`Pull request title prefix`. The last one fails any pull request whose title does
+not start with `[public-source] `, because a squash merge of a multi-commit pull
+request uses the title as the commit subject on `main`.
 The main template permits zero formal GitHub approving reviews so a sole
 maintainer can merge an independently reviewed change after human approval. It
 still requires a PR and resolved threads. A team may raise the formal approval
@@ -102,7 +105,8 @@ message prefix in the resulting commit.
 
 The exact lowercase branch grammar, commit-message prefix, immutable clean root
 and historical content scan are enforced by the installed local guard. Do not
-claim server-side enforcement of that prefix or ancestry check. These templates
+claim server-side enforcement of that prefix or ancestry check. The title check
+covers squash-merge subjects only; it does not inspect commit messages. These templates
 intentionally omit metadata restrictions: configuration readback alone does not
 establish that a server evaluates them for a particular push.
 The server namespace rule deliberately permits broad `public/` descendants,
