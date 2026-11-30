@@ -1,0 +1,548 @@
+"""Independent synthetic Drive transport integration tests, 2026-11-29.
+
+The fake rclone exercises real subprocess bounds and pinned-release execution;
+all accounts, tokens, catalog entries and payloads are synthetic fixtures.
+"""
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+FAKE_RCLONE = r'''#!/usr/bin/python3
+# Synthetic rclone double: fixed private cloud directory adjacent to executable.
+import hashlib, json, os, pathlib, shutil, sys, time
+base = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+operation = next((value for value in args if value in ('cat', 'copyto')), None)
+if operation is None:
+    sys.exit(9)
+i = args.index(operation)
+mode = (base / 'fault').read_text() if (base / 'fault').exists() else ''
+if mode == 'stderr':
+    sys.stderr.write('synthetic-secret-placeholder' * 1000)
+    sys.exit(7)
+if mode == 'timeout':
+    time.sleep(5)
+if operation == 'cat':
+    relative = args[i + 1].split(':', 1)[1]
+    source = base / 'cloud' / relative
+    if not source.exists():
+        sys.exit(3)
+    raw = source.read_bytes()
+    if mode == 'oversize':
+        raw += b'x' * 65536
+    objects = [raw]
+    if mode in ('duplicate-names', 'duplicate-corrupt-selection'):
+        objects.append(raw)
+        if mode == 'duplicate-corrupt-selection' and relative.startswith('objects/sha256/'):
+            objects[0] = bytes([raw[0] ^ 1]) + raw[1:]
+    if '--no-traverse' in args:
+        objects = objects[:1]
+    with (base / 'reads.jsonl').open('a') as stream:
+        stream.write(json.dumps({'path': relative, 'no_traverse': '--no-traverse' in args,
+                                 'selected_objects': len(objects)}) + '\n')
+    for raw in objects:
+        # rclone cat applies --head per object, not to the combined output.
+        if '--head' in args:
+            raw = raw[:int(args[args.index('--head') + 1])]
+        sys.stdout.buffer.write(raw)
+else:
+    source = pathlib.Path(args[i + 1])
+    relative = args[i + 2].split(':', 1)[1]
+    destination = base / 'cloud' / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    raw = source.read_bytes()
+    if '--immutable' in args and destination.exists() and destination.read_bytes() != raw:
+        sys.exit(1)
+    if mode != 'false-success':
+        destination.write_bytes(raw)
+    with (base / 'events.jsonl').open('a') as stream:
+        stream.write(json.dumps({'operation': operation, 'path': relative,
+                                 'immutable': '--immutable' in args}) + '\n')
+'''
+
+
+class DriveTransferTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.base.chmod(0o700)
+        bundle = {name: (SCRIPTS / name).read_bytes()
+                  for name in ("literature_drive_transfer.py", "literature_store.py")}
+        hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in bundle.items()}
+        release_hash = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        self.release = self.base / release_hash
+        self.release.mkdir(mode=0o700)
+        for name, raw in bundle.items():
+            (self.release / name).write_bytes(raw)
+            (self.release / name).chmod(0o444)
+        self.release.chmod(0o500)
+        self.addCleanup(self.release.chmod, 0o700)
+        spec = importlib.util.spec_from_file_location("synthetic_drive_transfer", self.release / "literature_drive_transfer.py")
+        self.transfer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.transfer)
+        self.binary = self.base / "rclone-synthetic"
+        self.binary.write_text(FAKE_RCLONE)
+        self.binary.chmod(0o500)
+        self.cloud = self.base / "cloud"
+        self.cloud.mkdir(mode=0o700)
+        self.auth = self.base / "authentication"
+        self.auth.mkdir(mode=0o700)
+        self.oauth = self.auth / "rclone.conf"
+        self.oauth.write_text("[literature-drive]\ntype = drive\nscope = drive\nroot_folder_id = synthetic-folder-id\ntoken = synthetic-token-placeholder\n")
+        self.oauth.chmod(0o600)
+        self.configs = {}
+        for node, role in (("central", "hub"), ("worker", "cache"), ("other", "cache")):
+            root = self.base / node
+            config = {"schema_version": 1, "role": role, "node": node,
+                      "hub": None if role == "hub" else "central",
+                      "peers": ["worker", "other"] if role == "hub" else [],
+                      "root": str(root), "release": str(self.release),
+                      "rclone_binary": str(self.binary), "rclone_sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+                      "rclone_config": str(self.oauth), "remote": "literature-drive",
+                      "folder_id": "synthetic-folder-id", "min_free_bytes": 0,
+                      "timeout_seconds": 10, "run_timeout_seconds": 60}
+            self.store_module = self.transfer.runtime_store(config)
+            self.store_module.Store(root).init()
+            self.configs[node] = config
+        self.source = self.base / "synthetic-source.bin"
+        self.source.write_bytes(b"synthetic-publication-payload\n")
+        self.source.chmod(0o600)
+
+    def store(self, node):
+        return self.store_module.Store(self.configs[node]["root"])
+
+    def add(self, node, kind="pdf", payload=None, identifier="doi:10.1234/synthetic"):
+        if payload is not None:
+            self.source.write_bytes(payload)
+        return self.store(node).import_file(self.source, identifier, kind, "application/pdf" if kind == "pdf" else "text/plain",
+                                           "https://example.invalid/publication", "unknown",
+                                           acquired_at="2026-01-01T00:00:00Z")
+
+    def sync(self, node, selected=None):
+        return self.transfer.run(self.configs[node], selected=selected)
+
+    def config_file(self, node):
+        path = self.auth / (node + ".json")
+        path.write_bytes(self.transfer.encoded(self.configs[node]))
+        path.chmod(0o600)
+        return path
+
+    def cli(self, node, *args):
+        return subprocess.run(["/usr/bin/python3", "-E", "-s", "-B",
+                               str(self.release / "literature_drive_transfer.py"),
+                               "--config", str(self.config_file(node)), *args],
+                              capture_output=True, timeout=30,
+                              env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, cwd="/")
+
+    def cloud_snapshot(self):
+        return {str(path.relative_to(self.cloud)): path.read_bytes()
+                for path in self.cloud.rglob("*") if path.is_file()}
+
+    def test_one_synthetic_canary_runs_cli_and_preserves_on_demand_upload_and_get(self):
+        record = self.add("worker")
+        sha = self.store_module.record_hash(record)
+        result = self.cli("worker", "sync", "--record-sha256", sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["scope"], "single-record")
+        self.assertEqual((self.cloud / "objects" / "sha256" / record["object_sha256"]).read_bytes(), self.source.read_bytes())
+        events = [json.loads(line) for line in (self.base / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(events[0]["path"].startswith("objects/sha256/"))
+        self.assertTrue(events[-1]["path"].startswith("heads/"))
+        self.assertFalse(events[-1]["immutable"])
+        self.assertTrue(all(event["immutable"] for event in events[:-1]))
+        self.assertEqual(self.cli("central", "sync", "--record-sha256", sha).returncode, 0)
+        self.assertEqual(self.store("central").object_path(record["object_sha256"]).read_bytes(), self.source.read_bytes())
+        self.assertEqual(self.cli("other", "sync").returncode, 0)
+        self.assertIn(sha, self.store("other").records())
+        with self.assertRaises(FileNotFoundError):
+            self.store("other").object_path(record["object_sha256"])
+        fetched = self.cli("other", "get", "--id", "doi:10.1234/synthetic", "--kind", "pdf")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertEqual(self.store("other").object_path(record["object_sha256"]).read_bytes(), self.source.read_bytes())
+        for node in self.configs:
+            status = Path(self.configs[node]["root"]) / ".drive-transfer" / "status.json"
+            self.assertEqual(json.loads(status.read_bytes())["status"], "ok")
+            self.assertEqual(status.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(b"synthetic-token-placeholder", status.read_bytes())
+
+    def test_abstracts_arrive_with_catalog_and_replay_is_idempotent(self):
+        record = self.add("central", kind="abstract", payload=b"Synthetic abstract\n")
+        self.sync("central")
+        self.sync("worker")
+        self.assertEqual(self.store("worker").object_path(record["object_sha256"]).read_bytes(), b"Synthetic abstract\n")
+        before = {str(path.relative_to(self.cloud)): path.read_bytes() for path in self.cloud.rglob("*") if path.is_file()}
+        self.sync("worker")
+        after = {str(path.relative_to(self.cloud)): path.read_bytes() for path in self.cloud.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
+
+    def test_duplicate_name_canary_cli_upload_and_get_read_one_exact_object(self):
+        record = self.add("worker")
+        sha = self.store_module.record_hash(record)
+        expected = self.source.read_bytes()
+        (self.base / "fault").write_text("duplicate-names")
+        published = self.cli("worker", "sync", "--record-sha256", sha)
+        self.assertEqual(published.returncode, 0, published.stderr)
+        cloud_object = self.cloud / "objects" / "sha256" / record["object_sha256"]
+        self.assertEqual(cloud_object.read_bytes(), expected)
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+
+        class LegacyReadTransport(self.transfer.RcloneTransport):
+            def run(self, args, output, limit):
+                return super().run([arg for arg in args if arg != "--no-traverse"], output, limit)
+
+        # Same production read/subprocess path with just the flag omitted:
+        # duplicate head bytes concatenate and prevent the requested import.
+        with self.assertRaisesRegex(self.transfer.TransferError, "Malformed bounded JSON"):
+            self.transfer.run(self.configs["central"], "get", identifier=record["identifiers"][0],
+                              kind="pdf", transport_factory=LegacyReadTransport)
+        self.assertEqual(self.store("central").records(), {})
+        with self.assertRaises(FileNotFoundError):
+            self.store("central").object_path(record["object_sha256"])
+        fetched = self.cli("central", "get", "--id", record["identifiers"][0], "--kind", "pdf")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertEqual(json.loads(fetched.stdout)["downloaded_objects"], 1)
+        self.assertEqual(self.store("central").records(), {sha: record})
+        self.assertEqual(self.store("central").object_path(record["object_sha256"]).read_bytes(), expected)
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        reads = [json.loads(line) for line in (self.base / "reads.jsonl").read_text().splitlines()]
+        self.assertTrue(reads)
+        legacy_reads = [read for read in reads if not read["no_traverse"]]
+        self.assertEqual(legacy_reads, [{"path": "heads/worker.json", "no_traverse": False,
+                                         "selected_objects": 2}])
+        self.assertTrue(all(read["selected_objects"] == 1 for read in reads if read["no_traverse"]))
+
+    def test_corrupt_selected_duplicate_is_rejected_before_hub_import(self):
+        record = self.add("worker")
+        self.sync("worker")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        (self.base / "fault").write_text("duplicate-corrupt-selection")
+        fetched = self.cli("central", "get", "--id", record["identifiers"][0], "--kind", "pdf")
+        self.assertEqual(fetched.returncode, 1)
+        self.assertNotIn(b"synthetic-token-placeholder", fetched.stdout + fetched.stderr)
+        self.assertEqual(self.store("central").records(), {})
+        with self.assertRaises(FileNotFoundError):
+            self.store("central").object_path(record["object_sha256"])
+        status = Path(self.configs["central"]["root"]) / ".drive-transfer" / "status.json"
+        self.assertEqual(json.loads(status.read_bytes())["status"], "failed")
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        reads = [json.loads(line) for line in (self.base / "reads.jsonl").read_text().splitlines()]
+        selected = reads[-1]
+        self.assertEqual(selected["path"], "objects/sha256/" + record["object_sha256"])
+        self.assertTrue(selected["no_traverse"])
+        self.assertEqual(selected["selected_objects"], 1)
+
+    def test_verified_cached_get_works_offline_without_constructing_transport_or_subprocess(self):
+        record = self.add("worker")
+        (self.base / "fault").write_text("stderr")  # Any fake cloud request fails.
+        factory = mock.Mock(side_effect=AssertionError("Offline get constructed a transport"))
+        with mock.patch.object(self.transfer.subprocess, "Popen", side_effect=AssertionError("Offline get started a subprocess")) as spawned:
+            result = self.transfer.run(self.configs["worker"], "get",
+                                       identifier="doi:10.1234/synthetic", kind="pdf",
+                                       transport_factory=factory)
+        factory.assert_not_called()
+        spawned.assert_not_called()
+        self.assertEqual(result["scope"], "local-cache")
+        self.assertEqual(result["transferred_bytes"], 0)
+        self.assertEqual(result["object_sha256"], record["object_sha256"])
+        self.assertEqual(Path(result["local_path"]).read_bytes(), self.source.read_bytes())
+        status = Path(self.configs["worker"]["root"]) / ".drive-transfer" / "status.json"
+        self.assertEqual(json.loads(status.read_bytes()), result)
+        self.assertNotIn(b"synthetic-token-placeholder", status.read_bytes())
+        cli = self.cli("worker", "get", "--id", "doi:10.1234/synthetic", "--kind", "pdf")
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(json.loads(cli.stdout)["scope"], "local-cache")
+        self.assertFalse((self.base / "events.jsonl").exists())
+
+    def test_ambiguous_or_corrupt_cached_object_fails_without_network(self):
+        first = self.add("worker")
+        second = self.add("worker", payload=b"Another synthetic version")
+        factory = mock.Mock(side_effect=AssertionError("Invalid local evidence triggered transport"))
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.run(self.configs["worker"], "get", identifier="doi:10.1234/synthetic", kind="pdf",
+                              transport_factory=factory)
+        factory.assert_not_called()
+        selected = self.transfer.run(self.configs["worker"], "get", identifier="doi:10.1234/synthetic", kind="pdf",
+                                     sha256=second["object_sha256"], transport_factory=factory)
+        self.assertEqual(selected["object_sha256"], second["object_sha256"])
+        path = self.store("worker").object_path(first["object_sha256"])
+        path.write_bytes(b"damaged synthetic payload")
+        with self.assertRaises(RuntimeError):
+            self.transfer.run(self.configs["worker"], "get", identifier="doi:10.1234/synthetic", kind="pdf",
+                              sha256=first["object_sha256"], transport_factory=factory)
+        factory.assert_not_called()
+
+    def test_get_without_local_catalog_falls_through_to_verified_transfer(self):
+        record = self.add("central")
+        self.sync("central")
+        self.assertEqual(self.store("worker").records(), {})
+        result = self.transfer.run(self.configs["worker"], "get",
+                                   identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertEqual(result["object_sha256"], record["object_sha256"])
+        self.assertGreater(result["transferred_bytes"], 0)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), self.source.read_bytes())
+
+    def test_known_missing_get_reads_only_target_and_never_uploads_unrelated_acquisitions(self):
+        target_bytes = b"Requested synthetic PDF"
+        target = self.add("central", payload=target_bytes)
+        self.sync("central")
+        unrelated = self.add("worker", payload=b"Private unrelated acquisition", identifier="doi:10.1234/unrelated")
+        self.store("worker").install_records([target])
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        reads = []
+
+        class ReadOnlyTransport(self.transfer.RcloneTransport):
+            def read(self, path, limit, missing=False):
+                reads.append(path)
+                return super().read(path, limit, missing)
+
+            def upload(self, *args, **kwargs):
+                raise AssertionError("get attempted an upload")
+
+            def upload_bytes(self, *args, **kwargs):
+                raise AssertionError("get attempted a metadata publication")
+
+        result = self.transfer.run(self.configs["worker"], "get",
+                                   identifier="doi:10.1234/synthetic", kind="pdf",
+                                   transport_factory=ReadOnlyTransport)
+        self.assertEqual(reads, ["objects/sha256/" + target["object_sha256"]])
+        self.assertEqual(result["scope"], "single-object")
+        self.assertEqual(result["uploaded_objects"], 0)
+        self.assertEqual(result["downloaded_objects"], 1)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), target_bytes)
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        self.assertIn(self.store_module.record_hash(unrelated), self.store("worker").records())
+
+    def test_unknown_get_discovers_catalog_without_upload_or_abstract_payload_batch(self):
+        target_bytes = b"Requested synthetic PDF"
+        target = self.add("central", payload=target_bytes)
+        abstract = self.add("central", kind="abstract", payload=b"Unrequested synthetic abstract",
+                            identifier="doi:10.1234/abstract")
+        self.sync("central")
+        unrelated = self.add("worker", payload=b"Private unrelated acquisition", identifier="doi:10.1234/unrelated")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        result = self.transfer.run(self.configs["worker"], "get",
+                                   identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertEqual(result["scope"], "single-object")
+        self.assertEqual(result["uploaded_objects"], 0)
+        self.assertEqual(result["downloaded_objects"], 1)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), target_bytes)
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        catalog = self.store("worker").records()
+        self.assertEqual(set(catalog), {self.store_module.record_hash(r) for r in (target, abstract, unrelated)})
+        with self.assertRaises(FileNotFoundError):
+            self.store("worker").object_path(abstract["object_sha256"])
+        self.assertFalse((self.cloud / "heads" / "worker.json").exists())
+
+    def test_hub_unknown_get_imports_only_requested_complete_record_without_publication(self):
+        target_bytes = b"Requested peer PDF"
+        target = self.add("worker", payload=target_bytes)
+        other = self.add("worker", payload=b"Unrequested peer PDF", identifier="doi:10.1234/other")
+        self.sync("worker")
+        local = self.add("central", payload=b"Unpublished hub acquisition", identifier="doi:10.1234/local")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        result = self.transfer.run(self.configs["central"], "get",
+                                   identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertEqual(result["downloaded_objects"], 1)
+        self.assertEqual(result["uploaded_objects"], 0)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), target_bytes)
+        self.assertEqual(set(self.store("central").records()),
+                         {self.store_module.record_hash(r) for r in (target, local)})
+        self.assertNotIn(self.store_module.record_hash(other), self.store("central").records())
+        self.assertEqual(self.store("central").verify()["missing_objects"], [])
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        self.assertFalse((self.cloud / "heads" / "central.json").exists())
+
+    def test_hub_get_does_not_import_records_when_target_object_fails_verification(self):
+        target = self.add("worker")
+        self.sync("worker")
+        (self.cloud / "objects" / "sha256" / target["object_sha256"]).write_bytes(b"Damaged remote payload")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.run(self.configs["central"], "get",
+                              identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertEqual(self.store("central").records(), {})
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+
+    def test_installer_inspection_uses_only_captured_store_and_runtime_rejects_override(self):
+        source = self.release / "literature_store.py"
+        source.chmod(0o600)
+        source.write_bytes(b'raise RuntimeError("Synthetic checkout changed after capture")\n')
+        source.chmod(0o444)
+        with mock.patch.object(self.transfer, "runtime_store", side_effect=AssertionError("Reopened mutable Store source")) as reread:
+            result = self.transfer.inspect_inputs(self.configs["worker"], verify_runtime=False,
+                                                  captured_store=self.store_module)
+        reread.assert_not_called()
+        self.assertEqual(result["node"], "worker")
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.inspect_inputs(self.configs["worker"], verify_runtime=False)
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.inspect_inputs(self.configs["worker"], verify_runtime=True,
+                                          captured_store=self.store_module)
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.inspect_inputs(self.configs["worker"], verify_runtime=True)
+
+    def test_generic_v2_artifact_keeps_exact_schema_and_provenance(self):
+        provenance = {"provider": "Example", "dataset": "Synthetic", "dataset_version": "1",
+                      "retrieved_at": None, "source_modified_at": None,
+                      "request": {"method": "LOCAL", "parameters": {}, "body_sha256": None, "summary": "Synthetic artifact"}}
+        record = self.store("worker").import_artifact(self.source, "source:example:fixture-json", "application/json",
+                                                     "https://example.invalid/data", "unknown", provenance,
+                                                     acquired_at="2026-01-01T00:00:00Z")
+        sha = self.store_module.record_hash(record)
+        self.sync("worker")
+        self.sync("central")
+        self.assertEqual(self.store("central").records()[sha], record)
+        self.sync("other")
+        self.assertEqual(self.store("other").records()[sha], record)
+        self.assertFalse(self.transfer.have_object(self.store("other"), record))
+
+    def test_plan_has_no_network_or_store_state_side_effects(self):
+        result = self.cli("worker", "plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(result.stdout)["network_used"])
+        self.assertFalse((self.base / "events.jsonl").exists())
+        self.assertFalse((Path(self.configs["worker"]["root"]) / ".drive-transfer").exists())
+
+    def test_false_success_upload_cannot_publish_a_head(self):
+        self.add("worker")
+        (self.base / "fault").write_text("false-success")
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("worker")
+        self.assertFalse((self.cloud / "heads" / "worker.json").exists())
+        self.assertEqual(json.loads((Path(self.configs["worker"]["root"]) / ".drive-transfer" / "status.json").read_bytes())["status"], "failed")
+
+    def test_hub_rejects_missing_or_corrupt_object_before_catalog_acceptance(self):
+        record = self.add("worker")
+        self.sync("worker")
+        path = self.cloud / "objects" / "sha256" / record["object_sha256"]
+        path.write_bytes(b"corrupted")
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("central")
+        self.assertEqual(self.store("central").records(), {})
+        path.unlink()
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("central")
+        self.assertEqual(self.store("central").records(), {})
+
+    def test_manifest_and_record_hashes_are_verified_before_import(self):
+        record = self.add("worker")
+        self.sync("worker")
+        path = self.cloud / "records" / (self.store_module.record_hash(record) + ".json")
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("central")
+        self.assertEqual(self.store("central").records(), {})
+        path.write_bytes(original)
+        head = json.loads((self.cloud / "heads" / "worker.json").read_bytes())
+        manifest = self.cloud / "manifests" / "worker" / (head["manifest_sha256"] + ".json")
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("central")
+
+    def test_hub_restores_its_previous_manifest_into_a_fresh_store(self):
+        record = self.add("central")
+        self.sync("central")
+        restored_root = self.base / "central-restored"
+        restored = self.store_module.Store(restored_root)
+        restored.init()
+        self.transfer.run(dict(self.configs["central"], root=str(restored_root)))
+        self.assertEqual(restored.records()[self.store_module.record_hash(record)], record)
+        self.assertEqual(restored.object_path(record["object_sha256"]).read_bytes(), self.source.read_bytes())
+
+    def test_single_record_canary_never_discards_previous_manifest_entries(self):
+        first = self.add("worker")
+        self.sync("worker", self.store_module.record_hash(first))
+        second = self.add("worker", payload=b"Second synthetic payload", identifier="doi:10.1234/second")
+        self.sync("worker", self.store_module.record_hash(second))
+        head = json.loads((self.cloud / "heads" / "worker.json").read_bytes())
+        manifest = json.loads((self.cloud / "manifests" / "worker" / (head["manifest_sha256"] + ".json")).read_bytes())
+        self.assertEqual(set(manifest["records"]), {self.store_module.record_hash(first), self.store_module.record_hash(second)})
+
+    def test_path_injection_and_unknown_config_fields_are_refused(self):
+        for path in ("../escape", "objects/sha256/../../escape", "other:root", "heads/a/b.json", "heads/worker.json\n"):
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.check_remote_path(path)
+        for key, value in (("node", "../escape"), ("folder_id", "../escape"), ("remote", "remote:other"), ("arbitrary", "value")):
+            config = dict(self.configs["worker"], **{key: value})
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.validate_config(config)
+        with mock.patch.object(self.transfer, "RcloneTransport") as transport:
+            with self.assertRaises(RuntimeError):
+                self.transfer.run(self.configs["worker"], "get", identifier="malformed", kind="pdf")
+            transport.assert_not_called()
+
+    def test_oauth_binding_rejects_extra_remote_impersonation_and_wrong_folder_but_allows_refresh(self):
+        original = self.oauth.read_text()
+        for suffix in ("\n[other]\ntype=drive\n", "\nimpersonate=synthetic\n", "\nauth_url=https://example.invalid\n"):
+            self.oauth.write_text(original + suffix)
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.inspect_auth(self.configs["worker"])
+        self.oauth.write_text(original.replace("synthetic-folder-id", "other-synthetic-folder"))
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.inspect_auth(self.configs["worker"])
+        self.oauth.write_text(original.replace("synthetic-token-placeholder", "refreshed-synthetic-token"))
+        self.transfer.inspect_auth(self.configs["worker"])
+
+    def test_private_auth_symlink_and_executable_tampering_are_refused(self):
+        self.oauth.chmod(0o644)
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.inspect_inputs(self.configs["worker"], True)
+        self.oauth.chmod(0o600)
+        link = self.auth / "alias.conf"
+        link.symlink_to(self.oauth.name)
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.inspect_inputs(dict(self.configs["worker"], rclone_config=str(link)), True)
+        self.binary.chmod(0o700)
+        self.binary.write_text(FAKE_RCLONE + "\n# changed\n")
+        self.binary.chmod(0o500)
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.inspect_inputs(self.configs["worker"], True)
+
+    def test_protocol_stderr_and_time_are_bounded_and_not_disclosed(self):
+        self.add("worker")
+        (self.base / "fault").write_text("stderr")
+        result = self.cli("worker", "sync")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"synthetic-secret-placeholder", result.stderr + result.stdout)
+        (self.base / "fault").write_text("timeout")
+        config = dict(self.configs["worker"], timeout_seconds=1)
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.run(config)
+
+    def test_run_and_object_budgets_fail_before_advertisement(self):
+        record = self.add("worker")
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.run(dict(self.configs["worker"], max_run_bytes=1))
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.run(dict(self.configs["worker"], max_object_bytes=1))
+        self.assertFalse((self.cloud / "heads" / "worker.json").exists())
+        self.assertIn(self.store_module.record_hash(record), self.store("worker").records())
+
+    def test_concurrent_drive_writer_is_refused(self):
+        state = Path(self.configs["worker"]["root"]) / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        with self.transfer.operation_lock(state):
+            with self.assertRaises(self.transfer.TransferError):
+                self.sync("worker")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,304 @@
+"""Synthetic Drive installer persistence/refusal tests; feature PR, 2026-11-29.
+
+No OAuth login, cloud requests, real launchctl invocation, or existing store use.
+"""
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+SPEC = importlib.util.spec_from_file_location("drive_installer_under_test", SCRIPTS / "install_literature_drive.py")
+installer = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(installer)
+STORE_SPEC = importlib.util.spec_from_file_location("drive_installer_fixture_store", SCRIPTS / "literature_store.py")
+store_module = importlib.util.module_from_spec(STORE_SPEC)
+STORE_SPEC.loader.exec_module(store_module)
+SENTINEL = "synthetic-oauth-placeholder"
+
+
+class FakeLaunchd:
+    def __init__(self, plan):
+        self.plan, self.loaded, self.calls = plan, False, []
+
+    def __call__(self, *args, required=True):
+        self.calls.append(args)
+        if args[0] == "bootstrap":
+            self.loaded = True
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] != "print":
+            raise AssertionError("Unexpected launchd action")
+        if len(args[1].split("/")) == 2:
+            return subprocess.CompletedProcess(args, 0, "GUI domain", "")
+        if not self.loaded:
+            return subprocess.CompletedProcess(args, 113, "", 'Could not find service "' + installer.LABEL + '"')
+        text = self.plan["plist_path"] + "\n" + "\n".join(self.plan["plist"]["ProgramArguments"])
+        return subprocess.CompletedProcess(args, 0, text, "")
+
+
+class DriveInstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.base = Path(self.temporary.name).resolve()
+        self.base.chmod(0o700)
+        self.addCleanup(self.cleanup)
+        self.home = self.base / "home"
+        self.home.mkdir(mode=0o700)
+        self.root = self.home / "installation"
+        self.data = self.home / "Literature"
+        store_module.Store(self.data).init()
+        self.auth = self.home / "authentication"
+        self.auth.mkdir(mode=0o700)
+        self.oauth = self.auth / "rclone.conf"
+        self.oauth.write_text('[literature-drive]\ntype = drive\nroot_folder_id = syntheticFolder123\n'
+                              'scope = drive\ntoken = {"access_token":"' + SENTINEL + '","token_type":"Bearer"}\n')
+        self.oauth.chmod(0o600)
+        self.binary = self.home / "rclone-example"
+        self.binary.write_bytes(b"#!/bin/sh\nexit 99\n")
+        self.binary.chmod(0o500)
+        self.input = self.home / "candidate.json"
+        self.config = {"schema_version": 1, "role": "hub", "node": "example-hub", "hub": None,
+                       "peers": ["example-cache"], "root": str(self.data),
+                       "rclone_binary": str(self.binary), "rclone_sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+                       "rclone_config": str(self.oauth), "remote": "literature-drive", "folder_id": "syntheticFolder123"}
+        self.write_config()
+        self.plan, self.content, self.bundle, self.runtime = installer.build_plan(self.input, self.root, self.home)
+        self.launchd = FakeLaunchd(self.plan)
+
+    def cleanup(self):
+        for path in self.root.glob("releases/*"):
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(0o700)
+        self.temporary.cleanup()
+
+    def write_config(self):
+        self.input.write_text(json.dumps(self.config))
+        self.input.chmod(0o600)
+
+    def install(self, plan=None, content=None, prepare=False):
+        with mock.patch.object(installer, "launchctl", side_effect=self.launchd):
+            return installer.install(plan or self.plan, content or self.content, self.bundle, self.runtime, os.getuid(), prepare)
+
+    def test_one_synthetic_canary_persists_exact_private_installation_without_oauth(self):
+        original_oauth = self.oauth.read_bytes()
+        before_store = {str(path.relative_to(self.data)): path.stat().st_mtime_ns for path in self.data.rglob("*")}
+        prepared = self.install(prepare=True)
+        self.assertEqual(prepared["action"], "prepared")
+        self.assertFalse(prepared["loaded"])
+        self.assertFalse(Path(self.plan["plist_path"]).exists())
+        self.assertFalse((self.home / "Library").exists())
+        self.assertFalse((self.root / "installation.json").exists())
+        self.assertEqual([args[0] for args in self.launchd.calls], ["print", "print"])
+        self.assertEqual(json.loads((self.root / "preparation.json").read_bytes()), prepared)
+        self.launchd.calls.clear()
+        receipt = self.install()
+        self.assertEqual(receipt["action"], "installed")
+        self.assertEqual(Path(self.plan["config_path"]).read_bytes(), self.content)
+        self.assertEqual(plistlib.loads(Path(self.plan["plist_path"]).read_bytes()), self.plan["plist"])
+        self.assertEqual(json.loads((self.root / "installation.json").read_bytes()), receipt)
+        self.assertEqual(self.oauth.read_bytes(), original_oauth)
+        self.assertEqual(before_store, {str(path.relative_to(self.data)): path.stat().st_mtime_ns for path in self.data.rglob("*")})
+        self.assertEqual([args[0] for args in self.launchd.calls], ["print", "print", "bootstrap", "print"])
+        release = Path(self.plan["release"])
+        self.assertEqual(set(path.name for path in release.iterdir()), set(installer.SOURCES))
+        self.assertEqual(release.stat().st_mode & 0o777, 0o500)
+        for name, data in self.bundle.items():
+            self.assertEqual((release / name).read_bytes(), data)
+            self.assertEqual((release / name).stat().st_mode & 0o777, 0o444)
+        for file in (Path(self.plan["config_path"]), Path(self.plan["plist_path"]), self.root / "installation.json"):
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        oauth_hash = hashlib.sha256(original_oauth).hexdigest().encode()
+        for file in self.root.rglob("*"):
+            if file.is_file():
+                self.assertNotIn(SENTINEL.encode(), file.read_bytes())
+                self.assertNotIn(oauth_hash, file.read_bytes())
+
+    def test_plan_is_read_only_and_uses_fixed_source_pin_and_environment(self):
+        with mock.patch.object(installer.Path, "home", return_value=self.home), \
+                mock.patch.object(installer, "launchctl") as launch, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(installer.main(["--config", str(self.input), "--root", str(self.root)]), 0)
+        self.assertEqual(json.loads(output.getvalue())["action"], "plan")
+        launch.assert_not_called()
+        self.assertFalse(self.root.exists())
+        self.assertFalse((self.home / "Library").exists())
+        plist = self.plan["plist"]
+        self.assertEqual(plist["ProgramArguments"][:4], ["/usr/bin/python3", "-E", "-s", "-B"])
+        self.assertEqual(plist["ProgramArguments"][4], self.plan["release"] + "/literature_drive_transfer.py")
+        self.assertEqual(plist["EnvironmentVariables"], {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+        self.assertEqual(plist["StartInterval"], 900)
+        self.assertEqual(plist["Umask"], 0o077)
+
+    def test_loaded_identical_reapply_and_token_refresh_need_no_update(self):
+        self.install(prepare=True)
+        self.install()
+        before = {str(path): path.stat().st_mtime_ns for path in self.root.rglob("*")}
+        self.oauth.write_text(self.oauth.read_text().replace(SENTINEL, "synthetic-refreshed-placeholder"))
+        self.launchd.calls.clear()
+        self.assertEqual(self.install()["action"], "unchanged")
+        self.assertEqual(before, {str(path): path.stat().st_mtime_ns for path in self.root.rglob("*")})
+        self.assertEqual([args[0] for args in self.launchd.calls], ["print", "print"])
+
+    def test_loaded_change_is_refused_before_writes(self):
+        self.install(prepare=True)
+        self.install()
+        updated, content = installer.make_plan(self.home, self.root, self.config, self.bundle, self.runtime, 1800)
+        old_plist = Path(self.plan["plist_path"]).read_bytes()
+        self.launchd.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "Loaded job differs"):
+            self.install(updated, content)
+        self.assertEqual(Path(self.plan["plist_path"]).read_bytes(), old_plist)
+        self.assertEqual([args[0] for args in self.launchd.calls], ["print", "print"])
+
+    def test_unloaded_config_update_preserves_adjacent_backup(self):
+        self.install(prepare=True)
+        old = Path(self.plan["config_path"]).read_bytes()
+        self.config["peers"].append("example-second-cache")
+        updated, content = installer.make_plan(self.home, self.root, self.config, self.bundle, self.runtime)
+        self.launchd = FakeLaunchd(updated)
+        result = self.install(updated, content, prepare=True)
+        backups = list(self.root.glob("config.json.bak-literature-drive-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), old)
+        self.assertIn(str(backups[0]), result["backups"])
+        self.assertEqual(Path(updated["config_path"]).read_bytes(), content)
+        self.assertFalse(Path(updated["plist_path"]).exists())
+        self.assertEqual(self.install(updated, content)["action"], "installed")
+
+    def test_failed_launchctl_inspection_does_not_prove_absence(self):
+        def unknown(*args, required=True):
+            return subprocess.CompletedProcess(args, 1, "", "Synthetic permission error")
+        with mock.patch.object(installer, "launchctl", side_effect=unknown):
+            with self.assertRaisesRegex(RuntimeError, "unloaded"):
+                installer.install(self.plan, self.content, self.bundle, self.runtime, os.getuid(), prepare=True)
+        self.assertFalse(self.root.exists())
+
+    def test_existing_unowned_job_and_changed_release_are_refused(self):
+        self.install(prepare=True)
+        self.install()
+        plist_path = Path(self.plan["plist_path"])
+        original = plist_path.read_bytes()
+        plist_path.write_bytes(plistlib.dumps({"Label": "example.unrelated"}))
+        with self.assertRaisesRegex(ValueError, "not owned"):
+            self.install()
+        plist_path.write_bytes(original)
+        source = Path(self.plan["release"]) / installer.SOURCES[0]
+        source.chmod(0o600)
+        source.write_bytes(b"# synthetic altered source\n")
+        source.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "Immutable release"):
+            self.install()
+
+    def test_overlapping_roots_wrong_pin_and_forged_plan_fail_before_launch(self):
+        for root in (self.data, self.data / "nested", self.auth / "installation"):
+            with self.subTest(root=root), self.assertRaises((ValueError, RuntimeError)):
+                installer.make_plan(self.home, root, self.config, self.bundle, self.runtime)
+        with self.assertRaisesRegex(ValueError, "source pin"):
+            installer.make_plan(self.home, self.root, dict(self.config, release="/example/other"), self.bundle, self.runtime)
+        with self.assertRaisesRegex(ValueError, "captured inputs"):
+            self.install(plan=dict(self.plan, label="example.unrelated"))
+        self.assertEqual(self.launchd.calls, [])
+        self.assertFalse(self.root.exists())
+
+    def test_private_input_and_oauth_binding_are_rechecked(self):
+        self.input.chmod(0o644)
+        with self.assertRaises(ValueError):
+            installer.build_plan(self.input, self.root, self.home)
+        self.input.chmod(0o600)
+        self.oauth.write_text(self.oauth.read_text().replace("syntheticFolder123", "differentSyntheticFolder"))
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.install()
+        self.assertEqual(self.launchd.calls, [])
+        self.assertFalse(self.root.exists())
+
+    def test_missing_store_is_not_created_by_planning(self):
+        missing = self.home / "missing-store"
+        with self.assertRaises((ValueError, RuntimeError, OSError)):
+            installer.make_plan(self.home, self.root, dict(self.config, root=str(missing)), self.bundle, self.runtime)
+        self.assertFalse(missing.exists())
+        self.assertFalse(self.root.exists())
+
+    def test_launchagent_directory_cannot_overlap_the_store(self):
+        alternate = self.home / "Library"
+        store_module.Store(alternate).init()
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            installer.make_plan(self.home, self.root, dict(self.config, root=str(alternate)), self.bundle, self.runtime)
+        self.assertFalse((alternate / "LaunchAgents").exists())
+        self.assertFalse(self.root.exists())
+
+    def test_activation_requires_the_same_prepared_pin_config_and_schedule(self):
+        with self.assertRaisesRegex(RuntimeError, "Prepare the exact"):
+            self.install()
+        self.assertFalse(self.root.exists())
+        self.install(prepare=True)
+        old_config = Path(self.plan["config_path"]).read_bytes()
+        changed, content = installer.make_plan(self.home, self.root, self.config, self.bundle, self.runtime, 1800)
+        with self.assertRaisesRegex(RuntimeError, "Prepared installation differs"):
+            self.install(changed, content)
+        self.assertEqual(Path(self.plan["config_path"]).read_bytes(), old_config)
+        self.assertFalse(Path(self.plan["plist_path"]).exists())
+        self.assertNotIn("bootstrap", [args[0] for args in self.launchd.calls])
+        receipt_path = self.root / "preparation.json"
+        receipt = json.loads(receipt_path.read_bytes())
+        receipt["release_sha256"] = "0" * 64
+        receipt_path.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(RuntimeError, "Prepared installation differs"):
+            self.install()
+        self.assertFalse(Path(self.plan["plist_path"]).exists())
+
+    def test_preparation_refuses_loaded_job_or_lingering_autostart_plist(self):
+        self.install(prepare=True)
+        self.install()
+        old_config = Path(self.plan["config_path"]).read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "explicitly unloaded"):
+            self.install(prepare=True)
+        self.launchd.loaded = False
+        with self.assertRaisesRegex(RuntimeError, "schedule file"):
+            self.install(prepare=True)
+        self.assertEqual(Path(self.plan["config_path"]).read_bytes(), old_config)
+
+    def test_captured_store_is_used_after_original_sources_change_or_disappear(self):
+        # Issue #55: an inspection after capture must never execute later bytes.
+        source_dir = self.home / "captured-sources"
+        source_dir.mkdir(mode=0o700)
+        for name, data in self.bundle.items():
+            (source_dir / name).write_bytes(data)
+        captured_runtime = installer.runtime_module(self.bundle, source_dir)
+        marker = self.home / "unexpected-execution"
+        replacement = "from pathlib import Path\nPath(" + repr(str(marker)) + ").write_text('executed')\nraise RuntimeError('changed source')\n"
+        (source_dir / "literature_store.py").write_text(replacement)
+        for deleted in (False, True):
+            if deleted:
+                for name in installer.SOURCES:
+                    (source_dir / name).unlink()
+            with self.subTest(deleted=deleted):
+                plan, content = installer.make_plan(self.home, self.root, self.config, self.bundle, captured_runtime)
+                self.assertEqual(plan, self.plan)
+                self.assertEqual(content, self.content)
+                self.assertFalse(marker.exists())
+                self.assertFalse(self.root.exists())
+        with mock.patch.object(installer, "launchctl", side_effect=self.launchd):
+            prepared = installer.install(self.plan, self.content, self.bundle, captured_runtime, os.getuid(), prepare=True)
+        self.assertEqual(prepared["action"], "prepared")
+        self.assertFalse(marker.exists())
+        self.assertEqual((Path(self.plan["release"]) / "literature_store.py").read_bytes(), self.bundle["literature_store.py"])
+
+    def test_cli_never_echoes_provider_exception_contents(self):
+        with mock.patch.object(installer, "build_plan", side_effect=RuntimeError(SENTINEL)), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as error:
+            self.assertEqual(installer.main(["--config", str(self.input)]), 1)
+        self.assertNotIn(SENTINEL, error.getvalue())
+        self.assertNotIn("Traceback", error.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
