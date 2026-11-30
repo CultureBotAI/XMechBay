@@ -298,18 +298,22 @@ class PublicationGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(guard.Refusal, "linear"):
             self.check(self.update(merge))
 
-    def test_installer_pins_prefix_exemptions_and_requires_local_commits(self):
+    def test_installer_pins_prefix_exemptions_and_requires_published_commits(self):
         exempt = self.unmarked(self.clean_root)
+        unpublished = self.unmarked(self.clean_root, b"Never published synthetic commit\n")
         tree = self.git("rev-parse", self.clean_root + "^{tree}").decode().strip()
-        for missing_or_not_commit in ["1" * 40, tree]:
-            with self.subTest(oid=missing_or_not_commit), self.assertRaises(guard.Refusal):
-                installer.install(self.root, {**self.contract, "prefix_exempt_commits": [missing_or_not_commit]}, SOURCE)
-        with self.assertRaisesRegex(guard.Refusal, "locally available commit"):
-            installer.install(self.root, {**self.contract, "prefix_exempt_commits": [tree]}, SOURCE)
-        self.assertFalse((self.root / ".git/xmechbay-publication").exists())
-        with self.assertRaises(guard.Refusal):
-            installer.install(self.root, {**self.contract, "prefix_exempt_commits": [exempt, exempt]}, SOURCE)
         contract = {**self.contract, "prefix_exempt_commits": [exempt]}
+        with self.assertRaisesRegex(guard.Refusal, "fetched origin/main to confirm"):
+            installer.install(self.root, contract, SOURCE)
+        self.git("update-ref", "refs/remotes/origin/main", exempt)
+        for oid in ["1" * 40, tree]:
+            with self.subTest(oid=oid), self.assertRaisesRegex(guard.Refusal, "locally available commit"):
+                installer.install(self.root, {**self.contract, "prefix_exempt_commits": [oid]}, SOURCE)
+        with self.assertRaisesRegex(guard.Refusal, "already be on the fetched origin/main"):
+            installer.install(self.root, {**self.contract, "prefix_exempt_commits": [unpublished]}, SOURCE)
+        with self.assertRaisesRegex(guard.Refusal, "at most 16 unique"):
+            installer.install(self.root, {**self.contract, "prefix_exempt_commits": [exempt, exempt]}, SOURCE)
+        self.assertFalse((self.root / ".git/xmechbay-publication").exists())
         self.assertTrue(installer.install(self.root, contract, SOURCE))
         installed = json.loads((self.root / ".git/xmechbay-publication/contract.json").read_text())
         self.assertEqual(installed["prefix_exempt_commits"], [exempt])
@@ -318,7 +322,10 @@ class PublicationGuardTests(unittest.TestCase):
             installer.install(self.root, self.contract, SOURCE)
 
     def test_installer_command_line_sorts_and_deduplicates_exemptions(self):
-        exempt = sorted([self.unmarked(self.clean_root), self.unmarked(self.clean_root, b"Second synthetic squash\n")])
+        first = self.unmarked(self.clean_root)
+        second = self.unmarked(first, b"Second synthetic squash\n")
+        self.git("update-ref", "refs/remotes/origin/main", second)
+        exempt = sorted([first, second])
         arguments = ["--repository", "example-org/fleet-tools", "--repository-id", "123456", "--clean-root", self.clean_root]
         for oid in [exempt[1], exempt[0], exempt[1]]:
             arguments += ["--prefix-exempt-commit", oid]

@@ -1,7 +1,9 @@
 name: Pull request title
 
-# The title becomes the squash commit subject on main (#72). The title is
-# untrusted input: pass it only through env, never inside run text.
+# The title becomes the squash commit subject on main for multi-commit pull
+# requests; single-commit squashes and rebase merges keep the commit messages,
+# so both are checked (#72, #107). Title and messages are untrusted input:
+# pass them only through env, never inside run text.
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
@@ -16,8 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Check the public-source prefix
+      - name: Check the title and commit messages for the public-source prefix
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check_pr_title.py
