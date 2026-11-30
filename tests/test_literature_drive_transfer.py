@@ -133,6 +133,10 @@ class DriveTransferTests(unittest.TestCase):
                               capture_output=True, timeout=30,
                               env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, cwd="/")
 
+    def cloud_snapshot(self):
+        return {str(path.relative_to(self.cloud)): path.read_bytes()
+                for path in self.cloud.rglob("*") if path.is_file()}
+
     def test_one_synthetic_canary_runs_cli_and_preserves_on_demand_upload_and_get(self):
         record = self.add("worker")
         sha = self.store_module.record_hash(record)
@@ -219,6 +223,92 @@ class DriveTransferTests(unittest.TestCase):
         self.assertEqual(result["object_sha256"], record["object_sha256"])
         self.assertGreater(result["transferred_bytes"], 0)
         self.assertEqual(Path(result["local_path"]).read_bytes(), self.source.read_bytes())
+
+    def test_known_missing_get_reads_only_target_and_never_uploads_unrelated_acquisitions(self):
+        target_bytes = b"Requested synthetic PDF"
+        target = self.add("central", payload=target_bytes)
+        self.sync("central")
+        unrelated = self.add("worker", payload=b"Private unrelated acquisition", identifier="doi:10.1234/unrelated")
+        self.store("worker").install_records([target])
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        reads = []
+
+        class ReadOnlyTransport(self.transfer.RcloneTransport):
+            def read(self, path, limit, missing=False):
+                reads.append(path)
+                return super().read(path, limit, missing)
+
+            def upload(self, *args, **kwargs):
+                raise AssertionError("get attempted an upload")
+
+            def upload_bytes(self, *args, **kwargs):
+                raise AssertionError("get attempted a metadata publication")
+
+        result = self.transfer.run(self.configs["worker"], "get",
+                                   identifier="doi:10.1234/synthetic", kind="pdf",
+                                   transport_factory=ReadOnlyTransport)
+        self.assertEqual(reads, ["objects/sha256/" + target["object_sha256"]])
+        self.assertEqual(result["scope"], "single-object")
+        self.assertEqual(result["uploaded_objects"], 0)
+        self.assertEqual(result["downloaded_objects"], 1)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), target_bytes)
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        self.assertIn(self.store_module.record_hash(unrelated), self.store("worker").records())
+
+    def test_unknown_get_discovers_catalog_without_upload_or_abstract_payload_batch(self):
+        target_bytes = b"Requested synthetic PDF"
+        target = self.add("central", payload=target_bytes)
+        abstract = self.add("central", kind="abstract", payload=b"Unrequested synthetic abstract",
+                            identifier="doi:10.1234/abstract")
+        self.sync("central")
+        unrelated = self.add("worker", payload=b"Private unrelated acquisition", identifier="doi:10.1234/unrelated")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        result = self.transfer.run(self.configs["worker"], "get",
+                                   identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertEqual(result["scope"], "single-object")
+        self.assertEqual(result["uploaded_objects"], 0)
+        self.assertEqual(result["downloaded_objects"], 1)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), target_bytes)
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        catalog = self.store("worker").records()
+        self.assertEqual(set(catalog), {self.store_module.record_hash(r) for r in (target, abstract, unrelated)})
+        with self.assertRaises(FileNotFoundError):
+            self.store("worker").object_path(abstract["object_sha256"])
+        self.assertFalse((self.cloud / "heads" / "worker.json").exists())
+
+    def test_hub_unknown_get_imports_only_requested_complete_record_without_publication(self):
+        target_bytes = b"Requested peer PDF"
+        target = self.add("worker", payload=target_bytes)
+        other = self.add("worker", payload=b"Unrequested peer PDF", identifier="doi:10.1234/other")
+        self.sync("worker")
+        local = self.add("central", payload=b"Unpublished hub acquisition", identifier="doi:10.1234/local")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        result = self.transfer.run(self.configs["central"], "get",
+                                   identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertEqual(result["downloaded_objects"], 1)
+        self.assertEqual(result["uploaded_objects"], 0)
+        self.assertEqual(Path(result["local_path"]).read_bytes(), target_bytes)
+        self.assertEqual(set(self.store("central").records()),
+                         {self.store_module.record_hash(r) for r in (target, local)})
+        self.assertNotIn(self.store_module.record_hash(other), self.store("central").records())
+        self.assertEqual(self.store("central").verify()["missing_objects"], [])
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        self.assertFalse((self.cloud / "heads" / "central.json").exists())
+
+    def test_hub_get_does_not_import_records_when_target_object_fails_verification(self):
+        target = self.add("worker")
+        self.sync("worker")
+        (self.cloud / "objects" / "sha256" / target["object_sha256"]).write_bytes(b"Damaged remote payload")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.run(self.configs["central"], "get",
+                              identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertEqual(self.store("central").records(), {})
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
 
     def test_installer_inspection_uses_only_captured_store_and_runtime_rejects_override(self):
         source = self.release / "literature_store.py"

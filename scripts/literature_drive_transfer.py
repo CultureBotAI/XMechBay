@@ -494,6 +494,50 @@ def ensure_object(store, transport, record, state, config):
     return True
 
 
+def retrieve(config, module, store, transport, state, identifier, kind, sha256=None):
+    """Issue #59: get performs only catalog reads and the requested object read.
+
+    A known local record needs no cloud catalog discovery. Otherwise caches may
+    install the validated hub catalog without payloads; hubs install only the
+    requested records, after their complete object has been verified. This path
+    never publishes records, manifests or heads and never batches abstracts.
+    """
+    def matching(records):
+        return {sha: record for sha, record in records.items()
+                if identifier in record["identifiers"] and record["kind"] == kind
+                and (sha256 is None or record["object_sha256"] == sha256)}
+
+    local = checked_records(module, store.records())
+    matches = matching(local)
+    discovered = {}
+    if not matches:
+        nodes = ([config["node"]] + config["peers"] if config["role"] == "hub"
+                 else [config["hub"]])
+        for node in nodes:
+            records, _ = read_manifest(transport, module, node)
+            discovered.update(records)
+        combined = checked_records(module, dict(local, **discovered))
+        matches = matching(combined)
+    hashes = {record["object_sha256"] for record in matches.values()}
+    if len(hashes) != 1:
+        raise TransferError("Lookup requires one unambiguous object")
+    if config["role"] == "cache" and discovered:
+        store.install_records(discovered.values())
+    record = next(iter(matches.values()))
+    downloaded = ensure_object(store, transport, record, state, config)
+    if config["role"] == "hub" and discovered:
+        # Never accept unrelated catalog-only records into the complete hub.
+        store.install_records(matches.values())
+    persisted_records = checked_records(module, store.records())
+    expected = discovered if config["role"] == "cache" else matches
+    if any(persisted_records.get(sha) != value for sha, value in expected.items()):
+        raise TransferError("Retrieved catalog records did not persist exactly")
+    path = store.resolve(identifier, kind, sha256)
+    return {"scope": "single-object", "catalog_records": len(persisted_records),
+            "downloaded_objects": int(downloaded), "uploaded_objects": 0,
+            "object_sha256": next(iter(hashes)), "local_path": str(path)}
+
+
 def exchange(config, module, store, transport, state, selected=None):
     if selected is not None:
         digest(selected)
@@ -626,17 +670,10 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                                            transferred_bytes=0, downloaded_objects=0, uploaded_objects=0)
                             return receipt
             transport = transport_factory(config, state)
-            result = exchange(config, module, store, transport, state, selected)
             if operation == "get":
-                matches = [r for r in store.records().values()
-                           if identifier in r["identifiers"] and r["kind"] == kind
-                           and (sha256 is None or r["object_sha256"] == sha256)]
-                hashes = {r["object_sha256"] for r in matches}
-                if len(hashes) != 1:
-                    raise TransferError("Lookup requires one unambiguous object")
-                ensure_object(store, transport, matches[0], state, config)
-                result["object_sha256"] = next(iter(hashes))
-                result["local_path"] = str(store.resolve(identifier, kind, sha256))
+                result = retrieve(config, module, store, transport, state, identifier, kind, sha256)
+            else:
+                result = exchange(config, module, store, transport, state, selected)
             receipt.update(result, status="ok", transferred_bytes=transport.transferred)
             return receipt
         finally:
