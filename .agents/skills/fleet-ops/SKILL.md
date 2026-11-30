@@ -84,11 +84,12 @@ finding goes to the Mech's `stewardship_supervisor` claw, then its
 `cycle_supervisor` claw (explicit scope before catch-all, live before offline;
 an `infra`-lane Mech uses the same two roles), and otherwise to
 `user:unassigned-mech`. In the `discover` lane the discovery claw stays the
-Mech's only writer, so the claw that receives its re-routed stale-draft, stall
-or paused-goal findings works without writing to the repository: it closes
-obsolete drafts with a reason, reports, and hands salvageable work back, never
-advancing or pushing to another session's branch, and its brief lists the Mech
-as triage-only. Closure
+Mech's only writer, so the claw that receives its re-routed stale-draft, stall,
+paused-goal or watched-path findings works without writing to the repository:
+it closes obsolete drafts with a reason, reports (a large watched path too,
+rather than asking the writer's session for a retention inventory), and hands
+salvageable work back, never advancing or pushing to another session's branch,
+and its brief lists the Mech as triage-only. Closure
 findings never go to a discovery-only claw
 either, even one holding `closure_steward`; `config_findings` flags that
 combination. Discovery findings are issued only in the `discover` lane, so a
@@ -132,9 +133,12 @@ own review of the exact head with green checks; every other claw keeps the
 no-merge rule. With `discover_ignores_issue_backlog`, a Mech whose only backlog
 is open issues stays in the `discover` lane. Its issue finding goes to a live
 stewardship claw, else a live cycle supervisor (then offline ones), as
-triage-only work: that claw's brief lists the Mech as triage-only, with no
-record edits or PRs, so the discovery claw remains the only writer. With no such
-claw in scope, the finding goes to the user as a configuration warning, never to
+triage-only work with no record edits or PRs; when a discovery-only claw is the
+Mech's writer, the triage claw's brief also lists the Mech as triage-only, so
+the discovery claw remains the only writer. When the triage claw is itself the
+Mech's writer (a claw that is not discovery-only, such as a cycle supervisor),
+it gets a writer finding instead: triage and resolve the issues, without
+pausing discovery. With no such claw in scope, the finding goes to the user as a configuration warning, never to
 the discovery claw. `merge_authority` is rejected on a claw that also holds a
 supervisor (writer) role, and green PRs in `infra_repos` repositories always
 stay with `user:merges`. With a valid grant, the Mech's green-PR finding goes to
@@ -280,9 +284,11 @@ ignored `.local/fleet-ops.json` (or set `XMECHBAY_FLEET_OPS_CONFIG`):
   claws may share a supervisor role. `config_findings` flags `cohort_mechs: []`
   as a no-op scope, and a cohort entry that another claw's `mechs` pins, that
   `mech_owner` assigns, or that is held, since such an entry never routes; when
-  the pin or `mech_owner` names a discovery-only claw and the cohort claw holds
-  a stewardship or cycle role, the warning says instead that the entry can still
-  receive the Mech's re-routed repair and maintenance findings),
+  the pin or `mech_owner` names a discovery-only claw and the re-route could
+  pick the cohort claw (a stewardship or cycle claw, for a Mech that is not held
+  and that no two claws claim explicitly in one of those roles), the warning
+  says instead that the entry may still receive the Mech's re-routed repair and
+  maintenance findings, which any live claw ahead of it takes first),
   optional `roles` (`discovery_supervisor`,
   `stewardship_supervisor`, `infrastructure_supervisor`, `closure_steward`,
   `fleet_maintainer`, `cycle_supervisor`), optional `accept_infra_cohorts`
@@ -361,8 +367,9 @@ These changes affect existing configurations without any config edit:
   a claw also raises a configuration warning: move those Mechs to
   `cohort_mechs`, or pin them to a stewardship or cycle supervisor claw. For a
   `discover`-lane Mech, the discovery claw stays the only writer, so the claw
-  that receives its stale-draft, stall or paused-goal findings is told to close
-  obsolete drafts, report and hand work back, and its brief lists the Mech as
+  that receives its stale-draft, stall, paused-goal or watched-path findings is
+  told to close obsolete drafts, report (a watched path included, without asking
+  the writer's session) and hand work back, and its brief lists the Mech as
   triage-only.
 - **Closure findings skip discovery-only claws.** A claw that holds
   `closure_steward` but whose only supervisor role is `discovery_supervisor`

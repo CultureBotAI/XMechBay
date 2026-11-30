@@ -1117,9 +1117,9 @@ def mech_owner(mech: str, by_mech: dict, config: dict, live: set | None = None, 
 def discover_lane_writer(mech: str, by_mech: dict, config: dict, live: set | None = None,
                          issues: dict | None = None) -> str | None:
     """The discovery-only claw that stays a `discover`-lane Mech's only writer while `mech_owner` re-routes the
-    Mech's stale-draft, stall and paused-goal findings away from it, else None. Whoever receives those findings
-    must not become a second writer: it closes obsolete drafts, reports and hands work back, and never advances
-    or pushes to another session's branch (the brief lists the Mech as triage-only)."""
+    Mech's stale-draft, stall, paused-goal and watched-path findings away from it, else None. Whoever receives
+    those findings must not become a second writer: it closes obsolete drafts, reports and hands work back, and
+    never advances or pushes to another session's branch (the brief lists the Mech as triage-only)."""
     if not has_role_routing(config) or mech_lane_label(mech, config, issues=issues) != "discover":
         return None
     key = claw_for_mech(mech, by_mech, config, live, issues=issues)
@@ -1303,19 +1303,21 @@ def config_findings(config: dict) -> list:
     for key, claw in sorted(config["claws"].items()):
         if not isinstance(claw, dict) or not claw.get("host"):
             continue
-        takes_reroutes = bool(set(claw_roles(claw)) & {"stewardship_supervisor", "cycle_supervisor"})
         for mech in claw_cohort_mechs(claw):
             owner_key = config["mech_owner"].get(mech)
             owner_is_writer = owner_key in config["claws"] and is_writer_claw(config["claws"][owner_key])
             pinned = sorted(pinned_by_mech.get(mech, ()))
             primary = owner_key if owner_is_writer else (pinned[0] if len(pinned) == 1 else None)
             # A discovery-only primary writer keeps none of the Mech's repair or maintenance findings: `mech_owner`
-            # re-routes them by role, so they can reach this entry when the claw holds a stewardship or cycle role.
+            # re-routes them by role (`stewardship_claw_for_mech`). They can reach this entry only if that re-route
+            # picks this claw when it is the only live one, which rules out a held Mech, a claw without a stewardship
+            # or cycle role and an ambiguous explicit scope; a live claw ahead of it in that order still takes them.
             reroute_action = None
-            if (primary and takes_reroutes and not is_held_mech(mech, config)
-                    and is_discovery_only_claw(config["claws"].get(primary))):
-                reroute_action = (f"{primary!r} is discovery-only, so this cohort entry can still receive {mech}'s re-routed "
-                                  f"repair and maintenance findings, while {primary!r} gets no findings for {mech}; "
+            if (primary and is_discovery_only_claw(config["claws"].get(primary))
+                    and stewardship_claw_for_mech(mech, config, live={key}) == key):
+                reroute_action = (f"{primary!r} is discovery-only, so this cohort entry may still receive {mech}'s re-routed "
+                                  "repair and maintenance findings (any live stewardship or cycle claw ahead of it in the "
+                                  f"re-route order takes them first), while {primary!r} gets no findings for {mech}; "
                                   "remove one of them.")
             pinned_elsewhere = [k for k in pinned if k != key]
             if pinned_elsewhere:
@@ -1410,13 +1412,21 @@ def resource_findings(resources: dict, config: dict, by_mech: dict, mechs=(), is
             elif limit == "watch_warn_gib":
                 mech = mech_in_path(path, set(by_mech) | set(mechs))
                 mo = mech_owner(mech, by_mech, config, live=live, issues=issues) if mech else None
-                watch_owner = (
-                    mo if (mo and mo["kind"] == "claw" and (config["claws"].get(mo["key"]) or {}).get("host") == host)
-                    else maint
-                )
+                owner_here = bool(mo and mo["kind"] == "claw" and (config["claws"].get(mo["key"]) or {}).get("host") == host)
+                watch_owner = mo if owner_here else maint
+                # A discover-lane Mech's discovery writer keeps its session: the claw its findings were re-routed to
+                # reports the path and hands it back instead of asking that session (see `discover_lane_writer`).
+                writer = discover_lane_writer(mech, by_mech, config, live=live, issues=issues) if owner_here else None
+                if writer:
+                    watch_action = (f"Report the path and its size for {writer}, this discover-lane Mech's only writer, or the "
+                                    "user to take a retention inventory (what it still needs). Do not archive or delete it, "
+                                    "and send no input to its session.")
+                    watch_evidence = _handback_evidence({"path": path}, writer)
+                else:
+                    watch_action = "Ask the owning session for a retention inventory (what it still needs), then archive or delete with approval."
+                    watch_evidence = {"path": path}
                 out.append(finding("warning", "resources", f"{host}: {gib} GiB in a watched path",
-                                   "Ask the owning session for a retention inventory (what it still needs), then archive or delete with approval.",
-                                   watch_owner, host, mech, evidence={"path": path}))
+                                   watch_action, watch_owner, host, mech, evidence=watch_evidence))
             else:
                 out.append(finding("info", "resources", f"{host}: {gib} GiB of Codex session logs",
                                    "Archive closed rollouts older than 14 days into verified per-day tar.zst files, then remove the originals with approval.", maint, host))
@@ -1981,17 +1991,29 @@ def backlog_findings(issues: dict, config: dict, by_mech: dict, live: set | None
             out.append(finding("warning", "backlog", f"{mech}: {open_prs} open PRs, {repo.get('open_issues')} open issues",
                                "Batch the review queue by theme (fleet-issue-review) and stop opening new PRs until it shrinks.", mech_owner(mech, by_mech, config, live=live, issues=issues), mech=mech, evidence={"repo": repo["repo"]}))
         elif (repo.get("open_issues") or 0) >= t["issue_steward_warn"]:
-            triage_key = (issue_triage_claw_for_mech(mech, config, live=live)
-                          if has_role_routing(config) and mech_lane_label(mech, config, issues=issues) == "discover" else None)
-            if triage_key:
-                # The Mech stays in the discover lane (discover_ignores_issue_backlog): the discovery
-                # claw is its only file writer, so the stewardship claw triages issues without editing records.
+            discover_lane = has_role_routing(config) and mech_lane_label(mech, config, issues=issues) == "discover"
+            triage_key = issue_triage_claw_for_mech(mech, config, live=live) if discover_lane else None
+            if triage_key and triage_key == claw_for_mech(mech, by_mech, config, live, issues=issues):
+                # The triage claw is this discover-lane Mech's own writer (a claw that is not discovery-only, such as a
+                # cycle supervisor), so it resolves the issues itself; the opt-in only keeps them from pausing discovery.
+                out.append(finding("info", "backlog", f"{mech}: {repo.get('open_issues')} open issues, {open_prs} open PRs",
+                                   "Triage and resolve open review/curation issues by theme (fleet-issue-review) as this Mech's "
+                                   "writer; discover_ignores_issue_backlog keeps it in the discover lane, so they do not pause "
+                                   "discovery.", owner("claw", triage_key), mech=mech,
+                                   evidence={"repo": repo["repo"], "mode": "discover"}))
+            elif triage_key:
+                # The Mech stays in the discover lane (discover_ignores_issue_backlog) with another writer, or none, so
+                # the stewardship or cycle claw triages issues without editing records. The Mech is triage-only for
+                # that claw only when a discovery-only claw is its writer (`discover_lane_writer`).
+                writer = discover_lane_writer(mech, by_mech, config, live=live, issues=issues)
+                triage_evidence = {"repo": repo["repo"], "mode": "discover"}
+                if writer:
+                    triage_evidence["triage_only"] = True
                 out.append(finding("info", "backlog", f"{mech}: {repo.get('open_issues')} open issues, {open_prs} open PRs",
                                    "Triage open issues only (label, deduplicate, close obsolete ones with a reason) via gh; do not edit "
                                    "record files or open PRs while this Mech is in the discover lane.",
-                                   owner("claw", triage_key), mech=mech,
-                                   evidence={"repo": repo["repo"], "mode": "discover", "triage_only": True}))
-            elif has_role_routing(config) and mech_lane_label(mech, config, issues=issues) == "discover":
+                                   owner("claw", triage_key), mech=mech, evidence=triage_evidence))
+            elif discover_lane:
                 # Opt-in kept the Mech in the discover lane but no claw can triage its issues: never hand
                 # issue resolution to the discovery claw (it must not edit existing records).
                 out.append(finding("warning", "observation", f"{mech}: {repo.get('open_issues')} open issues and no claw to triage them",
@@ -2335,8 +2357,8 @@ def render_brief(run_id: str, claw_key: str, claw: dict, items: list, report_dir
         role_lines.append(
             f"- Triage-only Mechs ({', '.join(triage_only)}): another claw is their only writer while they are in the discover "
             "lane. For these, work through gh without writing to the repository: label, deduplicate and close obsolete issues, "
-            "and close obsolete stale drafts, each with a reason; report stalls, paused goals and salvageable drafts for that "
-            "claw or the user. Do not "
+            "and close obsolete stale drafts, each with a reason; report stalls, paused goals, salvageable drafts and large "
+            "watched paths for that claw or the user. Do not "
             "run record_review, resolve_review_findings or repairs, edit record files, advance or push to any branch, open "
             "PRs, or resume goals or send input to their sessions.")
     if set(claw_roles(claw)) & SUPERVISOR_ROLES:
