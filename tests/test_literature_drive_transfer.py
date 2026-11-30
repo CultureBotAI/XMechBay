@@ -40,9 +40,21 @@ if operation == 'cat':
     raw = source.read_bytes()
     if mode == 'oversize':
         raw += b'x' * 65536
-    if '--head' in args:
-        raw = raw[:int(args[args.index('--head') + 1])]
-    sys.stdout.buffer.write(raw)
+    objects = [raw]
+    if mode in ('duplicate-names', 'duplicate-corrupt-selection'):
+        objects.append(raw)
+        if mode == 'duplicate-corrupt-selection' and relative.startswith('objects/sha256/'):
+            objects[0] = bytes([raw[0] ^ 1]) + raw[1:]
+    if '--no-traverse' in args:
+        objects = objects[:1]
+    with (base / 'reads.jsonl').open('a') as stream:
+        stream.write(json.dumps({'path': relative, 'no_traverse': '--no-traverse' in args,
+                                 'selected_objects': len(objects)}) + '\n')
+    for raw in objects:
+        # rclone cat applies --head per object, not to the combined output.
+        if '--head' in args:
+            raw = raw[:int(args[args.index('--head') + 1])]
+        sys.stdout.buffer.write(raw)
 else:
     source = pathlib.Path(args[i + 1])
     relative = args[i + 2].split(':', 1)[1]
@@ -173,6 +185,64 @@ class DriveTransferTests(unittest.TestCase):
         self.sync("worker")
         after = {str(path.relative_to(self.cloud)): path.read_bytes() for path in self.cloud.rglob("*") if path.is_file()}
         self.assertEqual(before, after)
+
+    def test_duplicate_name_canary_cli_upload_and_get_read_one_exact_object(self):
+        record = self.add("worker")
+        sha = self.store_module.record_hash(record)
+        expected = self.source.read_bytes()
+        (self.base / "fault").write_text("duplicate-names")
+        published = self.cli("worker", "sync", "--record-sha256", sha)
+        self.assertEqual(published.returncode, 0, published.stderr)
+        cloud_object = self.cloud / "objects" / "sha256" / record["object_sha256"]
+        self.assertEqual(cloud_object.read_bytes(), expected)
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+
+        class LegacyReadTransport(self.transfer.RcloneTransport):
+            def run(self, args, output, limit):
+                return super().run([arg for arg in args if arg != "--no-traverse"], output, limit)
+
+        # Same production read/subprocess path with just the flag omitted:
+        # duplicate head bytes concatenate and prevent the requested import.
+        with self.assertRaisesRegex(self.transfer.TransferError, "Malformed bounded JSON"):
+            self.transfer.run(self.configs["central"], "get", identifier=record["identifiers"][0],
+                              kind="pdf", transport_factory=LegacyReadTransport)
+        self.assertEqual(self.store("central").records(), {})
+        with self.assertRaises(FileNotFoundError):
+            self.store("central").object_path(record["object_sha256"])
+        fetched = self.cli("central", "get", "--id", record["identifiers"][0], "--kind", "pdf")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertEqual(json.loads(fetched.stdout)["downloaded_objects"], 1)
+        self.assertEqual(self.store("central").records(), {sha: record})
+        self.assertEqual(self.store("central").object_path(record["object_sha256"]).read_bytes(), expected)
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        reads = [json.loads(line) for line in (self.base / "reads.jsonl").read_text().splitlines()]
+        self.assertTrue(reads)
+        legacy_reads = [read for read in reads if not read["no_traverse"]]
+        self.assertEqual(legacy_reads, [{"path": "heads/worker.json", "no_traverse": False,
+                                         "selected_objects": 2}])
+        self.assertTrue(all(read["selected_objects"] == 1 for read in reads if read["no_traverse"]))
+
+    def test_corrupt_selected_duplicate_is_rejected_before_hub_import(self):
+        record = self.add("worker")
+        self.sync("worker")
+        before, events = self.cloud_snapshot(), (self.base / "events.jsonl").read_bytes()
+        (self.base / "fault").write_text("duplicate-corrupt-selection")
+        fetched = self.cli("central", "get", "--id", record["identifiers"][0], "--kind", "pdf")
+        self.assertEqual(fetched.returncode, 1)
+        self.assertNotIn(b"synthetic-token-placeholder", fetched.stdout + fetched.stderr)
+        self.assertEqual(self.store("central").records(), {})
+        with self.assertRaises(FileNotFoundError):
+            self.store("central").object_path(record["object_sha256"])
+        status = Path(self.configs["central"]["root"]) / ".drive-transfer" / "status.json"
+        self.assertEqual(json.loads(status.read_bytes())["status"], "failed")
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+        reads = [json.loads(line) for line in (self.base / "reads.jsonl").read_text().splitlines()]
+        selected = reads[-1]
+        self.assertEqual(selected["path"], "objects/sha256/" + record["object_sha256"])
+        self.assertTrue(selected["no_traverse"])
+        self.assertEqual(selected["selected_objects"], 1)
 
     def test_verified_cached_get_works_offline_without_constructing_transport_or_subprocess(self):
         record = self.add("worker")

@@ -389,7 +389,9 @@ class RcloneTransport:
 
     def read(self, path, limit, missing=False):
         with staged(self.state) as (_, stream):
-            code = self.run(["cat", self.destination(path), "--head", str(limit + 1)], stream, limit + 1)
+            # Exact-file lookup avoids concatenating same-name Drive duplicates.
+            code = self.run(["cat", self.destination(path), "--no-traverse", "--head", str(limit + 1)],
+                            stream, limit + 1)
             if code in (3, 4) and missing and stream.tell() == 0:
                 return None
             if code or stream.tell() > limit:
