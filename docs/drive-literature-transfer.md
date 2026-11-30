@@ -6,6 +6,11 @@ not need to reach each other over SSH. The hub retains complete objects. Workers
 receive the full catalog and abstracts, and retrieve PDFs and other source
 artifacts on demand. The existing SSH transport can continue alongside it.
 
+For everyday research, install the [stable literature workflow](literature-workflow.md).
+It makes Drive retrieval and registration/publication part of the acquisition
+workflow, with a discoverable skill and scoped instructions for configured agents.
+The low-level transport commands below remain useful for deployment verification.
+
 The transport publishes immutable objects and canonical records by SHA-256,
 then a checksummed manifest, and finally that node's head pointer. Uploads are
 read back and verified before publication succeeds. Imports verify sizes,
