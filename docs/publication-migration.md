@@ -82,8 +82,11 @@ python3 scripts/install_publication_guard.py \
   --prefix-exempt-commit 89abcdef0123456789abcdef0123456789abcdef
 ```
 
-The option repeats. The installer stores the IDs sorted and unique as
-`prefix_exempt_commits` and refuses an ID that is not a commit in the clone.
+The option repeats, up to 16 IDs. The installer stores the IDs sorted and
+unique as `prefix_exempt_commits`. It refuses an ID that is not a commit in
+the clone or not an ancestor of the fetched `origin/main`; that check catches
+mistakes such as a local or wrong-clone ID, but the remote-tracking ref is
+local, so it is not a security control.
 An exemption waives only the message prefix. The guard still scans the listed
 commits' content, paths and metadata, and still refuses them if they are merge
 commits or rooted elsewhere. Because a commit ID covers its message, tree and
@@ -91,6 +94,17 @@ parents, an exemption cannot be reused for different content. List only
 commits that are already on the public `main` and that a reviewer has
 checked, record the reason in the pull request or issue that introduced them,
 and install the new contract in a fresh clone as described above.
+
+The first exemption meets a bootstrap problem. `main` requires an up-to-date
+branch, and the all-branch rules refuse force updates and merge commits, so a
+branch created before the unprefixed commit cannot be brought up to date in
+place, while a new branch from `main` contains that commit and the installed
+guard refuses it. Two routes remain, both needing the owner's authorization:
+an administrator relaxes the up-to-date requirement for that one merge and
+restores it, or the guard from the reviewed candidate pull request is installed
+with the exemption in a fresh clone, the change is re-applied on `main` in a
+new `public/` branch and the candidate pull request is replaced. The second
+route also exercises the exemption through the real hook before it is merged.
 
 ## Configure server enforcement
 

@@ -68,7 +68,7 @@ def validate_contract(contract: dict) -> dict:
         # checks still apply to these commits.
         exempt = contract["prefix_exempt_commits"]
         if not isinstance(exempt, list) or not exempt or len(exempt) > MAX_PREFIX_EXEMPTIONS or any(not isinstance(oid, str) or not OID.fullmatch(oid) or oid == ZERO for oid in exempt) or exempt != sorted(set(exempt)):
-            raise Refusal("Publication contract requires a sorted list of unique, complete prefix-exempt commit IDs.")
+            raise Refusal("Publication contract requires a sorted list of at most %d unique, complete prefix-exempt commit IDs." % MAX_PREFIX_EXEMPTIONS)
     return contract
 
 

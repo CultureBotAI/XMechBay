@@ -93,9 +93,17 @@ them separately; a JSON file in this tree does not establish enforcement.
 | `main` | Pull request, resolved review threads, linear history, no force push/deletion, and the three required CI checks against the current base |
 
 Required check contexts are exactly `checks`, `Python 3.9 stdlib checks` and
-`Pull request title prefix`. The last one fails any pull request whose title does
-not start with `[public-source] `, because a squash merge of a multi-commit pull
-request uses the title as the commit subject on `main`.
+`Pull request title prefix`. The last one fails a pull request whose title, or
+any commit message in it, does not start with `[public-source] `. A squash merge
+of a multi-commit pull request uses the title as the commit subject on `main`;
+a single-commit squash or a rebase merge keeps the commit messages, including
+commits made in the GitHub web interface that never passed the local guard.
+Whoever merges must keep the default squash subject. The job runs the pull
+request's own copy of the workflow and script, so it catches mistakes, not a
+deliberate change: changes to `.github/workflows/pr-title.yml` or
+`scripts/check_pr_title.py` need extra review. A pull request into another
+`public/` branch is checked only if that base already contains the workflow;
+check such titles by hand before a squash merge.
 The main template permits zero formal GitHub approving reviews so a sole
 maintainer can merge an independently reviewed change after human approval. It
 still requires a PR and resolved threads. A team may raise the formal approval
@@ -105,8 +113,11 @@ message prefix in the resulting commit.
 
 The exact lowercase branch grammar, commit-message prefix, immutable clean root
 and historical content scan are enforced by the installed local guard. Do not
-claim server-side enforcement of that prefix or ancestry check. The title check
-covers squash-merge subjects only; it does not inspect commit messages. These templates
+claim server-side enforcement of that prefix or ancestry check. The local
+contract can exempt up to 16 commits that are already on the public `main`
+without the prefix (`prefix_exempt_commits`, see
+[publication-migration.md](publication-migration.md)); the exemption waives only
+the prefix, never the content, path, root or linear-history checks. These templates
 intentionally omit metadata restrictions: configuration readback alone does not
 establish that a server evaluates them for a particular push.
 The server namespace rule deliberately permits broad `public/` descendants,
