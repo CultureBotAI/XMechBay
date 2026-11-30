@@ -27,7 +27,8 @@
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
           {"context": "checks"},
-          {"context": "Python 3.9 stdlib checks"}
+          {"context": "Python 3.9 stdlib checks"},
+          {"context": "Pull request title prefix"}
         ]
       }
     }

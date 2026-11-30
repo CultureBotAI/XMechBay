@@ -67,6 +67,31 @@ remote ref and CI checks, then open the PR for independent review. Merge only
 after the owner explicitly approves that PR. Tags and mirror uploads remain
 blocked by default.
 
+### Commits published without the prefix
+
+A commit can reach `main` without the prefix, for example a squash merge of a
+pull request whose title lacked it. Every later push then carries that commit
+in its ancestry and the guard refuses it. `main` must not be rewritten, so the
+contract can list such commits by full ID:
+
+```bash
+python3 scripts/install_publication_guard.py \
+  --repository example-org/fleet-tools \
+  --repository-id 123456 \
+  --clean-root 0123456789abcdef0123456789abcdef01234567 \
+  --prefix-exempt-commit 89abcdef0123456789abcdef0123456789abcdef
+```
+
+The option repeats. The installer stores the IDs sorted and unique as
+`prefix_exempt_commits` and refuses an ID that is not a commit in the clone.
+An exemption waives only the message prefix. The guard still scans the listed
+commits' content, paths and metadata, and still refuses them if they are merge
+commits or rooted elsewhere. Because a commit ID covers its message, tree and
+parents, an exemption cannot be reused for different content. List only
+commits that are already on the public `main` and that a reviewer has
+checked, record the reason in the pull request or issue that introduced them,
+and install the new contract in a fresh clone as described above.
+
 ## Configure server enforcement
 
 Review the four generic templates in `config/publication/` against the current
