@@ -13,6 +13,10 @@ does not discover publications or obtain publisher credentials. Existing
 acquisition tools continue to retrieve and validate source material before an
 explicit import.
 
+An optional [Google Drive transport](drive-literature-transfer.md) uses the same
+store format when machines cannot reach each other directly. It has separate
+authentication, immutable runtime and scheduling, and can coexist with SSH.
+
 ## Identity and storage
 
 The catalog records normalized DOI, PMID or PMCID identifiers, payload kind,
