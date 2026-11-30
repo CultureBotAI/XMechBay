@@ -2073,42 +2073,42 @@ class IssueBacklogDiscoveryAndMergeAuthorityTests(unittest.TestCase):
 
 
 class CohortRolesDraftClosureTests(unittest.TestCase):
-    """Synthetic tests for disjoint cohort_mechs, held_mechs, green_drafts, and 9-step closure_policy briefs."""
+    """Synthetic tests for disjoint cohort_mechs, held_mechs, green_drafts, and canonical closure_policy briefs."""
 
     def _cohort_cfg(self, **extra):
         claws = {
             "io-eco": {
-                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-eco",
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "example-tmux-a",
                 "brief_dir": "~/agent-work/claw/fleet-ops/io-eco",
                 "roles": ["discovery_supervisor"], "cohort_mechs": ["EcoMechA", "EcoMechB"],
             },
             "io-chem": {
-                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-chem",
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "example-tmux-b",
                 "brief_dir": "~/agent-work/claw/fleet-ops/io-chem",
                 "roles": ["discovery_supervisor"], "cohort_mechs": ["ChemMechA"], "mechs": [],
             },
             "io-cell": {
-                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-cell",
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "example-tmux-c",
                 "brief_dir": "~/agent-work/claw/fleet-ops/io-cell",
                 "roles": ["discovery_supervisor"], "cohort_mechs": ["CellMechA"],
             },
             "io-spec": {
-                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "claw-spec",
+                "host": "laptop-b", "repo": "sample-claw", "tmux_session": "example-tmux-d",
                 "brief_dir": "~/agent-work/claw/fleet-ops/io-spec",
                 "roles": ["cycle_supervisor"], "mechs": ["PinnedSpecMech"],
             },
             "compute-steward": {
-                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "claw-steward",
+                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "example-tmux-e",
                 "brief_dir": "~/agent-work/claw/fleet-ops/compute-steward",
                 "roles": ["stewardship_supervisor"], "mechs": ["*"],
             },
             "compute-infra": {
-                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "claw-infra",
+                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "example-tmux-f",
                 "brief_dir": "~/agent-work/claw/fleet-ops/compute-infra",
                 "roles": ["infrastructure_supervisor"], "mechs": [], "accept_infra_cohorts": True,
             },
             "compute-closure": {
-                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "claw-closure",
+                "host": "laptop-a", "repo": "sample-claw", "tmux_session": "example-tmux-g",
                 "brief_dir": "~/agent-work/claw/fleet-ops/compute-closure",
                 "roles": ["closure_steward"], "mechs": [],
             },
@@ -2206,7 +2206,7 @@ class CohortRolesDraftClosureTests(unittest.TestCase):
             "hosts": [{"key": "laptop-a", "reachable": True, "errors": [], "health": {"status": "ok", "process_status": "ok"}}],
             "canonical_mechs": ["HeldMech", "HeldErrMech", "EcoMechA"],
             "sessions": [
-                session("laptop-a", "claw", "sample-claw", "idle", repo="sample-claw", target="%1", tmux="claw-steward", window="primary"),
+                session("laptop-a", "claw", "sample-claw", "idle", repo="sample-claw", target="%1", tmux="example-tmux-e", window="primary"),
                 session("laptop-a", "mech", "HeldMech", "APPROVAL", target="T5/1"),
                 session("laptop-a", "mech", "HeldMech", "Goal stalled", target="T6/1"),
                 session("laptop-a", "mech", "HeldMech", "Goal hit usage limits", target="T7/1"),
@@ -2337,8 +2337,13 @@ class CohortRolesDraftClosureTests(unittest.TestCase):
         for key in ("compute-closure", "merge-closure", "io-spec"):
             brief = briefs[key]
             self.assertIn(steps_text, brief, key)
-            self.assertIn("`blocked_closure_holds_goal`, a cleanup obligation still `pending` or `unverified_offline` "
-                          "holds the goal open", brief, key)
+            # The canonical flag (pr_maintenance_policy) and XMechBay's added cleanup-obligation rule stay distinct
+            self.assertIn("Where the goal cycle's `pr_maintenance_policy` sets `blocked_closure_holds_goal`, a PR marked "
+                          "`blocked`, a blocked shared-check fix or more open non-draft PRs than the open-PR limit holds "
+                          "the goal.", brief, key)
+            self.assertIn("XMechBay adds one closure rule: a cleanup obligation still `pending` or `unverified_offline` "
+                          "also holds the goal open.", brief, key)
+            self.assertNotIn("Under `blocked_closure_holds_goal`, a cleanup obligation", brief, key)
             self.assertIn("rereview_after_fixes", brief, key)
             for field in OPS.CLOSURE_EVIDENCE_FIELDS:
                 self.assertIn(f"`{field}`", brief, (key, field))
@@ -2694,6 +2699,10 @@ class DiscoveryOnlyRepairRoutingTests(unittest.TestCase):
         # The same discover-lane Mech's stale-draft triage is maintenance: it goes to the steward
         stale = [f for f in OPS.backlog_findings(issues, cfg, by_mech, live=live) if "untouched for" in f["title"]]
         self.assertEqual([f["owner"] for f in stale], [OPS.owner("claw", "st")])
+        # The report's Responsible-claw column names each discover-lane cohort Mech's discovery claw (#94)
+        report = OPS.render_report("r", payload, {}, issues, [], cfg)
+        self.assertIn("| AlphaMech | discover | h: idle | d1 |", report)
+        self.assertIn("| BetaMech | discover | none | d2 |", report)
 
     def test_mech_owner_on_discovery_only_claw_sends_repair_to_steward_then_cycle(self):
         claws = {
@@ -2774,6 +2783,187 @@ class DiscoveryOnlyRepairRoutingTests(unittest.TestCase):
         self.assertEqual(seen, {("CohortMech", "dcohort"), ("StarMech", "dstar"), ("AbsentMech", "dstar")})
         # Every watched path on h5 falls back to the host's fleet_maintainer, since no re-routed claw runs there
         self.assertEqual(maint_hygiene, set(mechs))
+
+
+class RereviewFixTests(unittest.TestCase):
+    """Synthetic regression tests for the re-review of the Phase 1 fixes: a discover-lane Mech keeps one writer,
+    the infra catch-all predicate, and the cohort-overlap warning text."""
+
+    HOSTS = [{"key": h, "reachable": True, "errors": [], "health": {"status": "ok", "process_status": "ok"}}
+             for h in ("h", "h2", "h3")]
+
+    def _pr(self, number, **changes):
+        row = {"number": number, "title": f"Change {number}", "draft": False, "updated_at": "2026-11-29T00:00:00Z",
+               "mergeable": "MERGEABLE", "review": None, "checks": "SUCCESS"}
+        row.update(changes)
+        return row
+
+    def _handback_cfg(self, claws=None):
+        claws = claws or {
+            "d1": {"host": "h", "roles": ["discovery_supervisor"], "cohort_mechs": ["AlphaMech"]},
+            "st": {"host": "h2", "roles": ["stewardship_supervisor"], "mechs": ["*"]},
+        }
+        return config(claws=claws, mech_owner={}, hosts={}, thresholds={"discover_ignores_issue_backlog": True})
+
+    def _handback_issues(self, open_issues, checks=None):
+        stale = self._pr(5, draft=True, mergeable="UNKNOWN", checks=checks, updated_at="2026-01-01T00:00:00Z")
+        return {"AlphaMech": {"repo": "example-org/AlphaMech", "open_issues": open_issues, "open_prs": 1, "prs": [stale]}}
+
+    def _steward_brief(self, cfg, issues, claw="st"):
+        payload = {"mode": "live", "generated_at": "2026-11-29T20:00:00Z", "hosts": self.HOSTS[:2],
+                   "canonical_mechs": ["AlphaMech"],
+                   "sessions": [session("h", "mech", "AlphaMech", "Goal stalled", target="T2/1"),
+                                session("h", "mech", "AlphaMech", "Goal paused", target="T3/1")]}
+        findings = OPS.analyze(payload, {}, issues, cfg)
+        mine = [f for f in findings if f["owner"] == OPS.owner("claw", claw)]
+        by_title = {f["title"]: f for f in mine}
+        return findings, by_title, OPS.render_brief("r1", claw, cfg["claws"][claw], mine, "~/out", cfg["thresholds"])
+
+    def test_discover_lane_handback_keeps_one_writer_with_and_without_issue_backlog(self):
+        cfg = self._handback_cfg()
+        for open_issues in (400, 0):
+            issues = self._handback_issues(open_issues)
+            self.assertEqual(OPS.mech_lane_label("AlphaMech", cfg, issues=issues), "discover", open_issues)
+            findings, by_title, brief = self._steward_brief(cfg, issues)
+            stale = by_title["AlphaMech: 1 draft PRs untouched for 14+ days"]
+            stall = by_title["AlphaMech on h: goal stalled"]
+            paused = by_title["AlphaMech on h: goal paused"]
+            self.assertIn("close an obsolete one with a reason", stale["action"])
+            self.assertIn("hand back to d1, this discover-lane Mech's only writer", stale["action"])
+            self.assertIn("Never advance, rebase or push to another session's branch", stale["action"])
+            self.assertIn("report the blocker for d1", stall["action"])
+            self.assertIn("Do not repair, edit records, push or open PRs", stall["action"])
+            self.assertIn("Do not resume or close it or send input to its session", paused["action"])
+            for item in (stale, stall, paused):
+                self.assertEqual(item["evidence"]["writer_claw"], "d1")
+                self.assertTrue(item["evidence"]["triage_only"])
+            # The brief never tells the steward to write to the discovery claw's Mech, and its boundary
+            # line appears even without the issue backlog
+            self.assertIn("Triage-only Mechs (AlphaMech): another claw is their only writer", brief)
+            self.assertIn("close obsolete stale drafts", brief)
+            self.assertIn("advance or push to any branch", brief)
+            for forbidden in ("Advance, split or close", "Propose resume or close", "repair with verified facts"):
+                self.assertNotIn(forbidden, brief, (open_issues, forbidden))
+            triage = [f for f in findings if f["title"] == "AlphaMech: 400 open issues, 1 open PRs"]
+            self.assertEqual([f["owner"] for f in triage], [OPS.owner("claw", "st")] if open_issues else [])
+            # The discovery claw is not handed repair or maintenance work either
+            self.assertFalse([f for f in findings if f["owner"] == OPS.owner("claw", "d1") and f["mech"] == "AlphaMech"])
+
+    def test_steward_lane_and_cycle_writer_keep_the_writer_actions(self):
+        # Steward lane: the steward is the writer, so it still advances drafts and repairs stalls
+        cfg = self._handback_cfg()
+        issues = self._handback_issues(0, checks="FAILURE")
+        self.assertEqual(OPS.mech_lane_label("AlphaMech", cfg, issues=issues), "steward")
+        _, by_title, brief = self._steward_brief(cfg, issues)
+        self.assertEqual(by_title["AlphaMech: 1 draft PRs untouched for 14+ days"]["action"],
+                         "Advance, split or close each stale draft with a reason.")
+        self.assertIn("repair with verified facts", by_title["AlphaMech on h: goal stalled"]["action"])
+        self.assertIn("Propose resume or close", by_title["AlphaMech on h: goal paused"]["action"])
+        self.assertNotIn("Triage-only Mechs", brief)
+        # Discover lane with a cycle supervisor as the writer: nothing is re-routed, so nothing is handed back
+        cycle = self._handback_cfg({"cy": {"host": "h2", "roles": ["cycle_supervisor"], "mechs": ["*"]}})
+        issues = self._handback_issues(0)
+        self.assertIsNone(OPS.discover_lane_writer("AlphaMech", {}, cycle, issues=issues))
+        _, by_title, brief = self._steward_brief(cycle, issues, claw="cy")
+        self.assertEqual(by_title["AlphaMech: 1 draft PRs untouched for 14+ days"]["action"],
+                         "Advance, split or close each stale draft with a reason.")
+        self.assertNotIn("Triage-only Mechs", brief)
+
+    def test_star_scoped_infra_claw_is_a_catch_all_for_routing_and_config_findings(self):
+        failing = [self._pr(n, checks="FAILURE") for n in range(1, 7)]
+        issues = {"GammaMech": {"repo": "example-org/GammaMech", "open_issues": 0, "open_prs": 6, "prs": failing}}
+        claws = {
+            # mechs omitted beside cycle_supervisor gives inf1 a '*' scope
+            "inf1": {"host": "h", "roles": ["infrastructure_supervisor", "cycle_supervisor"], "accept_infra_cohorts": False},
+            "inf2": {"host": "h", "roles": ["infrastructure_supervisor"], "accept_infra_cohorts": True},
+            "st": {"host": "h2", "roles": ["stewardship_supervisor"], "mechs": ["*"]},
+        }
+        live = set(claws)
+        cfg = config(claws=claws, mech_owner={})
+        self.assertEqual(OPS.mech_lane_label("GammaMech", cfg, issues=issues), "infra")
+        self.assertFalse(OPS.accepts_infra_cohorts(cfg["claws"]["inf1"]))
+        self.assertTrue(OPS.is_infra_catch_all(cfg["claws"]["inf1"]))
+        self.assertTrue(OPS.is_infra_catch_all(cfg["claws"]["inf2"]))
+        self.assertFalse(OPS.is_infra_catch_all(cfg["claws"]["st"]))
+        self.assertIsNone(OPS.claw_for_mech("GammaMech", {}, cfg, live=live, issues=issues))
+        self.assertEqual(OPS.mech_owner("GammaMech", {}, cfg, live=live, issues=issues), OPS.owner("user", "unassigned-mech"))
+        title = "host 'h' assigns role 'infrastructure_supervisor' to multiple claws (inf1, inf2)"
+        dup = [f for f in OPS.config_findings(cfg) if f["title"] == title]
+        self.assertEqual(len(dup), 1)
+        self.assertEqual(dup[0]["evidence"], {"infra_catch_alls": ["inf1", "inf2"]})
+        self.assertIn("goes to user:unassigned-mech", dup[0]["action"])
+        self.assertIn("stays a catch-all whatever accept_infra_cohorts says", dup[0]["action"])
+
+        # Remedy 1: accept_infra_cohorts: false on the claw without a '*' scope leaves one catch-all and one owner
+        fixed = config(claws=dict(claws, inf2=dict(claws["inf2"], accept_infra_cohorts=False)), mech_owner={})
+        self.assertFalse(OPS.is_infra_catch_all(fixed["claws"]["inf2"]))
+        self.assertEqual(OPS.claw_for_mech("GammaMech", {}, fixed, live=live, issues=issues), "inf1")
+        dup = [f for f in OPS.config_findings(fixed) if f["title"] == title]
+        self.assertEqual([f["evidence"] for f in dup], [{}])  # the plain duplicate-role warning remains
+
+        # Two '*'-scoped claws: accept_infra_cohorts: false does not stop either being a catch-all ...
+        both_star = dict(claws, inf2={"host": "h", "roles": ["infrastructure_supervisor", "cycle_supervisor"],
+                                      "accept_infra_cohorts": False})
+        star_cfg = config(claws=both_star, mech_owner={})
+        self.assertTrue(OPS.is_infra_catch_all(star_cfg["claws"]["inf2"]))
+        self.assertIsNone(OPS.claw_for_mech("GammaMech", {}, star_cfg, live=live, issues=issues))
+        # ... Remedy 2: explicit cohort_mechs on one of them, or Remedy 3: removing its infrastructure role
+        for inf2 in (dict(both_star["inf2"], cohort_mechs=["BetaMech"]), dict(both_star["inf2"], roles=["cycle_supervisor"])):
+            remedied = config(claws=dict(both_star, inf2=inf2), mech_owner={})
+            self.assertFalse(OPS.is_infra_catch_all(remedied["claws"]["inf2"]), inf2)
+            self.assertEqual(OPS.claw_for_mech("GammaMech", {}, remedied, live=live, issues=issues), "inf1", inf2)
+
+    def test_cohort_overlap_warning_names_the_reroute_when_the_pin_is_discovery_only(self):
+        failing = {"AlphaMech": {"repo": "example-org/AlphaMech", "open_issues": 0, "open_prs": 1,
+                                 "prs": [self._pr(1, checks="FAILURE")]}}
+        claws = {
+            "d1": {"host": "h", "roles": ["discovery_supervisor"], "mechs": ["AlphaMech"]},
+            "st": {"host": "h2", "roles": ["stewardship_supervisor"], "cohort_mechs": ["AlphaMech"]},
+        }
+        pinned = config(claws=claws, mech_owner={})
+        owned = config(claws=dict(claws, d1=dict(claws["d1"], mechs=[])), mech_owner={"AlphaMech": "d1"})
+        for cfg, title in ((pinned, "claw 'st' cohort_mechs includes AlphaMech, which mechs pins to d1"),
+                           (owned, "claw 'st' cohort_mechs includes AlphaMech, which mech_owner assigns to 'd1'")):
+            actions = {f["title"]: f["action"] for f in OPS.config_findings(cfg)}
+            self.assertIn("can still receive AlphaMech's re-routed repair and maintenance findings", actions[title])
+            self.assertNotIn("never routes", actions[title])
+            # The warning is right: the failing PR reaches the cohort entry's claw
+            found = [f for f in OPS.backlog_findings(failing, cfg, {}, live=set(cfg["claws"])) if "failing checks" in f["title"]]
+            self.assertEqual([f["owner"] for f in found], [OPS.owner("claw", "st")])
+        # A discovery cohort entry takes no re-routed work, and a pin on a writer that is not discovery-only wins:
+        # both keep "never routes"
+        for other, pin_roles in ((dict(claws["st"], roles=["discovery_supervisor"], host="h3"), ["discovery_supervisor"]),
+                                 (claws["st"], ["cycle_supervisor"])):
+            cfg = config(claws=dict(claws, st=other, d1=dict(claws["d1"], roles=pin_roles)), mech_owner={})
+            actions = {f["title"]: f["action"] for f in OPS.config_findings(cfg)}
+            self.assertIn("never routes", actions["claw 'st' cohort_mechs includes AlphaMech, which mechs pins to d1"], pin_roles)
+
+    def test_migration_notes_on_overlapping_pins_and_unsettled_mech_owner(self):
+        claws = {
+            "p1": {"host": "h", "roles": ["cycle_supervisor"], "mechs": ["AlphaMech"]},
+            "p2": {"host": "h2", "roles": ["cycle_supervisor"], "mechs": ["AlphaMech"]},
+            "maint": {"host": "h", "roles": ["fleet_maintainer"], "mechs": []},
+        }
+        overlap = "role 'cycle_supervisor' assigns AlphaMech to multiple claws (p1, p2)"
+        duplicate = "pinned ownership for AlphaMech is claimed by multiple claws (p1, p2)"
+        # A mech_owner entry naming a writer settles the owner, but the role overlap warning still fires
+        settled = config(claws=claws, mech_owner={"AlphaMech": "p1"})
+        self.assertEqual(OPS.claw_for_mech("AlphaMech", {}, settled), "p1")
+        titles = [f["title"] for f in OPS.config_findings(settled)]
+        self.assertIn(overlap, titles)
+        self.assertNotIn(duplicate, titles)
+        # An unknown or non-writer mech_owner leaves the Mech unassigned and still suppresses the duplicate warning
+        for key, warning in (("maint", "mech_owner assigns AlphaMech to non-writer claw 'maint'"),
+                             ("missing-claw", "mech_owner names unknown claw 'missing-claw' for AlphaMech")):
+            cfg = config(claws=claws, mech_owner={"AlphaMech": key})
+            self.assertIsNone(OPS.claw_for_mech("AlphaMech", {}, cfg), key)
+            self.assertEqual(OPS.mech_owner("AlphaMech", {}, cfg), OPS.owner("user", "unassigned-mech"), key)
+            titles = [f["title"] for f in OPS.config_findings(cfg)]
+            self.assertIn(warning, titles)
+            self.assertIn(overlap, titles)
+            self.assertNotIn(duplicate, titles)
+        # Without any mech_owner entry the duplicate-pinned warning fires
+        self.assertIn(duplicate, [f["title"] for f in OPS.config_findings(config(claws=claws, mech_owner={}))])
 
 
 if __name__ == "__main__":
