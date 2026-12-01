@@ -104,7 +104,9 @@ and what a local scan can and cannot establish.
 ## Develop and verify
 
 Use a `public/<topic>` branch and the commit-message format
-`[public-source] <summary>`, including the space after the bracket.
+`[public-source] <summary>`, including the space after the bracket. Pull request
+titles take the same prefix: a squash merge of a multi-commit pull request uses
+the title as the commit subject on `main`. Keep that default subject when merging.
 The [publication policy](docs/publication-policy.md) defines the pre-upload
 history scan, synthetic-data review and server rules. A passing CI run is a
 merge check; it cannot undo disclosure from a public push.

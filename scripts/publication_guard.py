@@ -25,6 +25,9 @@ OID = re.compile(r"[0-9a-f]{40}\Z")
 ZERO = "0" * 40
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 CONTRACT_KEYS = {"schema_version", "repository_id", "repository_full_name", "clean_root", "remote_name"}
+OPTIONAL_CONTRACT_KEYS = {"deny_patterns_sha256", "prefix_exempt_commits"}
+MAX_PREFIX_EXEMPTIONS = 16
+PREFIX = b"[public-source] "
 DENY_PATTERN_FILE = "deny-patterns.txt"
 MAX_DENY_PATTERN_BYTES = 1024 * 1024
 
@@ -43,7 +46,7 @@ def git(root: Path, *args: str, optional: bool = False) -> bytes:
 
 
 def validate_contract(contract: dict) -> dict:
-    if not isinstance(contract, dict) or not CONTRACT_KEYS <= set(contract) or set(contract) - CONTRACT_KEYS - {"deny_patterns_sha256"}:
+    if not isinstance(contract, dict) or not CONTRACT_KEYS <= set(contract) or set(contract) - CONTRACT_KEYS - OPTIONAL_CONTRACT_KEYS:
         raise Refusal("Publication contract has an unsupported schema.")
     if type(contract["schema_version"]) is not int or contract["schema_version"] != 1:
         raise Refusal("Publication contract version is unsupported.")
@@ -57,6 +60,15 @@ def validate_contract(contract: dict) -> dict:
         raise Refusal("Only the explicitly configured origin remote is supported.")
     if "deny_patterns_sha256" in contract and (not isinstance(contract["deny_patterns_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", contract["deny_patterns_sha256"])):
         raise Refusal("Publication contract requires a complete deny-pattern digest.")
+    if "prefix_exempt_commits" in contract:
+        # Exact commit IDs already published without the prefix (for example a
+        # squash merge titled without it). The ID binds the message, tree and
+        # parents, so the exemption cannot be reused for different content. It
+        # waives only the message prefix: content, ancestry and linearity
+        # checks still apply to these commits.
+        exempt = contract["prefix_exempt_commits"]
+        if not isinstance(exempt, list) or not exempt or len(exempt) > MAX_PREFIX_EXEMPTIONS or any(not isinstance(oid, str) or not OID.fullmatch(oid) or oid == ZERO for oid in exempt) or exempt != sorted(set(exempt)):
+            raise Refusal("Publication contract requires a sorted list of at most %d unique, complete prefix-exempt commit IDs." % MAX_PREFIX_EXEMPTIONS)
     return contract
 
 
@@ -208,13 +220,14 @@ def scan_updates(root: Path, contract: dict, updates: list[tuple[str, str, str, 
     roots = set(git(root, "rev-list", "--max-parents=0", *tips, "--").decode().splitlines())
     if roots != {contract["clean_root"]}:
         raise Refusal("Pushed ancestry is not rooted exclusively in the approved clean commit.")
+    exempt = frozenset(contract.get("prefix_exempt_commits", ()))
     blobs = set()
     paths = set()
     findings = set()
     for commit in commits:
         raw_commit = git(root, "cat-file", "commit", commit)
         header, separator, message = raw_commit.partition(b"\n\n")
-        if not separator or not message.startswith(b"[public-source] "):
+        if not separator or (commit not in exempt and not message.startswith(PREFIX)):
             raise Refusal("Every pushed commit must use the public-source message prefix.")
         if sum(line.startswith(b"parent ") for line in header.splitlines()) > 1:
             raise Refusal("Only linear public-source history may be uploaded.")

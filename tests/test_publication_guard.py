@@ -245,9 +245,97 @@ class PublicationGuardTests(unittest.TestCase):
         contract_path.write_text('{"schema_version":1,"schema_version":1}')
         with self.assertRaises(guard.Refusal):
             guard.load_contract(contract_path)
-        for change in [{"extra": True}, {"repository_id": True}, {"clean_root": "short"}, {"remote_name": "other"}, {"deny_patterns_sha256": None}, {"deny_patterns_sha256": "short"}, {"deny_patterns_sha256": True}]:
+        for change in [{"extra": True}, {"repository_id": True}, {"clean_root": "short"}, {"remote_name": "other"}, {"deny_patterns_sha256": None}, {"deny_patterns_sha256": "short"}, {"deny_patterns_sha256": True}] + self.invalid_exemptions():
             with self.subTest(change=change), self.assertRaises(guard.Refusal):
                 guard.validate_contract({**self.contract, **change})
+
+    def invalid_exemptions(self):
+        first, second = "1" * 40, "2" * 40
+        values = [None, True, first, [], [None], ["short"], [guard.ZERO], ["A" * 40], [first, first], [second, first], [first + "\n"], ["%040x" % index for index in range(1, guard.MAX_PREFIX_EXEMPTIONS + 2)]]
+        return [{"prefix_exempt_commits": value} for value in values]
+
+    def test_contract_accepts_bounded_sorted_prefix_exemptions(self):
+        exempt = ["%040x" % index for index in range(1, guard.MAX_PREFIX_EXEMPTIONS + 1)]
+        self.assertEqual(guard.validate_contract({**self.contract, "prefix_exempt_commits": exempt})["prefix_exempt_commits"], exempt)
+
+    def unmarked(self, parent, message=b"Synthetic squash without the prefix\n", tree=None):
+        tree = tree or self.git("rev-parse", parent + "^{tree}").decode().strip()
+        return self.git("commit-tree", tree, "-p", parent, data=message).decode().strip()
+
+    def test_prefix_exemption_waives_only_the_listed_message_prefix(self):
+        exempt = self.unmarked(self.clean_root)
+        self.git("reset", "-q", "--hard", exempt)
+        child = self.commit()
+        with self.assertRaisesRegex(guard.Refusal, "message prefix"):
+            self.check(self.update(child))
+        self.contract["prefix_exempt_commits"] = [exempt]
+        self.assertEqual(self.check(self.update(child))["commits"], 3)
+        # A different unmarked commit, even one with the same tree and parent
+        # but another message, keeps its own ID and is still refused.
+        other = self.unmarked(self.clean_root, b"Another synthetic squash\n")
+        with self.assertRaisesRegex(guard.Refusal, "message prefix"):
+            self.check(self.update(other))
+        unmarked_child = self.unmarked(child, b"Unmarked follow-up\n")
+        with self.assertRaisesRegex(guard.Refusal, "message prefix"):
+            self.check(self.update(unmarked_child))
+
+    def test_prefix_exempt_commits_still_get_content_and_linearity_checks(self):
+        self.git("checkout", "-q", "--detach", self.clean_root)
+        self.commit(content="worker" + ".local")
+        tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        bad_content = self.unmarked(self.clean_root, tree=tree)
+        address = "operator" + "@" + "example.com"
+        bad_message = self.unmarked(self.clean_root, ("Synthetic squash " + address + "\n").encode())
+        side = self.unmarked(self.clean_root, b"Synthetic side\n")
+        merge = self.git("commit-tree", self.git("rev-parse", self.clean_root + "^{tree}").decode().strip(), "-p", self.clean_root, "-p", side, data=b"Synthetic merge without prefix\n").decode().strip()
+        self.contract["prefix_exempt_commits"] = sorted({bad_content, bad_message, side, merge})
+        with self.assertRaisesRegex(guard.Refusal, "local-hostname"):
+            self.check(self.update(bad_content))
+        with self.assertRaises(guard.Refusal) as caught:
+            self.check(self.update(bad_message))
+        self.assertIn("content checks", str(caught.exception))
+        self.assertNotIn(address, str(caught.exception))
+        with self.assertRaisesRegex(guard.Refusal, "linear"):
+            self.check(self.update(merge))
+
+    def test_installer_pins_prefix_exemptions_and_requires_published_commits(self):
+        exempt = self.unmarked(self.clean_root)
+        unpublished = self.unmarked(self.clean_root, b"Never published synthetic commit\n")
+        tree = self.git("rev-parse", self.clean_root + "^{tree}").decode().strip()
+        contract = {**self.contract, "prefix_exempt_commits": [exempt]}
+        with self.assertRaisesRegex(guard.Refusal, "fetched origin/main to confirm"):
+            installer.install(self.root, contract, SOURCE)
+        self.git("update-ref", "refs/remotes/origin/main", exempt)
+        for oid in ["1" * 40, tree]:
+            with self.subTest(oid=oid), self.assertRaisesRegex(guard.Refusal, "locally available commit"):
+                installer.install(self.root, {**self.contract, "prefix_exempt_commits": [oid]}, SOURCE)
+        with self.assertRaisesRegex(guard.Refusal, "already be on the fetched origin/main"):
+            installer.install(self.root, {**self.contract, "prefix_exempt_commits": [unpublished]}, SOURCE)
+        with self.assertRaisesRegex(guard.Refusal, "at most 16 unique"):
+            installer.install(self.root, {**self.contract, "prefix_exempt_commits": [exempt, exempt]}, SOURCE)
+        self.assertFalse((self.root / ".git/xmechbay-publication").exists())
+        self.assertTrue(installer.install(self.root, contract, SOURCE))
+        installed = json.loads((self.root / ".git/xmechbay-publication/contract.json").read_text())
+        self.assertEqual(installed["prefix_exempt_commits"], [exempt])
+        self.assertFalse(installer.install(self.root, contract, SOURCE))
+        with self.assertRaisesRegex(guard.Refusal, "differs"):
+            installer.install(self.root, self.contract, SOURCE)
+
+    def test_installer_command_line_sorts_and_deduplicates_exemptions(self):
+        first = self.unmarked(self.clean_root)
+        second = self.unmarked(first, b"Second synthetic squash\n")
+        self.git("update-ref", "refs/remotes/origin/main", second)
+        exempt = sorted([first, second])
+        arguments = ["--repository", "example-org/fleet-tools", "--repository-id", "123456", "--clean-root", self.clean_root]
+        for oid in [exempt[1], exempt[0], exempt[1]]:
+            arguments += ["--prefix-exempt-commit", oid]
+        previous = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+        with patch("sys.stdout"), patch("sys.stderr"):
+            self.assertEqual(installer.main(arguments), 0)
+        installed = json.loads((self.root / ".git/xmechbay-publication/contract.json").read_text())
+        self.assertEqual(installed["prefix_exempt_commits"], exempt)
 
     def test_external_patterns_cover_ignored_and_later_deleted_blob_versions(self):
         self.commit(".gitignore", ".hidden/\n")
@@ -502,6 +590,7 @@ class PublicationRulesetContractTests(unittest.TestCase):
         self.assertIs(checks["strict_required_status_checks_policy"], True)
         self.assertEqual(checks["required_status_checks"], [
             {"context": "checks"}, {"context": "Python 3.9 stdlib checks"},
+            {"context": "Pull request title prefix"},
         ])
 
 

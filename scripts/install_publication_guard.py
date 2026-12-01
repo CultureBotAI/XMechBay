@@ -41,6 +41,18 @@ def install(root: Path, contract: dict, source: Path, deny_patterns: Path | None
     elif "deny_patterns_sha256" in contract:
         raise guard.Refusal("The configured external deny-pattern payload is required for installation.")
     guard.verify_history_available(root)
+    exemptions = contract.get("prefix_exempt_commits", ())
+    if exemptions:
+        # A check against mistakes, not a security control: the remote-tracking
+        # ref is local. It refuses a WIP or wrong-clone ID that was never published.
+        published = guard.git(root, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}", optional=True).decode().strip()
+        if not guard.OID.fullmatch(published):
+            raise guard.Refusal("Prefix exemptions need a fetched origin/main to confirm the commits are published.")
+    for oid in exemptions:
+        if guard.git(root, "rev-parse", "--verify", "--quiet", oid + "^{commit}", optional=True).strip() != oid.encode():
+            raise guard.Refusal("Each prefix-exempt commit must be a locally available commit.")
+        if guard.git(root, "merge-base", oid, published, optional=True).strip() != oid.encode():
+            raise guard.Refusal("Each prefix-exempt commit must already be on the fetched origin/main.")
     if guard.git(root, "cat-file", "-t", contract["clean_root"]).strip() != b"commit" or guard.git(root, "rev-list", "--parents", "-n", "1", contract["clean_root"]).decode().split() != [contract["clean_root"]]:
         raise guard.Refusal("The approved root must be a locally available parentless commit.")
     common = Path(os.fsdecode(guard.git(root, "rev-parse", "--git-common-dir").strip()))
@@ -99,10 +111,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repository-id", type=int, required=True)
     parser.add_argument("--clean-root", required=True)
     parser.add_argument("--deny-patterns", type=Path, help="External UTF-8 regex file to pin locally; must be outside the checkout")
+    parser.add_argument("--prefix-exempt-commit", action="append", default=[], metavar="OID", help="Full ID of a commit on the fetched origin/main whose message lacks the prefix; repeatable, at most 16. Content checks still apply.")
     args = parser.parse_args(argv)
     try:
         root = Path(os.fsdecode(guard.git(Path.cwd(), "rev-parse", "--show-toplevel").strip()))
-        changed = install(root, {"schema_version": 1, "repository_id": args.repository_id, "repository_full_name": args.repository, "clean_root": args.clean_root, "remote_name": "origin"}, Path(__file__).resolve().parents[1], args.deny_patterns)
+        contract = {"schema_version": 1, "repository_id": args.repository_id, "repository_full_name": args.repository, "clean_root": args.clean_root, "remote_name": "origin"}
+        if args.prefix_exempt_commit:
+            contract["prefix_exempt_commits"] = sorted(set(args.prefix_exempt_commit))
+        changed = install(root, contract, Path(__file__).resolve().parents[1], args.deny_patterns)
     except (guard.Refusal, OSError, ValueError, UnicodeError) as error:
         message = str(error) if isinstance(error, guard.Refusal) else "Installation failed; paths and values withheld."
         print("Publication guard not installed: " + message, file=sys.stderr)
