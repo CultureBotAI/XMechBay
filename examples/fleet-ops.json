@@ -8,8 +8,10 @@
   },
   "thresholds": {
     "disk_warn_gib": 100,
-    "disk_critical_gib": 50
+    "disk_critical_gib": 50,
+    "discover_ignores_issue_backlog": false
   },
+  "held_mechs": [],
   "hosts": {
     "laptop-a": {"watch": ["~/work/SampleMech/.temp"]}
   },
