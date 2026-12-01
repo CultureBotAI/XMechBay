@@ -1,0 +1,23 @@
+{
+  "complete": true,
+  "export": "cycle-status-export",
+  "exported_at": "2026-11-30T05:10:00+00:00",
+  "exporter": {
+    "known_parent_sha256": "d945f3d7d7532eae23f4b24996fab32bd62109d172dd7edc338620b3a6bf792a",
+    "known_parent_version": "2.1.0",
+    "package_version": "0.1.0"
+  },
+  "network": "none",
+  "observed_at": null,
+  "repositories": [],
+  "runs": [],
+  "schema_version": 1,
+  "state_revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "unsupervised_repository_keys": [
+    "zetamech"
+  ],
+  "warnings": [
+    "no_rows_selected",
+    "requested_key_unsupervised:zetamech"
+  ]
+}

@@ -32,8 +32,11 @@ merge pins that re-reviewed head. A receipt records per-PR exact-head evidence:
 `remote_merge_sha` (distinguishing merge-queue submission from actual remote
 merge), and separate `remote_branch_obligation` and writer-host
 `local_cleanup_obligation` states (`pending`, `unverified_offline`, `verified`).
-These state names are XMechBay's own until the canonical cycle-status export
-defines them.
+These state names are XMechBay's own and stay in role briefs. Anything read
+from the canonical cycle-status export uses its names (`verified`, `pending`,
+`unknown`, `not_required`, each with a reason): `unverified_offline` is
+canonical `unknown` with reason `host_unobserved`, the other two keep their
+names, and `not_required` has no XMechBay counterpart.
 
 `blocked_closure_holds_goal` is a goal-cycle flag, and its meaning depends on
 the cycle version. In the culturebotai-claw `mech-goal-cycle` 2.1.0 template it
@@ -93,6 +96,7 @@ reporting, and handing work back to the discovery claw or the user.
 
 | Lane | Entry condition | Active writer | Concurrent read-only / hygiene lanes |
 | --- | --- | --- | --- |
+| `cycle-blocked` | An active goal-cycle status export (`cycle_status_json` or `--cycle-status-json`) cannot place a gated repository in a canonical stage: the export is unusable, or its row is missing, duplicated, `not_initialized`, `state_invalid`, malformed, stale or future, in phase `unknown` or without a stage key (stage 0, or outside the pinned plan). With `cycle_gated_mechs` set, only the listed repositories are gated | None (fail closed: cycle-dependent writer findings are suppressed and a `user:cycle-status` finding names the reason; no stage is assumed) | Human blockers, observation errors, closure-steward review and merge decisions remain |
 | `held` | Listed in top-level `held_mechs` (matched case-insensitively; a lone string counts as a one-item list) | None (ordinary writer findings suppressed; human blockers and observation errors remain visible) | Coordinator / user handle explicit prompts or observation errors only |
 | `pinned` | Explicit `mech_owner` entry or single writer `claws.<key>.mechs` list (for example, bootstrap or specialist repositories; ambiguous multi-claw claims are rejected) | Configured supervisor claw, in every lane, including failing-PR and CI repair; a discovery-only claw is the exception, since its pinned Mechs' repair and maintenance findings go to their stewardship or cycle supervisor claw (and pinning to a discovery-only claw is a configuration warning) | `closure_steward` (read-only diff/draft review via `gh`), `fleet_maintainer` (host-local hygiene) |
 | `infra` | Systemic check-failure cohort (`>= pr_ci_cohort_min` and `>= pr_ci_cohort_ratio` failing PRs) | `infrastructure_supervisor` whose `cohort_mechs` names the Mech, else an infra catch-all: one whose scope is `*` (`mechs: ["*"]`, or `mechs` omitted on a claw that also holds a cycle, discovery or stewardship role), whatever `accept_infra_cohorts` says, or one that accepts infra cohorts (`accept_infra_cohorts: true`, or, with that field omitted, no `cohort_mechs` and omitted or non-empty `mechs`); two same-host catch-alls are ambiguous, so the Mech goes unassigned with a configuration warning; falls back to `stewardship_supervisor` / `cycle_supervisor` | `closure_steward` (green-draft and stale-draft classification via `gh`), `fleet_maintainer` (host-local duplicate-loop inventory) |
@@ -133,6 +137,33 @@ higher-compute hosts while placing I/O- and API-bound lanes
 on lighter hosts. Claws holding only non-writer roles configure `"mechs": []` so
 they never capture repositories as catch-all owners; cross-host duplicate-loop
 and coordinator-query findings remain with the Coordinator.
+
+## Canonical goal-cycle status
+
+The goal-cycle owner holds cycle state; XMechBay does not keep a second copy.
+When a deployment activates the canonical read-only export
+(`cycle_status_json` or `--cycle-status-json`, `schema_version` 1), fleet-ops
+gates routing on it and fails closed when the export or a repository's row is
+unusable. The export's envelope is validated strictly, but each repository row
+on its own, so a malformed, stale or future row blocks only that repository;
+export warnings are advisory and never gate. Stage 1 comes first: a repository
+whose canonical stage is `open_issue_triage` gets only stage-1 work. The
+`discover` lane and `add_records` discovery apply only while the canonical
+stage is `add_records` and the cycle's stage-1 closure is verified with a
+valid triage budget. An open obligation of the predecessor's verified closure,
+an unknown or alerted step of the current goal, the supervisor's own hold, or
+a latest supervisor tick it cannot classify holds the goal (no new goal,
+discovery or PR); the current goal's own pending steps before its first
+verified closure are its work, not a hold. The per-repository `open_pr_limit`
+suppresses new-PR work at or above the limit; there, and under a supervisor
+hold, failing and stale draft PRs get report and close actions only. Observe
+and plan outputs are bound to the export's `state_revision`, the per-repository
+gates and the configuration's fingerprint: plan refuses a run whose binding no
+longer holds and marks its earlier plan stale, and every dispatch block starts
+with a read-only `verify-binding` check. A deployment can keep named
+repositories outside the cycle, such as a pinned specialist, with
+`cycle_excluded_mechs`, and gate only a canary with `cycle_gated_mechs`. The
+fleet-ops skill documents the reader, the decision table and the binding.
 
 ## Session ownership and capability checks
 
