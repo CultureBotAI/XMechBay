@@ -1377,6 +1377,10 @@ CYCLE_STATUS_MAX_BYTES = 4 * 1024 * 1024
 CYCLE_STATUS_DEFAULT_MAX_AGE_HOURS = 6
 CYCLE_STATUS_FUTURE_TOLERANCE_SECONDS = 60
 CYCLE_STATUS_RUN_FILE = "cycle_status.json"
+# Written by observe last, only with an active export: binds findings.json to the run's cycle_status.json (#133).
+CYCLE_BINDING_RUN_FILE = "cycle_binding.json"
+# The producer's documents nest at most 6 containers deep; deeper JSON is refused before any recursive step (#137).
+CYCLE_STATUS_MAX_DEPTH = 32
 # Written into an existing plan/ when a later plan of the same run is refused; verify-binding then fails.
 PLAN_STALE_FILE = "STALE"
 # Producer schema_version 1 enums (closed).
@@ -1667,14 +1671,31 @@ def _cs_constant(name: str):
     raise CycleStatusError("not_json", "non-finite number")
 
 
+def _cs_too_deep(value, limit: int) -> bool:
+    """True when JSON containers nest more than `limit` deep (the top-level container is depth 1); iterative, so
+    any depth is measured without recursion."""
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > limit:
+                return True
+            stack.extend((child, depth + 1) for child in (item.values() if isinstance(item, dict) else item))
+    return False
+
+
 def parse_cycle_status_json(raw: bytes):
-    """Strict JSON: UTF-8, no duplicate keys, no NaN or Infinity."""
+    """Strict JSON: UTF-8, no duplicate keys, no NaN or Infinity, and containers nested at most
+    CYCLE_STATUS_MAX_DEPTH deep (deeper JSON is a schema_violation, so no later recursive step can overflow)."""
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_cs_pairs, parse_constant=_cs_constant)
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_cs_pairs, parse_constant=_cs_constant)
     except CycleStatusError:
         raise
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise CycleStatusError("not_json", "the export is not valid JSON")
+    if _cs_too_deep(doc, CYCLE_STATUS_MAX_DEPTH):
+        raise CycleStatusError("schema_violation", f"JSON nested deeper than {CYCLE_STATUS_MAX_DEPTH} levels")
+    return doc
 
 
 def _cs_fail(where: str, what: str):
@@ -1997,6 +2018,9 @@ def read_cycle_status(setting: dict, config: dict, now: datetime | None = None) 
     except CycleStatusError as error:
         state["error"] = {"code": error.code, "detail": error.detail}
         return state
+    except RecursionError:  # unreachable after the depth bound; kept so content can never raise (#137)
+        state["error"] = {"code": "schema_violation", "detail": "JSON nested too deeply to validate"}
+        return state
     state.update(valid=True, document=doc, row_problems=problems)
     return state
 
@@ -2291,20 +2315,32 @@ def cycle_stage_action(gate: dict) -> str:
 
 
 def cycle_backlog_restriction(gate: dict | None) -> tuple | None:
-    """(why, until) when the cycle supervisor's hold or a reached or unresolved open-PR limit leaves a gated Mech's
-    backlog only report and close actions (no fix, advance, split or new PR); None otherwise."""
+    """(why, until, closing) when a gate that forbids new work leaves a gated Mech's backlog report, triage and close
+    actions only (no split or new PR, no issue resolution): the cycle supervisor's hold, an unrecognized latest tick, a
+    reached or unresolved open-PR limit, or closure obligations holding the goal, the first that applies in that order.
+    These are exactly the gates that set `new_work` False. `closing` is True only for a closure hold, whose obligations
+    may still need the failing PR that closes them fixed (such a PR's Mech is never in the `discover` lane, so this is
+    never wider than without the export); stale drafts, stalled or paused goals and watched paths get report-only
+    actions under every reason. None otherwise, and for an ungated or blocked Mech."""
     if not gate or gate.get("blocked"):
         return None
     if gate.get("held_by_supervisor"):
         return (f"The cycle supervisor holds this Mech ({', '.join(gate.get('hold_reasons') or ['held'])})",
-                "until the hold is resolved")
+                "until the hold is resolved", False)
+    if gate.get("tick_unknown"):
+        tick = gate.get("latest_tick") or {}
+        return (f"The cycle supervisor's latest tick is unrecognized (phase {tick.get('phase')}, blocker "
+                f"{tick.get('blocker')})", "until a tick is recognized again", False)
     limit = (gate.get("open_pr_limit") or {}).get("value")
     if gate.get("pr_limit_reached") is True:
         return (f"Open non-draft PRs are at or above the canonical open-PR limit ({limit})",
-                "until the queue is below the limit")
+                "until the queue is below the limit", False)
     if gate.get("pr_limit_reached") is None:
         return ("The canonical open-PR limit check is unresolved (unobserved count or unknown limit)",
-                "until it resolves below the limit")
+                "until it resolves below the limit", False)
+    if gate.get("closure_hold"):
+        return (f"Closure obligations hold the goal ({cycle_held_obligations_text(gate, open_goal=False)})",
+                "until they are verified", True)
     return None
 
 
@@ -2544,6 +2580,61 @@ def read_run_cycle_view(run_dir: Path) -> dict | None:
     return view
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def write_cycle_binding(run_dir: Path, view: dict) -> None:
+    """Observe's last goal-cycle write (#133): cycle_binding.json binds findings.json to the run's cycle_status.json
+    with the view's state_revision and config_fingerprint and the SHA-256 of both files as written."""
+    run_dir = Path(run_dir)
+    record = {"schema_version": 1, "state_revision": view.get("state_revision"),
+              "config_fingerprint": view.get("config_fingerprint"), "valid": view.get("valid"),
+              "cycle_status_sha256": _sha256_bytes(_read_cycle_status_bytes(run_dir / CYCLE_STATUS_RUN_FILE)),
+              "findings_sha256": _sha256_bytes((run_dir / "findings.json").read_bytes())}
+    write_private_file(run_dir / CYCLE_BINDING_RUN_FILE, json.dumps(record, indent=1) + "\n")
+
+
+def remove_run_binding(run_dir: Path) -> None:
+    """Observe's first goal-cycle step (#133): drop an earlier observe's cycle_status.json and cycle_binding.json from a
+    reused run directory, so findings computed now can never pass as bound to that view. With an export active, observe
+    writes both again; without one, the run stays unbound."""
+    for name in (CYCLE_BINDING_RUN_FILE, CYCLE_STATUS_RUN_FILE):
+        path = Path(run_dir) / name
+        if os.path.lexists(path):
+            if path.is_dir() and not path.is_symlink():
+                raise SystemExit(f"refusing to replace a directory: {path}")
+            path.unlink()
+
+
+def check_findings_binding(run_dir: Path, bound: dict | None) -> None:
+    """Refuse (PlanRefused) unless findings.json was computed from the run's goal-cycle view (#133): cycle_status.json
+    and cycle_binding.json come together, and the binding's state_revision, config_fingerprint and SHA-256 digests match
+    the run's view and findings.json. A run observed without an export has neither file."""
+    run_dir = Path(run_dir)
+    path = run_dir / CYCLE_BINDING_RUN_FILE
+    if not os.path.lexists(path):
+        if bound is None:
+            return
+        raise PlanRefused(f"the run's {CYCLE_STATUS_RUN_FILE} has no {CYCLE_BINDING_RUN_FILE}, so findings.json is not "
+                          "bound to it; re-run observe")
+    if bound is None:
+        raise PlanRefused(f"the run has {CYCLE_BINDING_RUN_FILE} but no {CYCLE_STATUS_RUN_FILE}; re-run observe")
+    try:
+        record = parse_cycle_status_json(_read_cycle_status_bytes(path))
+        view_digest = _sha256_bytes(_read_cycle_status_bytes(run_dir / CYCLE_STATUS_RUN_FILE))
+    except CycleStatusError as error:
+        raise PlanRefused(f"the run's {CYCLE_BINDING_RUN_FILE} is unusable ({error.code}: {error.detail}); re-run observe")
+    findings_path = run_dir / "findings.json"
+    expected = {"schema_version": 1, "state_revision": bound.get("state_revision"),
+                "config_fingerprint": bound.get("config_fingerprint"), "cycle_status_sha256": view_digest,
+                "findings_sha256": _sha256_bytes(findings_path.read_bytes()) if findings_path.is_file() else None}
+    differ = [key for key, value in expected.items() if not isinstance(record, dict) or record.get(key) != value]
+    if differ:
+        raise PlanRefused(f"findings.json was not computed from the run's goal-cycle view ({', '.join(differ)} differ "
+                          f"from {CYCLE_BINDING_RUN_FILE}); re-run observe")
+
+
 def cycle_gates_changed(run_dir: Path, bound: dict, current: dict, config: dict) -> list:
     """Mechs whose gate, rebuilt from the current export with the run's own sessions and backlog, differs from the bound
     one. The state_revision ignores observation times, so this catches a row that has gone stale (or future) since
@@ -2565,6 +2656,7 @@ def verify_cycle_binding(run_dir: Path, config: dict, setting: dict | None, now:
     depend on the export. A usable binding must keep its state_revision and every per-Mech gate (row freshness is
     re-checked against the clock)."""
     bound = read_run_cycle_view(run_dir)
+    check_findings_binding(run_dir, bound)
     if bound is None and setting is None:
         return None
     if bound is None:
@@ -2616,15 +2708,20 @@ def verify_binding(run_dir: Path, config: dict, setting: dict | None, now: datet
         raise PlanRefused(f"plan/{PLAN_STALE_FILE} marks this run's plan stale (a later plan was refused); re-run observe, "
                           "then plan")
     bound = verify_cycle_binding(run_dir, config, setting, now=now)
-    if bound is None:
-        return "binding ok: this run has no goal-cycle binding and no export is configured"
     summary_path = run_dir / "plan" / "summary.json"
+    if bound is None:
+        if summary_path.is_file() and json.loads(summary_path.read_text()).get("cycle_binding"):
+            raise PlanRefused("plan/ was written for a goal-cycle binding this run no longer has (observe re-ran without "
+                              "an export); re-run plan")
+        return "binding ok: this run has no goal-cycle binding and no export is configured"
     if not summary_path.is_file():
         raise PlanRefused("this run has no plan/summary.json; run plan first")
     planned = json.loads(summary_path.read_text()).get("cycle_binding") or {}
     if (planned.get("state_revision"), planned.get("config_fingerprint")) != (
             bound.get("state_revision"), bound.get("config_fingerprint")):
         raise PlanRefused("plan/ was written for another goal-cycle binding than the run's; re-run plan")
+    if planned.get("findings_sha256") != _sha256_bytes((run_dir / "findings.json").read_bytes()):
+        raise PlanRefused("plan/ was written from other findings than the run's findings.json (observe re-ran); re-run plan")
     fingerprint = str(bound.get("config_fingerprint"))[:12]
     if not bound.get("valid"):
         return (f"binding ok: export unusable at observe and now ({(bound.get('error') or {}).get('code')}), "
@@ -2702,11 +2799,19 @@ def resource_findings(resources: dict, config: dict, by_mech: dict, mechs=(), is
                 # A discover-lane Mech's discovery writer keeps its session: the claw its findings were re-routed to
                 # reports the path and hands it back instead of asking that session (see `discover_lane_writer`).
                 writer = discover_lane_writer(mech, by_mech, config, live=live, issues=issues) if owner_here else None
+                # A goal-cycle gate that forbids new work leaves the path reported, never requested from the Mech's
+                # sessions or archived (#132).
+                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))
                 if writer:
                     watch_action = (f"Report the path and its size for {writer}, this discover-lane Mech's only writer, or the "
                                     "user to take a retention inventory (what it still needs). Do not archive or delete it, "
                                     "and send no input to its session.")
                     watch_evidence = _handback_evidence({"path": path}, writer)
+                elif restriction is not None:
+                    watch_action = (f"{restriction[0]}: report the path and its size for the user to take a retention "
+                                    "inventory (what it still needs); do not archive or delete it, and send no input to the "
+                                    f"Mech's sessions {restriction[1]}.")
+                    watch_evidence = {"path": path}
                 else:
                     watch_action = "Ask the owning session for a retention inventory (what it still needs), then archive or delete with approval."
                     watch_evidence = {"path": path}
@@ -3019,6 +3124,9 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
             elif not is_held and status.startswith(("Goal stalled", "Goal paused")):
                 stalled = status.startswith("Goal stalled")
                 writer = discover_lane_writer(mech, by_mech, config, live=live, issues=issues)
+                # A goal-cycle gate that forbids new work leaves a stalled or paused goal reported, never repaired,
+                # resumed or closed (#132).
+                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))
                 if writer and stalled:
                     action = (f"Diagnose the stall read-only from authoritative state (ledger, receipts, GitHub) and report the "
                               f"blocker for {writer}, this discover-lane Mech's only writer, or the user. Do not repair, edit "
@@ -3026,6 +3134,13 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                 elif writer:
                     action = (f"Report whether to resume or close the paused goal, with the reason. Do not resume or close it "
                               f"or send input to its session: {writer} remains this discover-lane Mech's only writer.")
+                elif restriction is not None and stalled:
+                    action = (f"{restriction[0]}: diagnose the stall read-only from authoritative state (ledger, receipts, "
+                              "GitHub) and report the blocker; do not repair, edit records, push or open PRs, and send no "
+                              f"input to its session {restriction[1]}.")
+                elif restriction is not None:
+                    action = (f"{restriction[0]}: report whether to resume or close the paused goal, with the reason; do not "
+                              f"resume or close it, and send no input to its session {restriction[1]}.")
                 elif stalled:
                     action = "Diagnose the stall from authoritative state (ledger, receipts, GitHub); repair with verified facts or report the blocker."
                 else:
@@ -3265,12 +3380,19 @@ def backlog_findings(issues: dict, config: dict, by_mech: dict, live: set | None
                     "intentional_wip_skipped": wip_drafts_skipped[:30],
                 },
             ))
-        # The cycle supervisor's hold or a reached (or unresolved) open-PR limit leaves report and close actions only.
+        # A gate that forbids new work (supervisor hold, unrecognized tick, open-PR limit, closure hold) leaves report,
+        # triage and close actions only.
         restriction = cycle_backlog_restriction(cycle_gate(mech, config))
         if failing and not cycle_blocked:
-            failing_action = ("Fix or close each failing PR; file an issue for any infrastructure cause." if restriction is None
-                              else f"{restriction[0]}: report each failing PR's cause (file an issue for an infrastructure "
-                                   f"cause) and close abandoned ones; fix, advance, split or open no PR {restriction[1]}.")
+            if restriction is None:
+                failing_action = "Fix or close each failing PR; file an issue for any infrastructure cause."
+            elif restriction[2]:
+                failing_action = (f"{restriction[0]}: report each failing PR's cause (file an issue for an infrastructure "
+                                  "cause) and close abandoned ones; fix only a PR that closes a held obligation, and split "
+                                  f"or open no PR {restriction[1]}.")
+            else:
+                failing_action = (f"{restriction[0]}: report each failing PR's cause (file an issue for an infrastructure "
+                                  f"cause) and close abandoned ones; fix, advance, split or open no PR {restriction[1]}.")
             out.append(finding("warning", "backlog", f"{mech}: {len(failing)} PRs with failing checks",
                                failing_action, mech_owner(mech, by_mech, config, live=live, issues=issues), mech=mech, evidence={"repo": repo["repo"], "prs": failing[:30]}))
         if stale and (closure_key or not cycle_blocked):
@@ -3298,39 +3420,79 @@ def backlog_findings(issues: dict, config: dict, by_mech: dict, live: set | None
             out.append(finding("warning", "backlog", f"{mech}: {open_prs} open PRs, {repo.get('open_issues')} open issues",
                                "Batch the review queue by theme (fleet-issue-review) and stop opening new PRs until it shrinks.", mech_owner(mech, by_mech, config, live=live, issues=issues), mech=mech, evidence={"repo": repo["repo"]}))
         elif (repo.get("open_issues") or 0) >= t["issue_steward_warn"]:
-            discover_lane = has_role_routing(config) and mech_lane_label(mech, config, issues=issues) == "discover"
-            triage_key = issue_triage_claw_for_mech(mech, config, live=live) if discover_lane else None
-            if triage_key and triage_key == claw_for_mech(mech, by_mech, config, live, issues=issues):
-                # The triage claw is this discover-lane Mech's own writer (a claw that is not discovery-only, such as a
-                # cycle supervisor), so it resolves the issues itself; the opt-in only keeps them from pausing discovery.
-                out.append(finding("info", "backlog", f"{mech}: {repo.get('open_issues')} open issues, {open_prs} open PRs",
-                                   "Triage and resolve open review/curation issues by theme (fleet-issue-review) as this Mech's "
-                                   "writer; discover_ignores_issue_backlog keeps it in the discover lane, so they do not pause "
-                                   "discovery.", owner("claw", triage_key), mech=mech,
-                                   evidence={"repo": repo["repo"], "mode": "discover"}))
-            elif triage_key:
-                # The Mech stays in the discover lane (discover_ignores_issue_backlog) with another writer, or none, so
-                # the stewardship or cycle claw triages issues without editing records. The Mech is triage-only for
-                # that claw only when a discovery-only claw is its writer (`discover_lane_writer`).
-                writer = discover_lane_writer(mech, by_mech, config, live=live, issues=issues)
-                triage_evidence = {"repo": repo["repo"], "mode": "discover"}
-                if writer:
-                    triage_evidence["triage_only"] = True
-                out.append(finding("info", "backlog", f"{mech}: {repo.get('open_issues')} open issues, {open_prs} open PRs",
-                                   "Triage open issues only (label, deduplicate, close obsolete ones with a reason) via gh; do not edit "
-                                   "record files or open PRs while this Mech is in the discover lane.",
-                                   owner("claw", triage_key), mech=mech, evidence=triage_evidence))
-            elif discover_lane:
-                # Opt-in kept the Mech in the discover lane but no claw can triage its issues: never hand
-                # issue resolution to the discovery claw (it must not edit existing records).
-                out.append(finding("warning", "observation", f"{mech}: {repo.get('open_issues')} open issues and no claw to triage them",
-                                   "Give a stewardship or cycle supervisor claw this Mech in its scope, or set "
-                                   "discover_ignores_issue_backlog to false.", owner("user", "config"), mech=mech,
-                                   evidence={"repo": repo["repo"], "mode": "discover"}))
-            else:
-                out.append(finding("info", "backlog", f"{mech}: {repo.get('open_issues')} open issues, {open_prs} open PRs",
-                                   "Triage and resolve open review/curation issues by theme (fleet-issue-review) before starting new record discovery.", mech_owner(mech, by_mech, config, live=live, issues=issues), mech=mech, evidence={"repo": repo["repo"]}))
+            out.append(issue_backlog_finding(mech, repo, open_prs, config, by_mech, live, issues, restriction))
     return out
+
+
+def without_cycle(config: dict) -> dict:
+    """The config as routing reads it without a goal-cycle export: the baseline that an active export may only narrow."""
+    return {key: value for key, value in config.items() if key != "_cycle"}
+
+
+def issue_backlog_finding(mech: str, repo: dict, open_prs: int, config: dict, by_mech: dict, live: set | None,
+                          issues: dict | None, restriction: tuple | None) -> dict:
+    """The finding for an open-issue backlog at or above issue_steward_warn. An active goal-cycle export only narrows
+    it (#132). Whether the issues are resolved or only triaged, and by which claw, follows the routing without the
+    export (`without_cycle`), so the cycle's lane cap (`cycle_capped_mode`) never turns a `discover`-lane
+    triage-only finding into resolve work, in any gate state. A gate that forbids new work
+    (`cycle_backlog_restriction`) then leaves triage and close actions only, whoever owns the finding. A finding made
+    triage-only by the export is marked `cycle_triage_only`, which the brief's role boundaries list."""
+    title = f"{mech}: {repo.get('open_issues')} open issues, {open_prs} open PRs"
+    base = without_cycle(config)
+    discover_lane = has_role_routing(config) and mech_lane_label(mech, base, issues=issues) == "discover"
+    lane_now = mech_lane_label(mech, config, issues=issues) if discover_lane else None
+    capped = discover_lane and lane_now != "discover"
+    evidence = {"repo": repo["repo"], "mode": "discover"} if discover_lane else {"repo": repo["repo"]}
+    if capped:
+        evidence.update(mode=lane_now, lane_without_cycle="discover")
+    triage = "open issues only (label, deduplicate, close obsolete ones with a reason) via gh"
+    restricted = (None if restriction is None else
+                  f"{restriction[0]}: triage {triage}; resolve none, edit no record files and open no PR {restriction[1]}.")
+    cycle_triage_only = restricted is not None
+    triage_key = issue_triage_claw_for_mech(mech, config, live=live) if discover_lane else None
+    if discover_lane and not triage_key:
+        # The opt-in keeps the Mech in the discover lane but no claw can triage its issues: never hand issue
+        # resolution to the discovery claw (it must not edit existing records).
+        return finding("warning", "observation", f"{mech}: {repo.get('open_issues')} open issues and no claw to triage them",
+                       "Give a stewardship or cycle supervisor claw this Mech in its scope, or set "
+                       "discover_ignores_issue_backlog to false.", owner("user", "config"), mech=mech, evidence=evidence)
+    if triage_key and triage_key == claw_for_mech(mech, by_mech, base, live, issues=issues):
+        # The triage claw is this discover-lane Mech's own writer (a claw that is not discovery-only, such as a cycle
+        # supervisor), so it resolves the issues itself; the opt-in only keeps them from pausing discovery.
+        if restricted:
+            action = restricted
+        elif capped:
+            action = ("Triage and resolve open review/curation issues by theme (fleet-issue-review) as this Mech's writer; "
+                      "the goal cycle keeps it out of discovery meanwhile.")
+        else:
+            action = ("Triage and resolve open review/curation issues by theme (fleet-issue-review) as this Mech's "
+                      "writer; discover_ignores_issue_backlog keeps it in the discover lane, so they do not pause "
+                      "discovery.")
+        key = owner("claw", triage_key)
+    elif triage_key:
+        # Without the export the Mech is in the discover lane (discover_ignores_issue_backlog) with another writer, or
+        # none, so the stewardship or cycle claw triages issues without editing records, also under the cycle's lane
+        # cap. The Mech is triage-only for that claw only while a discovery-only claw is its writer
+        # (`discover_lane_writer`), which the cap rules out.
+        if not capped and discover_lane_writer(mech, by_mech, config, live=live, issues=issues):
+            evidence["triage_only"] = True
+        if restricted:
+            action = restricted
+        elif capped:
+            action = (f"Triage {triage}; resolve none, edit no record files and open no PR for them: without the goal "
+                      "cycle this Mech is in the discover lane, where its issues are triage-only, and the cycle's lane cap "
+                      "does not change that.")
+            cycle_triage_only = True
+        else:
+            action = f"Triage {triage}; do not edit record files or open PRs while this Mech is in the discover lane."
+        key = owner("claw", triage_key)
+    else:
+        action = restricted or ("Triage and resolve open review/curation issues by theme (fleet-issue-review) before "
+                                "starting new record discovery.")
+        key = mech_owner(mech, by_mech, config, live=live, issues=issues)
+    if cycle_triage_only:
+        evidence["cycle_triage_only"] = True
+    return finding("info", "backlog", title, action, key, mech=mech, evidence=evidence)
 
 
 def configured_mech_names(config: dict) -> set:
@@ -3679,6 +3841,14 @@ def render_brief(run_id: str, claw_key: str, claw: dict, items: list, report_dir
             "watched paths for that claw or the user. Do not "
             "run record_review, resolve_review_findings or repairs, edit record files, advance or push to any branch, open "
             "PRs, or resume goals or send input to their sessions.")
+    cycle_triage = sorted({f.get("mech") for f in items
+                           if (f.get("evidence") or {}).get("cycle_triage_only") and f.get("mech")})
+    if cycle_triage:
+        role_lines.append(
+            f"- Goal-cycle triage-only issue backlogs ({', '.join(cycle_triage)}): each finding names why (a goal-cycle "
+            "gate that forbids new work, or the cycle's lane cap on a Mech whose issues are triage-only in the discover "
+            "lane). For these backlogs, label, deduplicate and close obsolete issues with a reason via gh; resolve none, "
+            "edit no record files and open no PR for them.")
     if set(claw_roles(claw)) & SUPERVISOR_ROLES:
         role_lines.append(STAGE_KEY_NOTE)
     if role_lines:
@@ -3918,7 +4088,8 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
     except PlanRefused as refused:
         mark_plan_stale(run_dir, str(refused))
         raise PlanRefused(f"{refused} No dispatch commands were written.") from None
-    findings = json.loads((run_dir / "findings.json").read_text())
+    findings_raw = (run_dir / "findings.json").read_bytes()
+    findings = json.loads(findings_raw)
     payload = json.loads((run_dir / "sessions.json").read_text())
     run_id = run_dir.name
     out = ensure_private_dir(run_dir / "plan", enforce_leaf_mode=True)
@@ -3955,9 +4126,9 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
                             f"(`{(bound.get('error') or {}).get('code')}`) and still was at plan, with config_fingerprint "
                             f"`{bound.get('config_fingerprint')}`: cycle-dependent writer work is blocked for every gated "
                             "Mech (REPORT.md); the rest of this plan does not depend on the export.")
-        dispatch += ["Each command block starts with a read-only `verify-binding` check. Run it first and continue only "
-                     "if it exits 0: it exits 2 when this plan is stale or the binding no longer matches the current "
-                     "export and config.", ""]
+        dispatch += ["Each command block is one shell command list, `verify-binding ... && { ... }`: its commands run only "
+                     "if the read-only `verify-binding` check exits 0, and the block exits 2 when the check fails (this "
+                     "plan is stale, or the binding no longer matches the current export, config and findings).", ""]
         verify_line = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
         if config_path is not None:
             verify_line += f" --config {shlex.quote(str(Path(config_path).expanduser().resolve()))}"
@@ -3965,7 +4136,8 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
         if (cycle_setting or {}).get("from_flag") and cycle_setting.get("path") is not None:
             verify_line += f" --cycle-status-json {shlex.quote(str(Path(cycle_setting['path']).expanduser().resolve()))}"
         summary["cycle_binding"] = {"state_revision": bound.get("state_revision"),
-                                    "config_fingerprint": bound.get("config_fingerprint"), "valid": bound.get("valid")}
+                                    "config_fingerprint": bound.get("config_fingerprint"), "valid": bound.get("valid"),
+                                    "findings_sha256": _sha256_bytes(findings_raw)}
     shared_brief_dirs = Counter(
         (c.get("host"), (c.get("brief_dir") or "~/agent-work/claw/fleet-ops").rstrip("/"))
         for c in config["claws"].values() if isinstance(c, dict) and c.get("host")
@@ -4015,22 +4187,24 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
                      f"Live claw candidates: {json.dumps(targets)}",
                      ("Chosen target: " + json.dumps(chosen)) if chosen else f"**Not resolved: {reason}. Confirm the claw session before sending.**",
                      "", "```bash"]
-        if verify_line is not None:
-            dispatch.append(verify_line)
-        dispatch.append(f"mkdir -p {remote_dir} && cp {shlex.quote(str(brief_file))} {remote_dir}/brief.md" if dest == "local"
-                        else f"ssh {ssh_opt_str}{q_dest} 'mkdir -p {remote_dir}' && scp {ssh_opt_str}{shlex.quote(str(brief_file))} {q_scp_target}")
+        commands = [f"mkdir -p {remote_dir} && cp {shlex.quote(str(brief_file))} {remote_dir}/brief.md" if dest == "local"
+                    else f"ssh {ssh_opt_str}{q_dest} 'mkdir -p {remote_dir}' && scp {ssh_opt_str}{shlex.quote(str(brief_file))} {q_scp_target}"]
         if chosen and chosen["transport"] == "tmux" and chosen.get("tmux_window"):
-            dispatch.append(f"XMECHBAY_TMUX_SESSION={shlex.quote(controller)} bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} tmux-paste "
+            commands.append(f"XMECHBAY_TMUX_SESSION={shlex.quote(controller)} bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} tmux-paste "
                             f"{shlex.quote(str(chosen['tmux_window']))} {shlex.quote(str(goal_file))}")
         else:
             window = chosen["window"] if chosen else "<window-id>"
             tty = chosen["tty"] if chosen else "<claw tty>"
-            dispatch += [f"# Proceed only if this line shows tty {tty} (the selected tab must be the claw):",
+            commands += [f"# Proceed only if this line shows tty {tty} (the selected tab must be the claw):",
                          f"bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} windows | grep '|{window}|'",
                          f"bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} screen {window} 40",
                          f"bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} paste {window} {shlex.quote(str(goal_file))}",
                          f"bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} screen {window} 40"]
-        dispatch += ["```", ""]
+        if verify_line is not None:
+            # A bound block is one command list: nothing in it runs unless verify-binding exits 0, and a failed check
+            # leaves the block's exit status 2 (#134).
+            commands = [f"{verify_line} && {{"] + [f"  {line}" for line in commands] + ["}"]
+        dispatch += commands + ["```", ""]
         summary["claws"][key] = {"findings": len(items), "targets": len(targets), "target_resolved": chosen is not None, "reason": reason}
     decisions = [f for f in findings if f["owner"]["kind"] == "user"]
     maintenance = [f for f in findings if f["owner"]["kind"] == "xmechbay"]
@@ -4996,6 +5170,7 @@ def main(argv=None) -> int:
         return 0
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = ensure_private_dir(args.out or (ROOT / ".local/fleet-ops/runs" / run_id), enforce_leaf_mode=True)
+    remove_run_binding(run_dir)  # a reused --out keeps no earlier goal-cycle binding (#133)
     started = time.time()
 
     def save(name, data):  # each part is kept as soon as it exists, so a later failure loses nothing
@@ -5029,6 +5204,8 @@ def main(argv=None) -> int:
         config["_cycle"] = save(CYCLE_STATUS_RUN_FILE, build_cycle_view(cycle_state, config,
                                                                          known_mech_names(payload, issues), issues))
     findings = save("findings.json", analyze(payload, resources, issues, config))
+    if cycle_setting is not None:
+        write_cycle_binding(run_dir, config["_cycle"])  # last: binds these findings to this view (#133)
     report = render_report(run_dir.name, payload, resources, issues, findings, config)
     write_private_file(run_dir / "REPORT.md", report)
     print(report)

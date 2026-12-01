@@ -2,8 +2,9 @@
 """Mutation check: the goal-cycle status tests must fail when the behavior they cover is reverted.
 
 Purpose: evidence for the read-only goal-cycle status consumer
-(public/read-only-cycle-status-consumer, 2026-11-30, and its review round 1,
-findings 1-16) that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
+(public/read-only-cycle-status-consumer, PR #131, 2026-11-30, its review round 1,
+findings 1-16, and its fix round 2 for issues #132-#135, #137 and #138,
+2026-12-01) that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
 detects its distinction instead of merely passing: every fix has a mutation
 that reverts it.
 Inputs: none beyond the checkout. Each mutation is one exact-text replacement in
@@ -137,7 +138,8 @@ MUTATIONS = [
      '    if (planned.get("state_revision"), planned.get("config_fingerprint")) != (',
      '    if False and (planned.get("state_revision"), planned.get("config_fingerprint")) != (',
      "test_plan_binding_rejects_changed_revision_config_or_activation"),
-    ("#5 verify line not emitted", "            dispatch.append(verify_line)", "            pass",
+    ("#5 verify line not emitted",
+     '            commands = [f"{verify_line} && {{"] + [f"  {line}" for line in commands] + ["}"]', "            pass",
      "test_plan_binding_rejects_changed_revision_config_or_activation"),
     ("#4 unusable binding brief shows a revision",
      '    if view.get("valid"):\n        bound = (f"- This brief is bound to goal-cycle state_revision',
@@ -171,7 +173,8 @@ MUTATIONS = [
      '    if gate.get("pr_limit_reached") is True:\n        return (f"Open non-draft PRs',
      '    if False:\n        return (f"Open non-draft PRs',
      "test_supervisor_hold_and_open_pr_limit_leave_backlog_report_and_close_only"),
-    ("#7 stale drafts still advanced or split", "            elif restriction is not None:", "            elif False:",
+    ("#7 stale drafts still advanced or split", "            elif restriction is not None:\n                stale_action = (",
+     "            elif False:\n                stale_action = (",
      "test_supervisor_hold_and_open_pr_limit_leave_backlog_report_and_close_only"),
     ("#8 stage-1 evidence ignored", "\n                 and stage1_ok)", ")",
      "test_unknown_latest_tick_and_missing_stage_one_evidence_block_discovery"),
@@ -207,6 +210,59 @@ MUTATIONS = [
     ("#16 cycle config warnings without an export",
      '    if not isinstance(config.get("_cycle"), dict):\n        return []\n    out = []\n    raw_excluded',
      "    out = []\n    raw_excluded", "test_cycle_config_warnings_need_an_active_export"),
+    # Fix round 2 (issues #132-#135, #137, #138)
+    ("#132 lane cap decides the issue backlog",
+     '    base = without_cycle(config)\n    discover_lane = has_role_routing(config) and mech_lane_label(mech, base,',
+     '    base = config\n    discover_lane = has_role_routing(config) and mech_lane_label(mech, base,',
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#132 gate restriction ignored for the issue backlog", "    restricted = (None if restriction is None else",
+     "    restricted = (None if True else", "test_active_export_never_widens_the_issue_backlog"),
+    ("#132 writer claw resolves under a gate that forbids new work",
+     '        if restricted:\n            action = restricted\n        elif capped:\n            action = ("Triage and resolve',
+     '        if False:\n            action = restricted\n        elif capped:\n            action = ("Triage and resolve',
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#132 brief omits cycle triage-only backlogs", "    if cycle_triage:", "    if False:",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#132 stalled or paused goal ignores the gate",
+     "                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))\n"
+     "                if writer and stalled:",
+     "                restriction = None\n                if writer and stalled:",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#132 watched path ignores the gate",
+     "                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))\n"
+     "                if writer:\n                    watch_action",
+     "                restriction = None\n                if writer:\n                    watch_action",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#133 observe keeps an earlier binding",
+     "    remove_run_binding(run_dir)  # a reused --out keeps no earlier goal-cycle binding (#133)", "    pass",
+     "test_reused_out_never_binds_findings_computed_without_the_view"),
+    ("#133 findings not checked against the view", "    check_findings_binding(run_dir, bound)\n", "",
+     "test_reused_out_never_binds_findings_computed_without_the_view"),
+    ("#133 plan from other findings accepted", '    if planned.get("findings_sha256") != _sha256_bytes(',
+     '    if False and planned.get("findings_sha256") != _sha256_bytes(',
+     "test_reused_out_never_binds_findings_computed_without_the_view"),
+    ("#133 bound plan accepted for an unbound run",
+     '        if summary_path.is_file() and json.loads(summary_path.read_text()).get("cycle_binding"):', "        if False:",
+     "test_reused_out_never_binds_findings_computed_without_the_view"),
+    ("#134 verify line does not guard its block",
+     '            commands = [f"{verify_line} && {{"] + [f"  {line}" for line in commands] + ["}"]',
+     "            commands = [verify_line] + commands", "test_plan_binding_rejects_changed_revision_config_or_activation"),
+    ("#135 unknown tick leaves backlog actions",
+     '    if gate.get("tick_unknown"):\n        tick = gate.get("latest_tick") or {}\n        return (',
+     '    if False:\n        tick = gate.get("latest_tick") or {}\n        return (',
+     "test_supervisor_hold_and_open_pr_limit_leave_backlog_report_and_close_only"),
+    ("#135 closure hold leaves backlog actions",
+     '    if gate.get("closure_hold"):\n        return (f"Closure obligations hold the goal',
+     '    if False:\n        return (f"Closure obligations hold the goal',
+     "test_supervisor_hold_and_open_pr_limit_leave_backlog_report_and_close_only"),
+    ("#135 closure hold forbids fixing the PR that closes it", '"until they are verified", True)',
+     '"until they are verified", False)', "test_supervisor_hold_and_open_pr_limit_leave_backlog_report_and_close_only"),
+    ("#137 nesting depth bound dropped", "    if _cs_too_deep(doc, CYCLE_STATUS_MAX_DEPTH):", "    if False:",
+     "test_deeply_nested_json_is_an_unusable_export_not_a_crash"),
+    ("#138 stage_count upper bound dropped", '_cs_int(row["stage_count"], f"{where}.stage_count", lo=4, hi=7)',
+     '_cs_int(row["stage_count"], f"{where}.stage_count", lo=4)', "test_rows_are_validated_one_by_one"),
+    ("#138 stage_count lower bound dropped", '_cs_int(row["stage_count"], f"{where}.stage_count", lo=4, hi=7)',
+     '_cs_int(row["stage_count"], f"{where}.stage_count", hi=7)', "test_rows_are_validated_one_by_one"),
 ]
 
 

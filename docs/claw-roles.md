@@ -101,7 +101,7 @@ reporting, and handing work back to the discovery claw or the user.
 | `pinned` | Explicit `mech_owner` entry or single writer `claws.<key>.mechs` list (for example, bootstrap or specialist repositories; ambiguous multi-claw claims are rejected) | Configured supervisor claw, in every lane, including failing-PR and CI repair; a discovery-only claw is the exception, since its pinned Mechs' repair and maintenance findings go to their stewardship or cycle supervisor claw (and pinning to a discovery-only claw is a configuration warning) | `closure_steward` (read-only diff/draft review via `gh`), `fleet_maintainer` (host-local hygiene) |
 | `infra` | Systemic check-failure cohort (`>= pr_ci_cohort_min` and `>= pr_ci_cohort_ratio` failing PRs) | `infrastructure_supervisor` whose `cohort_mechs` names the Mech, else an infra catch-all: one whose scope is `*` (`mechs: ["*"]`, or `mechs` omitted on a claw that also holds a cycle, discovery or stewardship role), whatever `accept_infra_cohorts` says, or one that accepts infra cohorts (`accept_infra_cohorts: true`, or, with that field omitted, no `cohort_mechs` and omitted or non-empty `mechs`); two same-host catch-alls are ambiguous, so the Mech goes unassigned with a configuration warning; falls back to `stewardship_supervisor` / `cycle_supervisor` | `closure_steward` (green-draft and stale-draft classification via `gh`), `fleet_maintainer` (host-local duplicate-loop inventory) |
 | `steward` | Open PRs `>= pr_backlog_warn`, any non-cohort failing check, truncated PR sample (`open_prs > len(prs)`), or open issues `>= issue_steward_warn` (ignored when `discover_ignores_issue_backlog` is true) | `stewardship_supervisor` (or `cycle_supervisor`); also owns the `open_issue_triage`, `causal_graphs`, `protein_examples`, `record_review` and `resolve_review_findings` stages | `closure_steward` (read-only diff review of green PRs and green-draft classification via `gh`) |
-| `discover` | Open PRs `< pr_backlog_warn`, zero failing checks across all open PRs, and open issues `< issue_steward_warn` (any issue count when `discover_ignores_issue_backlog` is true) | `discovery_supervisor` (the `add_records` stage only, net-new records; the lane's stale-draft, stall, paused-goal and same-host watched-path findings go to the stewardship or cycle supervisor claw, which only closes obsolete drafts, reports and hands work back, so the discovery claw stays the only writer; same-host claws may share this role only when each sets explicit, non-wildcard, pairwise-disjoint `cohort_mechs` and no pinned `mechs`. Plain `mechs` lists never qualify, because they pin a Mech in every lane; `cohort_mechs` scopes role routing without a `pinned`-lane bypass) or `cycle_supervisor` | `closure_steward` (diff review of green PRs and green-draft classification via `gh`); with the opt-in, `stewardship_supervisor` triages issues without editing records (a triage claw that is itself the writer resolves them) |
+| `discover` | Open PRs `< pr_backlog_warn`, zero failing checks across all open PRs, and open issues `< issue_steward_warn` (any issue count when `discover_ignores_issue_backlog` is true) | `discovery_supervisor` (the `add_records` stage only, net-new records; the lane's stale-draft, stall, paused-goal and same-host watched-path findings go to the stewardship or cycle supervisor claw, which only closes obsolete drafts, reports and hands work back, so the discovery claw stays the only writer; same-host claws may share this role only when each sets explicit, non-wildcard, pairwise-disjoint `cohort_mechs` and no pinned `mechs`. Plain `mechs` lists never qualify, because they pin a Mech in every lane; `cohort_mechs` scopes role routing without a `pinned`-lane bypass) or `cycle_supervisor` | `closure_steward` (diff review of green PRs and green-draft classification via `gh`); with the opt-in, `stewardship_supervisor` triages issues without editing records (a triage claw that is itself the writer resolves them), also when an active goal-cycle export caps the lane |
 | `unknown` | Backlog unobserved (`--no-issues` or query failure) | `stewardship_supervisor` / `cycle_supervisor` (never triggers blind discovery) | Coordinator restores backlog observation |
 
 **Repair and maintenance never go to a discovery-only claw.** The lane picks a
@@ -155,13 +155,20 @@ an unknown or alerted step of the current goal, the supervisor's own hold, or
 a latest supervisor tick it cannot classify holds the goal (no new goal,
 discovery or PR); the current goal's own pending steps before its first
 verified closure are its work, not a hold. The per-repository `open_pr_limit`
-suppresses new-PR work at or above the limit; there, and under a supervisor
-hold, failing and stale draft PRs get report and close actions only. Observe
-and plan outputs are bound to the export's `state_revision`, the per-repository
-gates and the configuration's fingerprint: plan refuses a run whose binding no
-longer holds and marks its earlier plan stale, and every dispatch block starts
-with a read-only `verify-binding` check. A deployment can keep named
-repositories outside the cycle, such as a pinned specialist, with
+suppresses new-PR work at or above the limit. There, and under any hold (a
+closure hold, the supervisor's own hold or an unrecognized tick), failing and
+stale draft PRs get report and close actions only (a closure hold still lets a
+failing PR that closes a held obligation be fixed; no draft is advanced and no
+PR is split or opened), the open-issue backlog is triage-only, and stalled or
+paused goals and large watched paths are reported only. The lane cap moves a
+repository out of the `discover` lane without turning its triage-only issue
+backlog into resolve work; its other findings follow the `steward` lane.
+Observe and plan outputs are bound to the export's `state_revision`, the
+per-repository gates, the configuration's fingerprint and the run's findings:
+plan refuses a run whose binding no longer holds, or whose findings were not
+computed from the bound view, and marks its earlier plan stale; every dispatch
+block runs only if its read-only `verify-binding` check exits 0. A deployment
+can keep named repositories outside the cycle, such as a pinned specialist, with
 `cycle_excluded_mechs`, and gate only a canary with `cycle_gated_mechs`. The
 fleet-ops skill documents the reader, the decision table and the binding.
 
