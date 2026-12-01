@@ -1,0 +1,2061 @@
+{
+  "complete": false,
+  "export": "cycle-status-export",
+  "exported_at": "2026-11-30T05:10:00+00:00",
+  "exporter": {
+    "known_parent_sha256": "d945f3d7d7532eae23f4b24996fab32bd62109d172dd7edc338620b3a6bf792a",
+    "known_parent_version": "2.1.0",
+    "package_version": "0.1.0"
+  },
+  "network": "none",
+  "observed_at": "2026-11-30T03:00:00+00:00",
+  "repositories": [
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": {
+          "cycle": 1,
+          "parent_version": "2.1.0",
+          "stage": 1
+        },
+        "local": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": "2026-11-30T05:05:00+00:00",
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "merge"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "a3dc975abe08cc3dc59ddb6fe4f5f4a88de209aeb05766a93d5497f512b72175",
+      "error_code": null,
+      "mandatory_stage": false,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": true,
+        "source": "archived_stage1_scope",
+        "value": 3
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "alphamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 2,
+      "stage1_budget_state": {
+        "elapsed_seconds": 9000,
+        "ended_at": "2026-11-29T12:30:00+00:00",
+        "limit_seconds": 14400,
+        "selected_group_count": 2,
+        "started_at": "2026-11-29T10:00:00+00:00",
+        "state": "consumed"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": 2,
+          "frozen_at": "2026-11-30T04:00:00+00:00",
+          "sha256": "ee58f12ee3191506685fa80a54355d89b6a794e5242fa2b6c2b84958251ac933",
+          "state": "frozen"
+        },
+        "prs": {
+          "count": 2,
+          "frozen_at": "2026-11-30T04:00:00+00:00",
+          "non_draft_count": 1,
+          "sha256": "58defc78a27f28f5f453e25ac3f93200374a25f3b91aee49a13448c276d80af9",
+          "state": "frozen"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "add_records",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "none",
+        "held": false,
+        "hold_reasons": [],
+        "latest_tick": {
+          "blocker": null,
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "waiting"
+        },
+        "phase": "waiting",
+        "stale": false
+      },
+      "workflow_sha256": "d8091e42f18593af794db2dde54f7c8d22008e83828b6511272583674c85839d"
+    },
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": {
+          "cycle": 1,
+          "parent_version": "2.1.0",
+          "stage": 0
+        },
+        "local": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": "2026-11-30T05:05:00+00:00",
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "merge"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "7fc9f2db6d788227508f2711b00576ccf9275de6eec6566a199ae8c78d2f7909",
+      "error_code": null,
+      "mandatory_stage": true,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": true,
+        "source": "manifest",
+        "value": 25
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "betamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 1,
+      "stage1_budget_state": {
+        "elapsed_seconds": null,
+        "ended_at": null,
+        "limit_seconds": null,
+        "selected_group_count": null,
+        "started_at": null,
+        "state": "unobservable"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": 2,
+          "frozen_at": "2026-11-30T04:00:00+00:00",
+          "sha256": "52a14510fc46751532b025938c87b41b1bde2d307cf2c3f82ab9260329428629",
+          "state": "frozen"
+        },
+        "prs": {
+          "count": 2,
+          "frozen_at": "2026-11-30T04:00:00+00:00",
+          "non_draft_count": 1,
+          "sha256": "445b25c275498ec331df143da3c0d824c9fa58f30a5710a9473796b1430fcd31",
+          "state": "frozen"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "open_issue_triage",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "none",
+        "held": false,
+        "hold_reasons": [],
+        "latest_tick": {
+          "blocker": null,
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "waiting"
+        },
+        "phase": "waiting",
+        "stale": false
+      },
+      "workflow_sha256": "a9dda9bda8fa52eed3fe208c6661acdb71209d11d902bfafd2776f92123e12bb"
+    },
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": {
+          "cycle": 1,
+          "parent_version": "2.1.0",
+          "stage": 1
+        },
+        "local": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": "2026-11-30T05:05:00+00:00",
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "merge"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "6d41ae8991155ed21ad1a5a9f63e8e3eb1a3cf8f65c5621adc2ea5eaf1b121c1",
+      "error_code": null,
+      "mandatory_stage": false,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": false,
+        "source": "default",
+        "value": 25
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "gammamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 2,
+      "stage1_budget_state": {
+        "elapsed_seconds": 9000,
+        "ended_at": "2026-11-29T12:30:00+00:00",
+        "limit_seconds": 14400,
+        "selected_group_count": 2,
+        "started_at": "2026-11-29T10:00:00+00:00",
+        "state": "consumed"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": null,
+          "frozen_at": null,
+          "sha256": null,
+          "state": "absent"
+        },
+        "prs": {
+          "count": null,
+          "frozen_at": null,
+          "non_draft_count": null,
+          "sha256": null,
+          "state": "absent"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "add_records",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "none",
+        "held": false,
+        "hold_reasons": [],
+        "latest_tick": {
+          "blocker": "unknown",
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "unknown"
+        },
+        "phase": "waiting",
+        "stale": false
+      },
+      "workflow_sha256": "afde127721044fcb49ca74ac5e8c41316468236316e0543bc66c61d04ef8dcb5"
+    },
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": null,
+        "local": [
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": "2026-11-30T05:05:00+00:00",
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "merge"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "d5480d714e519c42a2f56e80d1e156cdcb8b501627989665e0be6e1e67529e4b",
+      "error_code": null,
+      "mandatory_stage": false,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": false,
+        "source": "manifest",
+        "value": 2
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "deltamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": null,
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 2,
+      "stage1_budget_state": {
+        "elapsed_seconds": null,
+        "ended_at": null,
+        "limit_seconds": null,
+        "selected_group_count": null,
+        "started_at": null,
+        "state": "no_verified_closure"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": null,
+          "frozen_at": null,
+          "sha256": null,
+          "state": "absent"
+        },
+        "prs": {
+          "count": null,
+          "frozen_at": null,
+          "non_draft_count": null,
+          "sha256": null,
+          "state": "absent"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "add_records",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "none",
+        "held": false,
+        "hold_reasons": [],
+        "latest_tick": {
+          "blocker": null,
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "waiting"
+        },
+        "phase": "waiting",
+        "stale": false
+      },
+      "workflow_sha256": "fd8f617359c0a5e3a4a3a4c08dd087acc4bd1d8bf0631c2e822875c0b4938de1"
+    },
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": {
+          "cycle": 1,
+          "parent_version": "2.1.0",
+          "stage": 1
+        },
+        "local": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": "not_observed",
+            "required": true,
+            "status": "unknown",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "merge"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "90dfd27fd61ba2b8f6fe237f66b4e805e25ada19dd5712c6214a30bc1580b502",
+      "error_code": null,
+      "mandatory_stage": false,
+      "observed_at": "2026-11-30T03:00:00+00:00",
+      "open_pr_limit": {
+        "frozen": false,
+        "source": "default",
+        "value": 25
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "epsilonmech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 2,
+      "stage1_budget_state": {
+        "elapsed_seconds": 9000,
+        "ended_at": "2026-11-29T12:30:00+00:00",
+        "limit_seconds": 14400,
+        "selected_group_count": 2,
+        "started_at": "2026-11-29T10:00:00+00:00",
+        "state": "consumed"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": null,
+          "frozen_at": null,
+          "sha256": null,
+          "state": "absent"
+        },
+        "prs": {
+          "count": null,
+          "frozen_at": null,
+          "non_draft_count": null,
+          "sha256": null,
+          "state": "absent"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "add_records",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "none",
+        "held": false,
+        "hold_reasons": [],
+        "latest_tick": null,
+        "phase": "waiting",
+        "stale": true
+      },
+      "workflow_sha256": "c4394342cbe451eb31a5d47b35d3153064b08900a46b847ff2995f2a533048cc"
+    },
+    {
+      "applicability": null,
+      "closure_obligations": null,
+      "cycle": null,
+      "effective_profile_hash": null,
+      "error_code": "ledger_absent",
+      "mandatory_stage": null,
+      "observed_at": null,
+      "open_pr_limit": null,
+      "parent_version": null,
+      "pinning": null,
+      "repository_key": "etamech",
+      "revision": null,
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": null,
+      "stage1_budget_state": null,
+      "stage1_inventory_status": null,
+      "stage_count": null,
+      "stage_key": null,
+      "stage_plan": null,
+      "state": "not_initialized",
+      "status": null,
+      "workflow_sha256": null
+    },
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": {
+          "cycle": 1,
+          "parent_version": "2.1.0",
+          "stage": 1
+        },
+        "local": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": "2026-11-30T05:05:00+00:00",
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "merge"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "79eb3231b7f2a8e44db2bd6853157c083dbe3201df0032f59390755e4831ca13",
+      "error_code": null,
+      "mandatory_stage": false,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": false,
+        "source": "default",
+        "value": 25
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "thetamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 2,
+      "stage1_budget_state": {
+        "elapsed_seconds": 9000,
+        "ended_at": "2026-11-29T12:30:00+00:00",
+        "limit_seconds": 14400,
+        "selected_group_count": 2,
+        "started_at": "2026-11-29T10:00:00+00:00",
+        "state": "consumed"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": null,
+          "frozen_at": null,
+          "sha256": null,
+          "state": "absent"
+        },
+        "prs": {
+          "count": null,
+          "frozen_at": null,
+          "non_draft_count": null,
+          "sha256": null,
+          "state": "absent"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "add_records",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "review_required",
+        "held": true,
+        "hold_reasons": [
+          "held_phase",
+          "latest_tick_held_phase"
+        ],
+        "latest_tick": {
+          "blocker": null,
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "blocked"
+        },
+        "phase": "blocked",
+        "stale": false
+      },
+      "workflow_sha256": "0d9f01c3d01ce47bd0429ed034e244f338cac42d7b2c8599dbf421d91a793399"
+    },
+    {
+      "applicability": null,
+      "closure_obligations": {
+        "goal": null,
+        "local": [
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": "2026-11-30T05:05:00+00:00",
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "merge"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "pending",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "a88d752d9436450fc4dc0b6f2069f33eb169010cd41e75f27bde15fa53840232",
+      "error_code": null,
+      "mandatory_stage": false,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": false,
+        "source": "default",
+        "value": 25
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "iotamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": null,
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 0,
+      "stage1_budget_state": {
+        "elapsed_seconds": null,
+        "ended_at": null,
+        "limit_seconds": null,
+        "selected_group_count": null,
+        "started_at": null,
+        "state": "not_started"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": null,
+          "frozen_at": null,
+          "sha256": null,
+          "state": "absent"
+        },
+        "prs": {
+          "count": null,
+          "frozen_at": null,
+          "non_draft_count": null,
+          "sha256": null,
+          "state": "absent"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": null,
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "none",
+        "held": false,
+        "hold_reasons": [],
+        "latest_tick": {
+          "blocker": null,
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "waiting"
+        },
+        "phase": "waiting",
+        "stale": false
+      },
+      "workflow_sha256": "d1b1ec4098e6dfa72b188354b10aa7f2fe722672387450a2ef43f6761a93c48f"
+    },
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": {
+          "cycle": 1,
+          "parent_version": "2.1.0",
+          "stage": 1
+        },
+        "local": [
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": "host_unobserved",
+            "required": true,
+            "status": "unknown",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": "host_unobserved",
+            "required": true,
+            "status": "unknown",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": "host_unobserved",
+            "required": true,
+            "status": "unknown",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": null,
+            "reason": "host_unobserved",
+            "required": true,
+            "status": "unknown",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "merge"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "6b6a561a579633b88d13c829a243e65c3b0a23f267d68817ead26820d55988fc",
+      "error_code": null,
+      "mandatory_stage": false,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": true,
+        "source": "archived_stage1_scope",
+        "value": 3
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "kappamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 2,
+      "stage1_budget_state": {
+        "elapsed_seconds": 9000,
+        "ended_at": "2026-11-29T12:30:00+00:00",
+        "limit_seconds": 14400,
+        "selected_group_count": 2,
+        "started_at": "2026-11-29T10:00:00+00:00",
+        "state": "consumed"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": 2,
+          "frozen_at": "2026-11-30T04:00:00+00:00",
+          "sha256": "2871beef0698a63ecec8e882d15ef048a749134c1c4b7c028864e4a74ba044a1",
+          "state": "frozen"
+        },
+        "prs": {
+          "count": 2,
+          "frozen_at": "2026-11-30T04:00:00+00:00",
+          "non_draft_count": 1,
+          "sha256": "ead729de736bdddc1fa42195195e4f6b6b4231b391cc3e9b30b3336be78cc488",
+          "state": "frozen"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "add_records",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "none",
+        "held": false,
+        "hold_reasons": [],
+        "latest_tick": {
+          "blocker": null,
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "waiting"
+        },
+        "phase": "waiting",
+        "stale": false
+      },
+      "workflow_sha256": "8804562b64dda1ab2ef57c8e736952e265410349b1638d1efcd456c2b358a9fb"
+    },
+    {
+      "applicability": {
+        "reason_recorded": false,
+        "value": "enabled"
+      },
+      "closure_obligations": {
+        "goal": {
+          "cycle": 1,
+          "parent_version": "2.1.0",
+          "stage": 4
+        },
+        "local": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.local"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_worktree"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "checkout_ready"
+          },
+          {
+            "evidence_at": null,
+            "observed_at": "2026-11-30T05:05:00+00:00",
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "session_durability"
+          }
+        ],
+        "remote": [
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "commit_and_push_pr"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_adversarial_review"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "make_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "address_issues"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "independent_rereview"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "verify_checks"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "merge"
+          },
+          {
+            "evidence_at": "2026-11-30T05:05:00+00:00",
+            "observed_at": null,
+            "reason": null,
+            "required": true,
+            "status": "verified",
+            "step": "delete_branch.remote"
+          }
+        ]
+      },
+      "cycle": 1,
+      "effective_profile_hash": "ec05dd760725c9d252abcead6d5207e8191b6dea1e8667d6e2ed86bf9d0bb7b1",
+      "error_code": null,
+      "mandatory_stage": true,
+      "observed_at": "2026-11-30T05:05:00+00:00",
+      "open_pr_limit": {
+        "frozen": false,
+        "source": "default",
+        "value": 25
+      },
+      "parent_version": "2.1.0",
+      "pinning": {
+        "is_current_parent": true,
+        "parent_version": "2.1.0",
+        "pending_next_profile": false,
+        "pending_parent_migration": false
+      },
+      "repository_key": "lambdamech",
+      "revision": {
+        "freshness_fetched_head": null,
+        "last_verified_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "parent_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repository_baseline_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "stage": 5,
+      "stage1_budget_state": {
+        "elapsed_seconds": 9000,
+        "ended_at": "2026-11-29T12:30:00+00:00",
+        "limit_seconds": 14400,
+        "selected_group_count": 2,
+        "started_at": "2026-11-29T10:00:00+00:00",
+        "state": "consumed"
+      },
+      "stage1_inventory_status": {
+        "issues": {
+          "count": null,
+          "frozen_at": null,
+          "sha256": null,
+          "state": "absent"
+        },
+        "prs": {
+          "count": null,
+          "frozen_at": null,
+          "non_draft_count": null,
+          "sha256": null,
+          "state": "absent"
+        }
+      },
+      "stage_count": 7,
+      "stage_key": "record_review",
+      "stage_plan": [
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 1,
+          "stage_key": "open_issue_triage"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 2,
+          "stage_key": "add_records"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 3,
+          "stage_key": "causal_graphs"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": false,
+          "stage": 4,
+          "stage_key": "protein_examples"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 5,
+          "stage_key": "record_review"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 6,
+          "stage_key": "resolve_review_findings"
+        },
+        {
+          "applicability": "enabled",
+          "mandatory": true,
+          "stage": 7,
+          "stage_key": "infrastructure"
+        }
+      ],
+      "state": "ok",
+      "status": {
+        "awaiting_goal": false,
+        "blocker_code": "review_required",
+        "held": true,
+        "hold_reasons": [
+          "held_phase",
+          "latest_tick_held_phase"
+        ],
+        "latest_tick": {
+          "blocker": null,
+          "observed_at": "2026-11-30T05:05:30+00:00",
+          "phase": "blocked"
+        },
+        "phase": "blocked",
+        "stale": false
+      },
+      "workflow_sha256": "3ad7cda6d3436fe3c772717b51444101cc80b7b75cf4d0575c315561d55e14fc"
+    }
+  ],
+  "runs": [
+    {
+      "run_key": "eb7c674f50bc2d7cdac2ca99",
+      "supervisor": {
+        "heartbeat_at": "2026-11-30T05:05:00+00:00",
+        "observation": "current",
+        "running": true,
+        "stop_requested": false
+      }
+    }
+  ],
+  "schema_version": 1,
+  "state_revision": "1ff3442b6d453b9ab2ae0fa3d9a6775a75d79091a2db7afc6a7c3751403e5b16",
+  "unsupervised_repository_keys": [
+    "zetamech"
+  ],
+  "warnings": [
+    "durability_unverified:eb7c674f50bc2d7cdac2ca99/epsilonmech",
+    "held:eb7c674f50bc2d7cdac2ca99/lambdamech",
+    "held:eb7c674f50bc2d7cdac2ca99/thetamech",
+    "local_cleanup_unverifiable:eb7c674f50bc2d7cdac2ca99",
+    "requested_key_unsupervised:zetamech",
+    "row_not_initialized:eb7c674f50bc2d7cdac2ca99/etamech",
+    "stale_observation:eb7c674f50bc2d7cdac2ca99/epsilonmech"
+  ]
+}

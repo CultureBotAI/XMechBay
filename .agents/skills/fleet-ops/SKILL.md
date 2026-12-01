@@ -121,10 +121,10 @@ Mechs are gated. For each gated Mech:
 | Any `stage_key` but `add_records`; Stage 1 first: `open_issue_triage` gets only stage-1 work | Never the `discover` lane (a backlog-derived `discover` becomes `steward`). An idle Mech's finding names the canonical stage and rules out discovery and new record PRs. The cap never turns a triage-only issue backlog into resolve work: one that is triage-only in the `discover` lane (`discover_ignores_issue_backlog`) stays triage-only for the same claw. The Mech's other findings follow the `steward` lane, so without a hold or open-PR limit (rows below) the stewardship claw handles its stale drafts, stalls and watched paths as their writer. |
 | `add_records` | Discovery as before, but only with applicability `enabled`, valid stage-1 evidence, no closure or supervisor hold, a recognized latest tick, the open-PR limit not reached, the row's oldest observation within the discovery bound (30 min by default), and a configured refresh command (see "Discovery freshness" below). A legacy (ledger `schema_version` 1) row has applicability `unknown`, so it never gets discovery. |
 | Stage-1 evidence at `add_records`: `stage1_budget_state` other than `consumed`, `unused` or `not_applicable_parent_version` (so `no_verified_closure` or `invalid`), or a stage-1 issue or PR inventory `invalid` or `pending_freshness` | No discovery, and a `user:cycle-status` warning: the cycle reached `add_records` without a verified, budgeted stage-1 closure. An `absent` inventory past stage 1 is accepted, since the producer reads only the current cycle's archive. |
-| A closure obligation of the predecessor's verified closure (`closure_obligations.goal` set, its stage 0..7, 0 being the closure of adopted work) still `pending` or `unknown`; or, before the first verified closure (`goal` null), a step that is `unknown` or `pending` with a reason (such as `durability_alert`) | Holds the goal: no discovery, new goal or new PR, while the current stage's own work continues. Failing-PR and stale-draft findings switch to report and close actions; only a failing PR that closes a held obligation may still be fixed, no draft is advanced, and no PR is split or opened. The issue backlog is triage-only, and a stalled or paused goal or a large watched path is reported only (no repair, resume, archive or input to the Mech's sessions). A hold from a verified predecessor closure also raises a `user:cycle-status` warning. Before the first verified closure the export lists the current goal's own steps as plain `pending`: they are that goal's work, reported as "current goal not yet closed" but not a hold, since otherwise the PR that closes the goal could never start. |
-| `status.held`, the supervisor's own hold (`held_phase`, `stop_requested` and the other `hold_reasons`) | As a closure hold, with an info finding naming `hold_reasons`. The Mech's failing-PR and stale-draft findings switch to report and close actions only: no fix, advance (undraft), split or new PR until the hold is resolved. Its issue backlog is triage-only (label, deduplicate, close obsolete issues; no resolution, record edit or PR), whichever claw owns it, and a stalled or paused goal or a large watched path is reported only. |
-| `status.latest_tick` with phase or blocker `unknown` | Fails closed as a hold: no discovery, new goal or PR, and a `user:cycle-status` warning. Failing-PR, stale-draft, issue-backlog, stalled or paused goal and watched-path findings are restricted as under a supervisor hold. |
-| `open_pr_limit` | Compared with the live backlog's open non-draft PR count (`issues.json`; the export's own count is frozen at stage 1). At or above the limit, no new-PR work, a warning for the Mech's stewardship side, report-and-close-only failing-PR and stale-draft actions, a triage-only issue backlog, and report-only stalled or paused goals and watched paths. An unobservable count, or a null limit from `invalid_frozen_scope`, fails closed the same way; a cycle that defines no limit (`not_applicable_parent_version`) is not limited. |
+| A closure obligation of the predecessor's verified closure (`closure_obligations.goal` set, its stage 0..7, 0 being the closure of adopted work) still `pending` or `unknown`; or, before the first verified closure (`goal` null), a step that is `unknown` or `pending` with a reason (such as `durability_alert`) | Holds the goal: no discovery, new goal or new PR, while the current stage's own work continues. Failing-PR and stale-draft findings switch to report and close actions; only a failing PR that closes a held obligation may still be fixed, no draft is advanced, and no PR is split or opened. The issue backlog is triage-only, and a stalled or paused goal or a large watched path is reported only (no repair, resume, archive or input to the Mech's sessions). An idle Mech whose only writer without the export is a discovery-only claw is handed back to that claw: the stewardship or cycle claw that gets its finding reports the held obligations and stage state for it or the user, finishes, continues or starts no goal, pushes nothing, deletes no branch or worktree, and keeps the Mech on its brief's Triage-only Mechs list. A hold from a verified predecessor closure also raises a `user:cycle-status` warning. Before the first verified closure the export lists the current goal's own steps as plain `pending`: they are that goal's work, reported as "current goal not yet closed" but not a hold, since otherwise the PR that closes the goal could never start. |
+| `status.held`, the supervisor's own hold (`held_phase`, `stop_requested` and the other `hold_reasons`) | As a closure hold, with an info finding naming `hold_reasons`. The Mech's failing-PR and stale-draft findings switch to report and close actions only: no fix, advance (undraft), split or new PR until the hold is resolved. Its issue backlog is triage-only (label, deduplicate, close obsolete issues; no resolution, record edit or PR), whichever claw owns it, a stalled or paused goal or a large watched path is reported only, and an idle Mech is handed back as under a closure hold, at any stage. |
+| `status.latest_tick` with phase or blocker `unknown` | Fails closed as a hold: no discovery, new goal or PR, and a `user:cycle-status` warning. Failing-PR, stale-draft, issue-backlog, stalled or paused goal, idle and watched-path findings are restricted as under a supervisor hold. |
+| `open_pr_limit` | Compared with the live backlog's open non-draft PR count (`issues.json`; the export's own count is frozen at stage 1). At or above the limit, no new-PR work, a warning for the Mech's stewardship side, report-and-close-only failing-PR and stale-draft actions, a triage-only issue backlog, report-only stalled or paused goals and watched paths, and the idle hand-back of a closure hold. An unobservable count, or a null limit from `invalid_frozen_scope`, fails closed the same way; a cycle that defines no limit (`not_applicable_parent_version`) is not limited. |
 
 `status.blocker_code` is shown in REPORT.md for information only; the
 supervisor's hold is `status.held` with its `hold_reasons`.
@@ -205,11 +205,24 @@ rules out discovery until the export is refreshed and observe and plan re-run.
 the path fleet-ops reads (`cycle_status_json`, or the `--cycle-status-json`
 path given to plan). For example, the producer with `--output`:
 `["kg-microbe-workflows", "cycle-status-export", "--runtime",
-"path/to/runtime", "--output", "cycle-status.json"]`. It is a list of
-strings, run without a shell, in the config file's directory, with no input,
-for at most 300 s. Without a usable one, no Mech gets discovery (routing "no
-valid cycle_status_refresh_command") and a `user:config` warning asks for
-it; every other finding and block is unchanged.
+"path/to/runtime", "--max-age-seconds", "1800", "--output",
+"cycle-status.json"]`. It is a list of strings, run without a shell, in the
+config file's directory, with no input, for at most 300 s. Without a usable
+one, no Mech gets discovery (routing "no valid cycle_status_refresh_command")
+and a `user:config` warning asks for it; every other finding and block is
+unchanged.
+
+**The producer's own bound.** The producer marks a row `status.stale` when
+its observation is older than its `--max-age-seconds` (900 s by default).
+`status.stale` is inside the hashed row, so the flip changes
+`state_revision`, and fleet-ops treats a row the producer marks stale as
+`row_stale`, which blocks that Mech. The producer's `--max-age-seconds`, in
+`cycle_status_refresh_command` **and** in whatever writes the export that
+observe reads, must therefore be at least the discovery bound (1800 s for the
+default 30 min); otherwise the effective bound is the producer's 900 s, both
+for discovery and for the Mech's other work. The 6 h
+`cycle_status_max_age_hours` bound governs non-discovery work only up to the
+producer's bound.
 
 Findings that carry discovery work for a gated Mech have `cycle_discovery` in
 their evidence: an idle Mech's discovery (or its next goal at `add_records`)
@@ -231,16 +244,29 @@ python3 .../fleet_ops.py --config CONFIG verify-binding RUN --discovery CLAW && 
   started. It writes nothing in the run.
 - **`verify-binding --discovery CLAW`** makes every check of the plain
   verify-binding. The refreshed export must therefore keep the bound
-  `state_revision`: an unchanged state keeps it, since `observed_at` is
-  excluded, and a changed state means re-run observe, then plan. In addition,
-  each of CLAW's discovery Mechs must still get discovery from the export read
-  at that moment. It refuses a claw that has no discovery work.
+  `state_revision`. `observed_at` is excluded from it, but `status.stale` is
+  not: an unchanged state keeps the revision only while no row crossed the
+  producer's `--max-age-seconds` since observe (see above). A changed state
+  means re-run observe, then plan. In addition, each of CLAW's discovery Mechs
+  must still get discovery from the export read at that moment. It refuses a
+  claw that has no discovery work.
 - **Plain verify-binding and plan** compare gates without the discovery
-  bound, so blocks without discovery keep the 6 h bound.
+  bound, so a block without discovery is not refused for discovery evidence
+  older than 30 min. It still verifies the export on disk, which the first
+  discovery block's refresh replaces: if any row crossed the producer's bound
+  since observe, or anything else changed, every block run after that refresh
+  refuses, plain or discovery.
+- **Order.** Plan therefore emits every discovery block after all plain
+  blocks, and the DISPATCH.md header says so: run the plain blocks first.
 - **Plan** still checks the bound. If a claw's discovery Mechs' evidence is
   older at plan, that claw gets no command block, only a **Withheld** note
   (refresh the export, then re-run observe and plan); the other blocks are
-  planned as usual.
+  planned as usual. The withheld claw's brief and goal are still written, so a
+  re-plan overwrites an earlier sendable pair, but both start with
+  "WITHHELD, do not send", and the goal carries no instructions. When nothing
+  else needs the user, DECISIONS.md says "No other user decisions in this
+  run" and names the refresh-and-replan step, never "No user decisions
+  required".
 - A claw's block is refreshed, checked or withheld as a whole, including any
   findings in it that are not discovery.
 
@@ -298,9 +324,15 @@ routing without the export, so a triage-only backlog stays triage-only; a gate
 that forbids new work makes it triage-only for any owner. Briefs list such
 backlogs as goal-cycle triage-only issue backlogs. Under such a gate the Mech's
 stale-draft, stalled or paused goal and watched-path findings are report-only
-too. Under the cap alone they follow the `steward` lane: the stewardship claw is
-then their writer, where without the export it would only report and hand them
-back to the discovery claw.
+too, and an idle Mech whose only writer without the export is a discovery-only
+claw is handed back to it: the claw that gets the finding reports the held
+obligations and stage state and finishes, continues or starts nothing, and its
+brief keeps the Mech under "Triage-only Mechs". With an active export, no claw
+gets wider work than without it under any gate that forbids new work. Under
+the cap alone (no such gate) the findings follow the `steward` lane: the
+stewardship claw is then their writer, where without the export it would only
+report and hand them back to the discovery claw (an open owner question,
+#139).
 
 **Repair and maintenance never go to a discovery-only claw.** That order picks
 the Mech's primary writer claw, and each Mech finding takes it as its owner,

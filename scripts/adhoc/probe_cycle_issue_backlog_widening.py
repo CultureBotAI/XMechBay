@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Probe: does an active goal-cycle export widen any of a claw's work (issue #132)?
+"""Probe: does an active goal-cycle export widen any of a claw's work (issues #132, #142)?
 
-Purpose: end-to-end evidence for PR #131, fix round 2 (issue #132), 2026-12-01. It
-replays the re-review's N1 scenario through the CLI (observe and plan, with and without
-the producer-generated export) and widens it to every finding the stewardship claw gets
-for the gated Mechs. The Mechs are ThetaMech (supervisor hold), AlphaMech (open-PR limit
-reached), GammaMech (unrecognized latest tick) and DeltaMech (Stage-1 evidence missing:
-the lane cap alone, no gate that forbids new work). Each Mech has a large open-issue
-backlog, a stale draft, a stalled or paused goal and a large watched path on claw-b's
-host.
+Purpose: end-to-end evidence for PR #131, fix round 2 (issue #132), 2026-12-01, extended
+the same day by the fix round for issue #142 (idle Mechs). It replays the re-review's N1
+scenario through the CLI (observe and plan, with and without the producer-generated
+export) and widens it to every finding the stewardship claw gets for the gated Mechs.
+The Mechs are ThetaMech (supervisor hold), AlphaMech (open-PR limit reached), GammaMech
+(unrecognized latest tick), DeltaMech (Stage-1 evidence missing: the lane cap alone, no
+gate that forbids new work), and two idle Mechs (#142): KappaMech (closure obligations
+hold the goal at add_records) and LambdaMech (supervisor hold at record_review). Each
+Mech has a large open-issue backlog, a stale draft and a large watched path on claw-b's
+host; the first four also have a stalled or paused goal, the last two no working session.
 Inputs: examples/fleet-ops.json, fleet-hosts.json and fleet-ops-resources.json, and
-tests/fixtures/cycle-status-export-producer.json, all from this checkout. Sessions are
+tests/fixtures/cycle-status-export-producer-idle-holds.json (built by the producer with
+scripts/adhoc/generate_cycle_status_fixture.py), all from this checkout. Sessions are
 synthetic and written by this script. --work-dir (default .local/cycle-probe-132,
 git-ignored); --max-age-hours (default 48: the fixture was exported 2026-11-30 05:10 UTC).
 Outputs: run directories under --work-dir. Per Mech: its gate, and each claw-b finding's
 action without and with the export, marked WIDENED when the export adds a permissive
-action (resolve, fix, advance, repair, resume, or a request to the Mech's session) that
-was not there without it. It also prints the brief's triage-only rule lines.
+action (resolve, fix, advance, repair, resume, finish or continue a goal, or a request to
+the Mech's session) that was not there without it. It also prints the brief's
+triage-only rule lines.
 Exit 1 if anything widens under a gate that forbids new work, 2 if the export is not usable.
 A widening under the lane cap alone is reported, but is an owner question and does not fail.
 Run from the checkout root with the interpreter under test (for example /usr/bin/python3).
@@ -31,11 +35,12 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".agents/skills/fleet-ops/scripts/fleet_ops.py"
-EXPORT = ROOT / "tests/fixtures/cycle-status-export-producer.json"
-MECHS = ("ThetaMech", "AlphaMech", "GammaMech", "DeltaMech")
-GOALS = {"ThetaMech": "Goal stalled", "AlphaMech": "Goal paused", "GammaMech": "Goal stalled", "DeltaMech": "Goal stalled"}
+EXPORT = ROOT / "tests/fixtures/cycle-status-export-producer-idle-holds.json"
+MECHS = ("ThetaMech", "AlphaMech", "GammaMech", "DeltaMech", "KappaMech", "LambdaMech")
+GOALS = {"ThetaMech": "Goal stalled", "AlphaMech": "Goal paused", "GammaMech": "Goal stalled", "DeltaMech": "Goal stalled",
+         "KappaMech": "idle", "LambdaMech": "idle"}
 PERMISSIVE = ("Triage and resolve", "Fix or close", "Advance, split", "repair with verified facts",
-              "Propose resume or close", "Ask the owning session")
+              "Propose resume or close", "Ask the owning session", "finish and verify", "Propose or continue")
 
 
 def pr(number: int, draft: bool, updated: str) -> dict:

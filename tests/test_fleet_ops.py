@@ -3252,8 +3252,9 @@ def cycle_payload(idle=(), absent=(), extra_sessions=()):
             "canonical_mechs": list(idle) + list(absent), "sessions": sessions}
 
 
-# A synthetic cycle_status_refresh_command (#136) for in-process gating tests: any valid argv enables discovery.
-CYCLE_REFRESH_EXAMPLE = ["example-cycle-status-refresh", "--output", "cycle-status.json"]
+# A synthetic cycle_status_refresh_command (#136) for in-process gating tests: any valid argv enables discovery. It
+# passes the producer a staleness bound of at least the 30 min discovery bound (#143).
+CYCLE_REFRESH_EXAMPLE = ["example-cycle-status-refresh", "--max-age-seconds", "1800", "--output", "cycle-status.json"]
 # A refresh command for main()-level tests: it rewrites the export beside the config (its working directory) with
 # the bytes of SOURCE (default: the export itself), through a temporary file and os.replace, as the producer does.
 # When SOURCE is absent it writes nothing, and it exits with the number in SOURCE.exit when that file exists (else 0).
@@ -3515,7 +3516,14 @@ class GoalCycleStatusTests(unittest.TestCase):
         # Open-PR limit: two non-draft PRs reach a limit of two
         limit = by_title["DeltaMech: open non-draft PRs at or above the canonical open-PR limit 2"]
         self.assertEqual(limit["owner"], {"kind": "claw", "key": "stew"})
-        self.assertIn("open no new PRs", by_title["DeltaMech: no session is working"]["action"])
+        # Every gate here forbids new work and the discovery claw is these Mechs' only writer without the export, so
+        # the idle findings are hand-backs to it (#142)
+        self.assertTrue(by_title["DeltaMech: no session is working"]["action"].startswith(
+            "Open non-draft PRs are at or above the canonical open-PR limit (2), at the `add_records` stage: report the "
+            "held obligations and the stage state for disc"))
+        for mech in ("BetaMech", "GammaMech", "DeltaMech", "EpsilonMech", "ZetaMech"):
+            self.assertEqual(by_title[f"{mech}: no session is working"]["evidence"]["writer_claw"], "disc", mech)
+            self.assertIn("Do not finish, continue or start a goal", by_title[f"{mech}: no session is working"]["action"])
         # An unobservable count (a PR row whose draft flag is not a boolean) or an unknown limit fails closed
         self.assertEqual(cfg["_cycle"]["mechs"]["BetaMech"]["pr_limit_reached"], None)
         self.assertIn("open non-draft PR count unobserved", cfg["_cycle"]["mechs"]["BetaMech"]["routing"])
@@ -3826,16 +3834,17 @@ class GoalCycleStatusTests(unittest.TestCase):
                 self.assertFalse(any("verify-binding" in line or "refresh-cycle-status" in line for line in lines[head:]),
                                  block)
                 verify_lines.append(lines[head - 1])
-            self.assertEqual(discovery_blocks, [True, False])
+            # #143: the discovery block comes after the plain one
+            self.assertEqual(discovery_blocks, [False, True])
             for line in verify_lines:
                 argv = shlex.split(self._verify_command(line))
                 self.assertEqual(argv[:2], ["python3", str(Path(OPS.__file__).resolve())])
                 self.assertIn("verify-binding", argv)
                 self.assertEqual(argv[argv.index("verify-binding") + 1], str(run1.resolve()))
-            self.assertEqual(shlex.split(self._verify_command(verify_lines[0]))[-2:], ["--discovery", "disc"])
-            self.assertNotIn("--discovery", verify_lines[1])
-            self.assertEqual(self._verify(verify_lines[1]), (0, ""))
+            self.assertEqual(shlex.split(self._verify_command(verify_lines[1]))[-2:], ["--discovery", "disc"])
+            self.assertNotIn("--discovery", verify_lines[0])
             self.assertEqual(self._verify(verify_lines[0]), (0, ""))
+            self.assertEqual(self._verify(verify_lines[1]), (0, ""))
             # Pasted whole, a block runs its dispatch commands once its check passes (the discovery block once its
             # refresh rewrote the export and its discovery check passed)
             for block in blocks:
@@ -3955,6 +3964,39 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("unusable (missing", err)
             self.assertEqual(self._plan(tmp, tmp / "run-flag-ok")[0], 0)
+
+    def test_producer_bound_decides_staleness_and_state_revision(self):
+        """#143, on documents the producer built itself: the base runtime exported again 11 min later, when alphamech's
+        observation is 16 min old, is stale at the producer's default 900 s bound (state_revision changes and the Mech
+        is blocked), and not with --max-age-seconds 1800, which keeps the earlier state_revision and its discovery."""
+        later = datetime(2026, 11, 30, 5, 21, tzinfo=timezone.utc)
+        base, at_900, at_1800 = (json.loads((FIXTURES / f"cycle-status-export-producer{suffix}.json").read_text())
+                                 for suffix in ("", "-later-900s", "-later-1800s"))
+
+        def alpha(doc):
+            return next(row for row in doc["repositories"] if row["repository_key"] == "alphamech")
+
+        self.assertEqual([alpha(doc)["status"]["stale"] for doc in (base, at_900, at_1800)], [False, True, False])
+        self.assertEqual([doc["exported_at"] for doc in (at_900, at_1800)], [cycle_stamp(later)] * 2)
+        self.assertEqual(at_1800["state_revision"], base["state_revision"])
+        self.assertNotEqual(at_900["state_revision"], base["state_revision"])
+        names = ("AlphaMech", "BetaMech", "GammaMech", "DeltaMech", "EpsilonMech", "ZetaMech", "EtaMech",
+                 "ThetaMech", "IotaMech")
+        payload, issues = cycle_payload(idle=names), cycle_issues(names)
+        # At 900 s every row this runtime supervises is past the producer's bound, so the consumer refuses the whole
+        # export as stale and blocks every gated Mech; the 6 h consumer bound never comes into play
+        cfg = cycle_config()
+        state = self._activate(cfg, at_900, payload, issues, now=later)
+        self.assertEqual(state["error"], {"code": "stale", "detail": "no ok row is fresh: every ok row is stale or unusable"})
+        self.assertTrue(cfg["_cycle"]["mechs"]["AlphaMech"]["blocked"])
+        # At 1800 s the consumer re-derives and accepts the same revision, and alphamech keeps its discovery
+        cfg = cycle_config()
+        state = self._activate(cfg, at_1800, payload, issues, now=later)
+        self.assertTrue(state["valid"], state["error"])
+        gate = cfg["_cycle"]["mechs"]["AlphaMech"]
+        self.assertFalse(gate["blocked"])
+        self.assertTrue(gate["discovery"])
+        self.assertEqual(gate["routing"], "discovery allowed")
 
     def test_producer_generated_export(self):
         """A document generated by the producer itself from a synthetic runtime (reserved example names; see
@@ -4361,22 +4403,29 @@ class GoalCycleStatusTests(unittest.TestCase):
         """#132: with discover_ignores_issue_backlog and role routing, a gated Mech's issue backlog is triage-only with
         the export wherever it is triage-only without it (the cycle's lane cap changes the lane, not that), and a gate
         that forbids new work leaves triage and close actions only, also for a claw that is the Mech's own writer."""
-        names = ("AlphaMech", "BetaMech", "GammaMech", "DeltaMech", "EpsilonMech", "ZetaMech", "EtaMech")
+        names = ("AlphaMech", "BetaMech", "GammaMech", "DeltaMech", "EpsilonMech", "ZetaMech", "EtaMech", "ThetaMech",
+                 "IotaMech")
+        # #142: ThetaMech (closure hold) and IotaMech (supervisor hold at record_review) are idle: no session works
+        idle = ("ThetaMech", "IotaMech")
         at = cycle_stamp(CYCLE_NOW - timedelta(minutes=1))
+        closure_hold = cycle_obligations(local={"session_durability": ("unknown", "host_unobserved")})
         rows = [cycle_row("AlphaMech", phase="blocked", hold_reasons=("held_phase",)),
-                cycle_row("BetaMech", obligations=cycle_obligations(local={"session_durability": ("unknown", "host_unobserved")})),
+                cycle_row("BetaMech", obligations=closure_hold),
                 cycle_row("GammaMech", tick={"phase": "unknown", "blocker": None, "observed_at": at}),
                 cycle_row("DeltaMech", limit=3), cycle_row("EpsilonMech", limit=None, limit_source="invalid_frozen_scope"),
-                cycle_row("ZetaMech", "open_issue_triage"), cycle_row("EtaMech")]
+                cycle_row("ZetaMech", "open_issue_triage"), cycle_row("EtaMech"),
+                cycle_row("ThetaMech", obligations=closure_hold),
+                cycle_row("IotaMech", "record_review", phase="blocked", hold_reasons=("held_phase",))]
         issues = cycle_issues(names)
         stale_draft = cycle_pr(9, draft=True, updated_at="2026-10-01T00:00:00Z")
         for name in names:
             issues[name].update(open_issues=160, open_prs=1, prs=[stale_draft])
         issues["DeltaMech"].update(open_prs=4, prs=[cycle_pr(1), cycle_pr(2), cycle_pr(3), stale_draft])
-        # Every Mech also has a stalled or paused goal and a large watched path on the stewardship claw's host
-        goals = dict(zip(names, ("Goal stalled", "Goal paused") * 4))
-        payload = cycle_payload(extra_sessions=[session("laptop-a", "mech", m, goals[m], target=f"T{n}/1")
-                                                for n, m in enumerate(names, 3)])
+        # Every other Mech has a stalled or paused goal, and every Mech a large watched path on the stewardship claw's host
+        busy = [m for m in names if m not in idle]
+        goals = dict(zip(busy, ("Goal stalled", "Goal paused") * 4))
+        payload = cycle_payload(idle=idle, extra_sessions=[session("laptop-a", "mech", m, goals[m], target=f"T{n}/1")
+                                                           for n, m in enumerate(busy, 3 + len(idle))])
         resources = {"laptop-a": healthy_host(watched=[{"path": f"~/work/{m}/.temp", "exists": True, "gib": 150.0 + n}
                                                        for n, m in enumerate(names)])}
         thresholds = dict(json.loads((EXAMPLES / "fleet-ops.json").read_text())["thresholds"],
@@ -4385,7 +4434,9 @@ class GoalCycleStatusTests(unittest.TestCase):
                "BetaMech": "Closure obligations hold the goal (local.session_durability=unknown (host_unobserved))",
                "GammaMech": "The cycle supervisor's latest tick is unrecognized (phase unknown, blocker None)",
                "DeltaMech": "Open non-draft PRs are at or above the canonical open-PR limit (3)",
-               "EpsilonMech": "The canonical open-PR limit check is unresolved (unobserved count or unknown limit)"}
+               "EpsilonMech": "The canonical open-PR limit check is unresolved (unobserved count or unknown limit)",
+               "ThetaMech": "Closure obligations hold the goal (local.session_durability=unknown (host_unobserved))",
+               "IotaMech": "The cycle supervisor holds this Mech (held_phase)"}
         claw = {"host": "laptop-a", "repo": "sample-claw", "brief_dir": "~/agent-work/claw/fleet-ops/x"}
         discovery_and_stewardship = {
             "disc": dict(claw, tmux_session="example-disc", roles=["discovery_supervisor"], mechs=[], cohort_mechs=list(names)),
@@ -4406,9 +4457,32 @@ class GoalCycleStatusTests(unittest.TestCase):
         def resolves(item):
             return "resolve open review/curation issues" in item["action"]
 
+        def idle_findings(findings, mech):
+            return [f for f in findings if f["title"] == f"{mech}: no session is working"]
+
         # A discovery claw writes these Mechs; the stewardship/cycle claw only triages their issues
-        _, before, brief_before = run(discovery_and_stewardship, "stew", export=False)
+        findings_before, before, brief_before = run(discovery_and_stewardship, "stew", export=False)
         findings, after, brief_after = run(discovery_and_stewardship, "stew", export=True)
+        # #142: an idle Mech under a gate that forbids new work, whose only writer without the export is the discovery
+        # claw, is handed back to that claw: the stewardship claw reports its held obligations and stage state, and
+        # finishes, continues or starts nothing
+        for mech in idle:
+            [prior] = idle_findings(findings_before, mech)
+            self.assertEqual(prior["owner"], {"kind": "claw", "key": "disc"}, mech)
+            self.assertIn("Run bounded source discovery", prior["action"])
+            [handback] = idle_findings(findings, mech)
+            self.assertEqual(handback["owner"], {"kind": "claw", "key": "stew"}, mech)
+            self.assertEqual(handback["evidence"]["writer_claw"], "disc", mech)
+            self.assertTrue(handback["evidence"]["triage_only"], mech)
+            self.assertEqual((handback["evidence"]["mode"], handback["evidence"]["lane_without_cycle"]),
+                             ("steward", "discover"), mech)
+            self.assertIn("report the held obligations and the stage state for disc, this Mech's only writer without "
+                          "the goal-cycle export, or the user. Do not finish, continue or start a goal, push, or delete "
+                          "a branch or worktree", handback["action"])
+        self.assertTrue(idle_findings(findings, "ThetaMech")[0]["action"].startswith(
+            f"{why['ThetaMech']}, at the `add_records` stage: report the held obligations"))
+        self.assertTrue(idle_findings(findings, "IotaMech")[0]["action"].startswith(
+            f"{why['IotaMech']}, at the `record_review` stage: report the held obligations"))
         for mech in names:
             self.assertTrue(before[mech]["action"].startswith("Triage open issues only"), mech)
             self.assertTrue(before[mech]["evidence"].get("triage_only"), mech)
@@ -4427,21 +4501,23 @@ class GoalCycleStatusTests(unittest.TestCase):
         strip = lambda item: {k: v for k, v in item.items() if k != "id"}  # noqa: E731
         self.assertEqual(strip(after["EtaMech"]), strip(before["EtaMech"]))
         self.assertFalse(any("Triage and resolve" in f["action"] for f in findings))
-        self.assertIn("- Triage-only Mechs (AlphaMech, BetaMech, DeltaMech, EpsilonMech, EtaMech, GammaMech, ZetaMech)",
-                      brief_before)
+        self.assertIn("- Triage-only Mechs (AlphaMech, BetaMech, DeltaMech, EpsilonMech, EtaMech, GammaMech, IotaMech, "
+                      "ThetaMech, ZetaMech)", brief_before)
         self.assertNotIn("Goal-cycle triage-only", brief_before)
         self.assertNotIn("Triage and resolve", brief_after)
         self.assertIn("- Goal-cycle triage-only issue backlogs (AlphaMech, BetaMech, DeltaMech, EpsilonMech, GammaMech, "
-                      "ZetaMech): ", brief_after)
-        self.assertIn("- Triage-only Mechs (EtaMech)", brief_after)
+                      "IotaMech, ThetaMech, ZetaMech): ", brief_after)
+        # The handed-back idle Mechs keep the stewardship brief's Triage-only Mechs rule (#142)
+        self.assertIn("- Triage-only Mechs (EtaMech, IotaMech, ThetaMech): another claw is their only writer", brief_after)
         # The same holds for every other finding of a Mech under a gate that forbids new work: its stale draft, stalled
-        # or paused goal and watched path are reported, never advanced, repaired, resumed or requested from its session
-        self.assert_gated_findings_report_only(findings, "stew", why)
+        # or paused goal, idle stage and watched path are reported, never advanced, repaired, resumed, finished,
+        # continued or requested from its session
+        self.assert_gated_findings_report_only(findings, "stew", why, idle=idle)
 
         # A cycle supervisor that is these Mechs' own writer resolves their issues without the export; a gate that
         # forbids new work leaves it triage only, and the lane cap alone keeps what it had
-        _, before, _ = run(cycle_writer, "cyc", export=False)
-        _, after, brief_after = run(cycle_writer, "cyc", export=True)
+        findings_before, before, _ = run(cycle_writer, "cyc", export=False)
+        findings, after, brief_after = run(cycle_writer, "cyc", export=True)
         for mech in names:
             self.assertTrue(resolves(before[mech]), mech)
             self.assertEqual(after[mech]["owner"], {"kind": "claw", "key": "cyc"}, mech)
@@ -4451,9 +4527,17 @@ class GoalCycleStatusTests(unittest.TestCase):
         self.assertEqual(after["ZetaMech"]["action"], "Triage and resolve open review/curation issues by theme "
                          "(fleet-issue-review) as this Mech's writer; the goal cycle keeps it out of discovery meanwhile.")
         self.assertEqual(strip(after["EtaMech"]), strip(before["EtaMech"]))
-        self.assertIn("- Goal-cycle triage-only issue backlogs (AlphaMech, BetaMech, DeltaMech, EpsilonMech, GammaMech): ",
-                      brief_after)
-        self.assert_gated_findings_report_only(run(cycle_writer, "cyc", export=True)[0], "cyc", why)
+        self.assertIn("- Goal-cycle triage-only issue backlogs (AlphaMech, BetaMech, DeltaMech, EpsilonMech, GammaMech, "
+                      "IotaMech, ThetaMech): ", brief_after)
+        # The cycle claw owns its idle Mechs with and without the export, so their stage action is not wider than its
+        # "Check the backlog and propose the next goal" and is not handed back (no discovery-only writer, #142)
+        for mech in idle:
+            [prior], [now_] = idle_findings(findings_before, mech), idle_findings(findings, mech)
+            self.assertEqual((prior["owner"], now_["owner"]), ({"kind": "claw", "key": "cyc"},) * 2, mech)
+            self.assertTrue(prior["action"].startswith("Check the backlog and propose the next goal"), mech)
+            self.assertTrue(now_["action"].startswith("The canonical goal cycle has this Mech at the"), mech)
+            self.assertNotIn("writer_claw", now_["evidence"], mech)
+        self.assert_gated_findings_report_only(findings, "cyc", {m: r for m, r in why.items() if m not in idle})
 
     def _cli(self, argv):
         """Run fleet_ops.main in-process (so a mutated module is what runs); returns (exit code, stdout, stderr)."""
@@ -4640,13 +4724,20 @@ class GoalCycleStatusTests(unittest.TestCase):
         Mechs' evidence within 30 min; otherwise nothing is dispatched. Blocks without discovery are unaffected."""
         now = datetime.now(timezone.utc).replace(microsecond=0)
 
-        def export(age, stage="add_records"):
+        def export(age, stage="add_records", producer_bound=timedelta(seconds=1800)):
+            """The export as the producer writes it with --max-age-seconds producer_bound (#143): a row observed
+            longer ago than that is marked status.stale, which is inside the hashed row and changes state_revision."""
             return cycle_export([cycle_row("AlphaMech", "open_issue_triage", now=now),
-                                 cycle_row("BetaMech", stage, now=now, age=age)], now=now)
+                                 cycle_row("BetaMech", stage, now=now, age=age, stale=age > producer_bound)], now=now)
 
+        # At the documented producer bound (1800 s) a 31 min old row is stale, so the state changed; only a producer
+        # run with a larger bound (3600 s here) writes the same state with 31 min old evidence
         fresh, aged, changed = export(timedelta(minutes=1)), export(timedelta(minutes=31)), export(
             timedelta(minutes=1), stage="causal_graphs")
-        self.assertEqual(fresh["state_revision"], aged["state_revision"])
+        aged_same = export(timedelta(minutes=31), producer_bound=timedelta(seconds=3600))
+        self.assertTrue(aged["repositories"][1]["status"]["stale"])
+        self.assertEqual(fresh["state_revision"], aged_same["state_revision"])
+        self.assertNotEqual(fresh["state_revision"], aged["state_revision"])
         self.assertNotEqual(fresh["state_revision"], changed["state_revision"])
         with tempfile.TemporaryDirectory() as tmp:
             tmp = self._write_case(tmp, doc=fresh,
@@ -4657,9 +4748,16 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             dispatch = (run / "plan/DISPATCH.md").read_text()
             self.assertIn("Refresh command (no shell, run in the config's directory): \x60", dispatch)
+            # #143: the header states the producer's bound, and discovery blocks come after every plain block
+            self.assertIn("The producer's \x60--max-age-seconds\x60, in this refresh command and in whatever wrote the "
+                          "export observe read, must be at least the discovery bound (1800 s for 30 min); otherwise the "
+                          "effective bound is the producer's (900 s by default)", dispatch)
+            self.assertIn("Discovery blocks come after every plain block, and must be run after them", dispatch)
+            self.assertLess(dispatch.index("## stew ("), dispatch.index("## disc ("))
             self.assertEqual(json.loads((run / "plan/summary.json").read_text())["claws"]["disc"]["discovery_mechs"],
                              ["BetaMech"])
             blocks = self._blocks(dispatch)
+            self.assertEqual(["refresh-cycle-status" in b for b in blocks], [False, True])
             disc = [b for b in blocks if "refresh-cycle-status" in b]
             stew = [b for b in blocks if "refresh-cycle-status" not in b]
             self.assertEqual((len(disc), len(stew)), (1, 1))
@@ -4668,8 +4766,9 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(verify_argv[-2:], ["--discovery", "disc"])
 
             def setup(refreshed, exit_code=None):
-                """The aged export (same state) on disk, and what the refresh stub will write (None: nothing)."""
-                (tmp / "export.json").write_text(json.dumps(aged))
+                """The aged export with the same state (a 3600 s producer bound) on disk, and what the refresh stub will
+                write (None: nothing)."""
+                (tmp / "export.json").write_text(json.dumps(aged_same))
                 if refreshed is None:
                     if source.exists():
                         source.unlink()
@@ -4705,15 +4804,24 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(json.loads((tmp / "export.json").read_text()), fresh)
             # The producer's exit 3 (an export written with warnings) is a successful refresh
             self.assertEqual(steps(fresh, exit_code=3)[0::2], (0, 0))
-            # The refreshed export's evidence is still 31 minutes old: the check refuses, nothing is dispatched
-            refresh, _, check, out = steps(aged)
+            # The refreshed export's evidence is 31 minutes old, from a producer whose bound (3600 s) left the row and
+            # so the state unchanged: the discovery check refuses on the 30 min bound, nothing is dispatched ...
+            refresh, _, check, out = steps(aged_same)
             self.assertEqual((refresh, check), (0, 2))
             self.assertIn("no longer holds for: BetaMech", out)
-            self.assertEqual(pasted(aged), (2, []))
-            # ... while a block without discovery keeps the 6 h bound and dispatches on that same export
+            self.assertEqual(pasted(aged_same), (2, []))
+            # ... while a block without discovery dispatches on that same export
             code, ran = self._run_block(tmp, stew[0])
             self.assertEqual(code, 0)
             self.assertTrue(ran)
+            # At the documented 1800 s producer bound the refresh marks the 31 min old row stale (#143): the state
+            # changed, so the discovery block refuses, and so does every block run after it on the replaced export
+            refresh, _, check, out = steps(aged)
+            self.assertEqual((refresh, check), (0, 2))
+            self.assertIn("goal-cycle state_revision changed", out)
+            self.assertEqual(pasted(aged), (2, []))
+            self.assertEqual(json.loads((tmp / "export.json").read_text()), aged)
+            self.assertEqual(self._run_block(tmp, stew[0]), (2, []))
             # The state changed: refused, re-run observe and plan
             refresh, _, check, out = steps(changed)
             self.assertEqual((refresh, check), (0, 2))
@@ -4737,7 +4845,7 @@ class GoalCycleStatusTests(unittest.TestCase):
             refresh, err, check, _ = steps(fresh)
             self.assertEqual((refresh, check), (2, None))
             self.assertIn("config_fingerprint", err)
-            self.assertEqual(json.loads((tmp / "export.json").read_text()), aged)
+            self.assertEqual(json.loads((tmp / "export.json").read_text()), aged_same)
             (tmp / "fleet-ops.json").write_text(original)
             self.assertEqual(steps(fresh)[0::2], (0, 0))
             # ... and nothing for a plan marked stale
@@ -4745,7 +4853,7 @@ class GoalCycleStatusTests(unittest.TestCase):
             refresh, err, check, _ = steps(fresh)
             self.assertEqual((refresh, check), (2, None))
             self.assertIn("marks this run's plan stale", err)
-            self.assertEqual(json.loads((tmp / "export.json").read_text()), aged)
+            self.assertEqual(json.loads((tmp / "export.json").read_text()), aged_same)
 
     def test_without_a_refresh_command_no_discovery_is_routed_or_dispatched(self):
         """#136: no usable cycle_status_refresh_command fails closed for discovery only: a finding asks for it, no
@@ -4807,9 +4915,27 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(self._observe(tmp, run), 0)
             self.assertEqual(json.loads((run / OPS.CYCLE_STATUS_RUN_FILE).read_text())["mechs"]["BetaMech"]["routing"],
                              "discovery allowed")
+            # Planned once while the evidence is within the bound: an ordinary, sendable brief and goal for disc
+            self.assertEqual(self._plan(tmp, run)[0], 0)
+            brief_file, goal_file = run / "plan/briefs/disc.md", run / "plan/goals/disc.txt"
+            self.assertFalse(brief_file.read_text().startswith("WITHHELD"))
+            self.assertFalse(goal_file.read_text().startswith("WITHHELD"))
             (tmp / "export.json").write_text(json.dumps(export(timedelta(minutes=35))))
             code, err = self._plan(tmp, run)
             self.assertEqual(code, 0, err)
+            # #144: the re-plan withholds disc and overwrites its brief and goal with marked ones; the goal carries no
+            # instructions, and the other claws' files are unmarked
+            mark = f"WITHHELD, do not send: XMechBay fleet-ops {run.name} withheld this claw's block (at plan, add_records discovery no longer holds for: BetaMech"
+            self.assertTrue(brief_file.read_text().startswith(mark), brief_file.read_text()[:200])
+            self.assertIn("# XMechBay fleet-ops brief", brief_file.read_text())
+            self.assertTrue(goal_file.read_text().startswith(mark))
+            self.assertNotIn("carry it out", goal_file.read_text())
+            self.assertFalse((run / "plan/briefs/stew.md").read_text().startswith("WITHHELD"))
+            self.assertFalse((run / "plan/goals/stew.txt").read_text().startswith("WITHHELD"))
+            decisions = (run / "plan/DECISIONS.md").read_text()
+            self.assertNotIn("No user decisions required", decisions)
+            self.assertIn("No other user decisions in this run, but the withheld claw blocks below need you: refresh the "
+                          "goal-cycle export, then re-run observe and plan.", decisions)
             dispatch = (run / "plan/DISPATCH.md").read_text()
             self.assertIn("## disc (1 findings, host laptop-a)\n\n**Withheld: this claw's brief carries add_records "
                           "discovery work (BetaMech), and at plan, add_records discovery no longer holds for: BetaMech "
@@ -4831,6 +4957,9 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(self._plan(tmp, run)[0], 0)
             self.assertEqual(len([b for b in self._blocks((run / "plan/DISPATCH.md").read_text())
                                   if "refresh-cycle-status" in b]), 1)
+            self.assertFalse(brief_file.read_text().startswith("WITHHELD"))
+            self.assertFalse(goal_file.read_text().startswith("WITHHELD"))
+            self.assertIn("No user decisions required in this run.", (run / "plan/DECISIONS.md").read_text())
 
     def test_discovery_bound_and_refresh_command_config_findings(self):
         """#136: the discovery bound must be a positive number no larger than the non-discovery bound (else the
@@ -4864,23 +4993,27 @@ class GoalCycleStatusTests(unittest.TestCase):
         cfg = cycle_config(cycle_status_refresh_command=[], thresholds={"cycle_status_discovery_max_age_minutes": -1})
         self.assertEqual(OPS.cycle_config_findings(cfg, ["BetaMech"]), [])
 
-    def assert_gated_findings_report_only(self, findings, key, why):
+    def assert_gated_findings_report_only(self, findings, key, why, idle=()):
         """Every finding the claw gets for a Mech under a gate that forbids new work is report, triage and close only,
-        and names the gate: no resolve, fix, advance, repair, resume or request to the Mech's session."""
+        and names the gate: no resolve, fix, advance, repair, resume, finish, continue or request to the Mech's session.
+        An `idle` Mech has no goal finding; its idle finding must be the hand-back (#142)."""
         permissive = ("Triage and resolve", "Fix or close", "Advance, split", "repair with verified facts",
-                      "Propose resume or close", "Ask the owning session")
+                      "Propose resume or close", "Ask the owning session", "finish and verify", "Propose or continue")
         days = OPS.DEFAULT_THRESHOLDS["pr_stale_days"]
         for mech, reason in why.items():
             mine = {f["title"]: f["action"] for f in findings
                     if f["owner"] == {"kind": "claw", "key": key} and f.get("mech") == mech}
             for title, action in mine.items():
                 self.assertFalse(any(text in action for text in permissive), (mech, title, action))
-            goal = next(t for t in mine if t.startswith(f"{mech} on laptop-a: goal "))
             watched = next(t for t in mine if t.endswith("GiB in a watched path"))
             expected = {f"{mech}: 1 draft PRs untouched for {days}+ days": f"{reason}: report each stale draft",
-                        goal: (f"{reason}: diagnose the stall read-only" if goal.endswith("stalled")
-                               else f"{reason}: report whether to resume or close the paused goal"),
                         watched: f"{reason}: report the path and its size"}
+            if mech in idle:
+                expected[f"{mech}: no session is working"] = f"{reason}, at the `"
+            else:
+                goal = next(t for t in mine if t.startswith(f"{mech} on laptop-a: goal "))
+                expected[goal] = (f"{reason}: diagnose the stall read-only" if goal.endswith("stalled")
+                                  else f"{reason}: report whether to resume or close the paused goal")
             for title, start in expected.items():
                 self.assertTrue(mine[title].startswith(start), (mech, title, mine[title]))
 

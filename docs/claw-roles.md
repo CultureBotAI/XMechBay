@@ -155,7 +155,13 @@ oldest observation in the export must be at most 30 minutes old (configurable,
 never looser than the 6 h bound that all other work keeps) whenever fleet-ops
 reads it. It also needs a configured refresh command: every dispatch block
 that carries discovery work first regenerates the export, then re-verifies
-that the state is unchanged and the evidence fresh. An open obligation of the
+that the state is unchanged and the evidence fresh. Such blocks come after
+every plain block, since the refresh replaces the export the other blocks
+verify against. The producer marks a row stale past its own
+`--max-age-seconds` (900 s by default), which blocks the repository and changes
+the state, so that bound must be at least the discovery bound (1800 s for 30
+minutes) in the refresh command and wherever the export observe reads is
+written; otherwise the producer's bound is the effective one. An open obligation of the
 predecessor's verified closure,
 an unknown or alerted step of the current goal, the supervisor's own hold, or
 a latest supervisor tick it cannot classify holds the goal (no new goal,
@@ -166,7 +172,11 @@ closure hold, the supervisor's own hold or an unrecognized tick), failing and
 stale draft PRs get report and close actions only (a closure hold still lets a
 failing PR that closes a held obligation be fixed; no draft is advanced and no
 PR is split or opened), the open-issue backlog is triage-only, and stalled or
-paused goals and large watched paths are reported only. The lane cap moves a
+paused goals and large watched paths are reported only. An idle repository
+there whose only writer without the export is a discovery-only claw is handed
+back to that claw: the claw that gets the finding reports the held obligations
+and stage state, finishes, continues or starts no goal, and keeps the
+repository on its triage-only list. The lane cap moves a
 repository out of the `discover` lane without turning its triage-only issue
 backlog into resolve work; its other findings follow the `steward` lane.
 Observe and plan outputs are bound to the export's `state_revision`, the

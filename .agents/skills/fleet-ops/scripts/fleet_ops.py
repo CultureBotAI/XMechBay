@@ -3492,6 +3492,20 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                     # new goal: only the current stage's work, never a discovery claw (the lane is already capped).
                     m_owner = mech_owner(mech, by_mech, config, live=live, issues=issues)
                     action = cycle_stage_action(gate)
+                    restriction = cycle_backlog_restriction(gate)
+                    writer = (discover_lane_writer(mech, by_mech, without_cycle(config), live=live, issues=issues)
+                              if restriction is not None else None)
+                    if writer:
+                        # #142: with an active export no claw gets wider work than without it. Under a gate that forbids
+                        # new work, a Mech whose only writer without the export is a discovery-only claw is handed back
+                        # to it: whoever gets the finding reports and finishes, continues or starts nothing (the
+                        # brief's Triage-only Mechs rule). The lane cap alone (#139) is not decided here.
+                        action = (f"{restriction[0]}, at the `{gate.get('stage_key')}` stage: report the held obligations "
+                                  f"and the stage state for {writer}, this Mech's only writer without the goal-cycle "
+                                  "export, or the user. Do not finish, continue or start a goal, push, or delete a branch "
+                                  f"or worktree, and send no input to its sessions {restriction[1]}.")
+                        evidence = dict(_handback_evidence(evidence, writer), mode=evidence.get("mode"),
+                                        lane_without_cycle="discover")
                 else:
                     # add_records discovery (or the next goal at that stage) for a gated Mech: its dispatch block
                     # refreshes the export and re-checks the discovery bound first (#136).
@@ -4342,10 +4356,15 @@ def choose_target(targets: list, claw: dict, controller_session: str):
 def render_decisions_md(decisions: list, claw_summary: dict) -> str:
     lines = ["# Decisions for the user", ""]
     if not decisions:
-        lines.append("No user decisions required in this run.")
-        # #136: a discovery block withheld at plan (goal-cycle export only) is still reported when nothing else is.
+        # #136: a discovery block withheld at plan (goal-cycle export only) is still reported when nothing else is, and
+        # it needs the user (#144), so the run is never called free of user decisions then.
         withheld = [k for k, v in sorted((claw_summary or {}).items()) if str(v.get("reason", "")).startswith("withheld:")]
-        if withheld:
+        if not withheld:
+            lines.append("No user decisions required in this run.")
+        else:
+            lines.append("No other user decisions in this run, but the withheld claw blocks below need you: refresh the "
+                         "goal-cycle export, then re-run observe and plan. Until then their briefs and goals are marked "
+                         "WITHHELD and must not be sent.")
             lines += ["", "## Prepared claw briefs (`DISPATCH.md`)", "",
                       "- Waiting on target resolution or blocker clearance before dispatch: "
                       + ", ".join(f"`{k}` ({claw_summary[k]['reason']})" for k in withheld) + "."]
@@ -4476,12 +4495,25 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
                          f"observations at most {bound.get('discovery_max_age_minutes'):g} min old. A changed state "
                          f"means: re-run observe, then plan.",
                          "Refresh command (no shell, run in the config's directory): "
-                         + (f"`{shlex.join(refresh_argv)}`." if refresh_argv else "**none configured**."), ""]
+                         + (f"`{shlex.join(refresh_argv)}`." if refresh_argv else "**none configured**."),
+                         # #143: the producer's own staleness bound, and why discovery blocks come last
+                         f"The producer's `--max-age-seconds`, in this refresh command and in whatever wrote the export "
+                         f"observe read, must be at least the discovery bound "
+                         f"({bound.get('discovery_max_age_minutes') * 60:g} s for "
+                         f"{bound.get('discovery_max_age_minutes'):g} min); otherwise the effective bound is the "
+                         f"producer's (900 s by default): it marks an older row `stale`, which blocks that Mech and "
+                         f"changes state_revision.",
+                         "Discovery blocks come after every plain block, and must be run after them: a discovery block's "
+                         "refresh replaces the export that every later block verifies against, so a row that crossed "
+                         "the producer's bound since observe (or any other change) makes every later block refuse.", ""]
     shared_brief_dirs = Counter(
         (c.get("host"), (c.get("brief_dir") or "~/agent-work/claw/fleet-ops").rstrip("/"))
         for c in config["claws"].values() if isinstance(c, dict) and c.get("host")
     )
-    for (kind, key), items in sorted(groups.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
+    # #143: claws whose block carries discovery come after every plain block (none without an export, so the order is
+    # then unchanged): a discovery block's refresh replaces the export that every later block verifies against.
+    for (kind, key), items in sorted(groups.items(), key=lambda kv: (kv[0][0], bool(discovery_by_claw.get(kv[0][1])),
+                                                                     str(kv[0][1]))):
         if kind != "claw":
             continue
         claw = config["claws"].get(key) or {}
@@ -4490,6 +4522,20 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
         remote_dir = f"{brief_dir}/{safe_key}/{run_id}" if shared_brief_dirs[(claw.get("host"), brief_dir)] >= 2 else f"{brief_dir}/{run_id}"
         brief = render_brief(run_id, key, claw, items, remote_dir, config["thresholds"], cycle_view=bound)
         goal = render_goal(run_id, f"{remote_dir}/brief.md", remote_dir, merge_authority=has_merge_authority(claw))
+        discovery_mechs = discovery_by_claw.get(key) or []
+        withheld = None
+        if discovery_mechs:
+            # #136: at plan too, every discovery Mech's oldest observation must be within the discovery bound (observe
+            # routes no discovery without a refresh command, and the config fingerprint keeps that command); otherwise
+            # the whole block, which carries that discovery work, is withheld and the other claws' blocks are unaffected.
+            stale = cycle_discovery_problems(rebuilt, discovery_mechs)
+            withheld = f"at plan, add_records discovery no longer holds for: {', '.join(stale)}" if stale else None
+        if withheld:
+            # #144: the withheld claw's brief and goal are still written (so a re-plan overwrites an earlier sendable
+            # pair), but marked so that neither is sent; the goal carries no instructions at all.
+            mark = (f"WITHHELD, do not send: XMechBay fleet-ops {run_id} withheld this claw's block ({withheld}). "
+                    "Refresh the goal-cycle export, then re-run observe and plan.")
+            brief, goal = f"{mark}\n\n{brief}", mark
         write_private_file(out / "briefs" / f"{key}.md", brief)
         write_private_file(out / "goals" / f"{key}.txt", goal)
         host_cfg = hosts.get(claw.get("host")) or {}
@@ -4522,22 +4568,15 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
         chosen, reason = choose_target(targets, claw, controller)
         brief_file, goal_file = (out / "briefs" / f"{key}.md").resolve(), (out / "goals" / f"{key}.txt").resolve()
         mt = (ROOT / ".agents/skills/mac-orchestration/scripts/mac-term.sh").resolve()
-        discovery_mechs = discovery_by_claw.get(key) or []
-        if discovery_mechs:
-            # #136: at plan too, every discovery Mech's oldest observation must be within the discovery bound (observe
-            # routes no discovery without a refresh command, and the config fingerprint keeps that command); otherwise
-            # the whole block, which carries that discovery work, is withheld and the other claws' blocks are unaffected.
-            stale = cycle_discovery_problems(rebuilt, discovery_mechs)
-            withheld = f"at plan, add_records discovery no longer holds for: {', '.join(stale)}" if stale else None
-            if withheld:
-                dispatch += [f"## {key} ({len(items)} findings, host {claw.get('host')})", "",
-                             f"**Withheld: this claw's brief carries add_records discovery work ({', '.join(discovery_mechs)}), "
-                             f"and {withheld}. No command is given for it: refresh the export, then re-run observe and "
-                             "plan.**", ""]
-                summary["claws"][key] = {"findings": len(items), "targets": len(targets),
-                                         "target_resolved": False, "reason": "withheld: " + withheld,
-                                         "discovery_mechs": discovery_mechs}
-                continue
+        if withheld:
+            dispatch += [f"## {key} ({len(items)} findings, host {claw.get('host')})", "",
+                         f"**Withheld: this claw's brief carries add_records discovery work ({', '.join(discovery_mechs)}), "
+                         f"and {withheld}. No command is given for it: refresh the export, then re-run observe and "
+                         "plan.**", ""]
+            summary["claws"][key] = {"findings": len(items), "targets": len(targets),
+                                     "target_resolved": False, "reason": "withheld: " + withheld,
+                                     "discovery_mechs": discovery_mechs}
+            continue
         dispatch += [f"## {key} ({len(items)} findings, host {claw.get('host')})", "",
                      f"Live claw candidates: {json.dumps(targets)}",
                      ("Chosen target: " + json.dumps(chosen)) if chosen else f"**Not resolved: {reason}. Confirm the claw session before sending.**",

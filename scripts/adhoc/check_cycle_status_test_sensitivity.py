@@ -3,9 +3,11 @@
 
 Purpose: evidence for the read-only goal-cycle status consumer
 (public/read-only-cycle-status-consumer, PR #131, 2026-11-30, its review round 1,
-findings 1-16, its fix round 2 for issues #132-#135, #137 and #138, and
+findings 1-16, its fix round 2 for issues #132-#135, #137 and #138,
 issue #136, the discovery freshness bound and refresh before each discovery
-dispatch, 2026-12-01) that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
+dispatch, and the fix round for issues #142-#144: idle gated Mechs handed back,
+discovery blocks last and the producer bound stated, withheld blocks in
+DECISIONS.md and their marked files, 2026-12-01) that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
 detects its distinction instead of merely passing: every fix has a mutation
 that reverts it.
 Inputs: none beyond the checkout. Each mutation is one exact-text replacement in
@@ -344,8 +346,8 @@ MUTATIONS = [
      '                        and cycle_allows_discovery(mech, config)):',
      '                        and "discovery_supervisor" in claw_roles(config["claws"].get(primary))):',
      "test_discovery_needs_cycle_evidence_at_most_30_minutes_old"),
-    ("#136 plan keeps a discovery block whose evidence aged", "            if withheld:", "            if False:",
-     "test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound"),
+    ("#136 plan keeps a discovery block whose evidence aged", "        if withheld:\n            dispatch += [",
+     "        if False:\n            dispatch += [", "test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound"),
     ("#136 withheld block missing from DECISIONS.md when there are no user decisions",
      'withheld = [k for k, v in sorted((claw_summary or {}).items())', 'withheld = [] and [k for k, v in sorted((claw_summary or {}).items())',
      "test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound"),
@@ -369,6 +371,40 @@ MUTATIONS = [
      "    if False:", "test_discovery_dispatch_refreshes_the_export_then_checks_it_then_dispatches"),
     ("#136 refresh not run in the config's directory", 'cwd=config["_dir"]', "cwd=None",
      "test_discovery_dispatch_refreshes_the_export_then_checks_it_then_dispatches"),
+    # Fix round for issues #142-#144 (re-review of d95482a, 2026-12-01)
+    ("#142 idle Mech under a forbidding gate not handed back",
+     "                    if writer:\n                        # #142: with an active export",
+     "                    if False:\n                        # #142: with an active export",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#142 hand-back writer taken from the capped routing",
+     "discover_lane_writer(mech, by_mech, without_cycle(config), live=live, issues=issues)\n"
+     "                              if restriction is not None else None)",
+     "discover_lane_writer(mech, by_mech, config, live=live, issues=issues)\n"
+     "                              if restriction is not None else None)",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#142 hand-back loses the brief's Triage-only Mechs rule",
+     '                        evidence = dict(_handback_evidence(evidence, writer), mode=evidence.get("mode"),',
+     '                        evidence = dict(evidence, writer_claw=writer, mode=evidence.get("mode"),',
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#143 producer-stale rows accepted (producer bound ignored)", '        elif row["status"]["stale"]:', "        elif False:",
+     "test_producer_bound_decides_staleness_and_state_revision"),
+    ("#143 discovery blocks not ordered after plain blocks",
+     "key=lambda kv: (kv[0][0], bool(discovery_by_claw.get(kv[0][1])),", "key=lambda kv: (kv[0][0], False,",
+     "test_discovery_dispatch_refreshes_the_export_then_checks_it_then_dispatches"),
+    ("#143 DISPATCH.md header omits the producer bound",
+     '                         f"The producer\'s `--max-age-seconds`, in this refresh command and in whatever wrote the export "',
+     '                         f"The producer\'s bound is not stated "',
+     "test_discovery_dispatch_refreshes_the_export_then_checks_it_then_dispatches"),
+    ("#143 DISPATCH.md header omits that discovery blocks run last",
+     '"Discovery blocks come after every plain block, and must be run after them: a discovery block\'s "',
+     '"Blocks may run in any order: a discovery block\'s "',
+     "test_discovery_dispatch_refreshes_the_export_then_checks_it_then_dispatches"),
+    ("#144 DECISIONS.md says no user decisions above a withheld block",
+     '            lines.append("No other user decisions in this run, but the withheld claw blocks below need you: refresh the "',
+     '            lines.append("No user decisions required in this run.") or lines.append("No other user decisions in this run, but the withheld claw blocks below need you: refresh the "',
+     "test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound"),
+    ("#144 withheld brief and goal not marked", '            brief, goal = f"{mark}\\n\\n{brief}", mark', "            pass",
+     "test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound"),
 ]
 
 
