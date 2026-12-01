@@ -57,34 +57,102 @@ findings first; the backlog rows can be long.
 | **XMechBay maintenance** | Coordinator-owned observability, cross-host hygiene, unreachable hosts, and unmaintained hosts | unreachable hosts (`reachable: false`), failed resource probes, Coordinator GitHub query failures, cross-host duplicate-loop hygiene, and host observability/resource/durability/hygiene findings on hosts without a live `fleet_maintainer` claw |
 
 A Mech's primary writer claw is resolved in this order:
-1. `mech_owner` in the config (must reference a supervisor/writer claw);
-2. a supervisor/writer claw whose `mechs` list explicitly names the Mech (`pinned` lane);
-3. when any claw declares `roles` (see [`docs/claw-roles.md`](../../../docs/claw-roles.md)),
-   the Mech's observed backlog lane (preferring live matching role claws before offline fallbacks):
-   - `infra` (`>= pr_ci_cohort_min` and `>= pr_ci_cohort_ratio` failing PRs) -> `infrastructure_supervisor` (when `accept_infra_cohorts` is enabled; falls back to `stewardship_supervisor` / `cycle_supervisor`);
-   - `steward` (`open_prs >= pr_backlog_warn`, any failing check, `open_prs > len(prs)`, or `open_issues >= issue_steward_warn` unless `discover_ignores_issue_backlog` is true) -> `stewardship_supervisor` (or `cycle_supervisor`);
-   - `discover` (healthy queue below those thresholds with all open PRs observed) -> `discovery_supervisor` (or `cycle_supervisor`);
+1. `held_mechs` (`held` lane): suppresses ordinary writer and backlog delegation while preserving human-blocker and observation-error findings;
+2. `mech_owner` in the config (must reference a supervisor/writer claw; `pinned` lane);
+3. a single supervisor/writer claw whose `mechs` list explicitly names the Mech (`pinned` lane; ambiguous multi-claw claims are rejected and flagged in `config_findings`). A pinned claw gets the Mech's work in every lane, including failing-PR and CI repair, unless it is discovery-only (below); a `mech_owner` entry or pinned `mechs` on a discovery-only claw is flagged as a configuration warning;
+4. when any claw declares `roles` (see [`docs/claw-roles.md`](../../../docs/claw-roles.md)),
+   the Mech's observed backlog lane (preferring explicit `cohort_mechs` before catch-all `["*"]`, rejecting ambiguous explicit overlap, and preferring live matching role claws before offline fallbacks):
+   - `infra` (`>= pr_ci_cohort_min` and `>= pr_ci_cohort_ratio` failing PRs) -> an `infrastructure_supervisor` whose `cohort_mechs` names the Mech, else an infra catch-all: one whose scope is `*` (`mechs: ["*"]`, or `mechs` omitted on a claw that also holds a cycle, discovery or stewardship role), whatever `accept_infra_cohorts` says, or one that accepts infra cohorts (`accept_infra_cohorts: true`, or, with that field omitted, no `cohort_mechs` and omitted or non-empty `mechs`); two catch-alls on one host leave the Mech unassigned; falls back to `stewardship_supervisor` / `cycle_supervisor`;
+   - `steward` (`open_prs >= pr_backlog_warn`, any failing check, `open_prs > len(prs)`, or `open_issues >= issue_steward_warn` unless `discover_ignores_issue_backlog` is true) -> `stewardship_supervisor` (or `cycle_supervisor`; also owns the `open_issue_triage`, `causal_graphs`, `protein_examples`, `record_review` and `resolve_review_findings` stages);
+   - `discover` (healthy queue below those thresholds with all open PRs observed) -> `discovery_supervisor` (the `add_records` stage only, net-new records; same-host claws may share a supervisor role only when each sets explicit, non-wildcard, pairwise-disjoint `cohort_mechs` and no pinned `mechs`, since plain `mechs` lists pin a Mech in every lane) or `cycle_supervisor`;
    - `unknown` (`--no-issues` or query error) -> `stewardship_supervisor` / `cycle_supervisor` (never triggers blind discovery);
-4. otherwise a catch-all supervisor claw (`"mechs": ["*"]`) on the host running
+5. otherwise a catch-all supervisor claw (`"mechs": ["*"]`) on the host running
    the Mech's busiest loop.
 
-An explicit `"mechs": []` (or a claw holding only `closure_steward` /
-`fleet_maintainer`) never acts as a catch-all primary Mech owner. When a live
-`closure_steward` claw is configured, `user:merges` keeps merge authority while
-`closure_steward` receives a read-only diff-review finding for unapproved green
-PRs and owns stale-draft triage. A closure steward whose config sets
-`merge_authority: "after_per_pr_review"` gets brief and goal text that let it
-merge Mech-repository PRs after its own review of the exact head with green
-checks; every other claw keeps the no-merge rule. With
-`discover_ignores_issue_backlog`, a Mech whose only backlog is open issues stays
-in the `discover` lane. Its issue finding goes to a live stewardship claw, else a
-live cycle supervisor (then offline ones), as triage-only work: that claw's brief
-lists the Mech as triage-only, with no record edits or PRs, so the discovery claw
-remains the only writer. With no such claw in scope, the finding goes to the user
-as a configuration warning, never to the discovery claw. `merge_authority` is
-rejected on a claw that also holds a supervisor (writer) role, and green PRs in
-`infra_repos` repositories always stay with `user:merges`. With a valid grant,
-the Mech's green-PR finding goes to that closure claw instead of `user:merges`.
+**Repair and maintenance never go to a discovery-only claw.** That order picks
+the Mech's primary writer claw, and each Mech finding takes it as its owner,
+with one exception. Of a Mech's findings, a discovery-only claw (one whose only
+supervisor role is `discovery_supervisor`, even with `closure_steward` or
+`fleet_maintainer` added) owns only discovery findings: bounded source discovery
+and `add_records` for a Mech whose lane is `discover` (an idle Mech, or one
+with no session that is ready for discovery). Every other Mech finding repairs
+or maintains existing PRs or records: failing checks and CI-failure cohorts, stale drafts, PR and issue
+backlogs, stalled or paused goals, an idle Mech outside the `discover` lane,
+and watched-path retention. When the primary writer is discovery-only, whether
+through `mech_owner`, pinned `mechs`, `cohort_mechs` or a catch-all, such a
+finding goes to the Mech's `stewardship_supervisor` claw, then its
+`cycle_supervisor` claw (explicit scope before catch-all, live before offline;
+an `infra`-lane Mech uses the same two roles), and otherwise to
+`user:unassigned-mech`. In the `discover` lane the discovery claw stays the
+Mech's only writer, so the claw that receives its re-routed stale-draft, stall,
+paused-goal or watched-path findings works without writing to the repository:
+it closes obsolete drafts with a reason, reports (a large watched path too,
+rather than asking the writer's session for a retention inventory), and hands
+salvageable work back, never advancing or pushing to another session's branch,
+and its brief lists the Mech as triage-only. Closure
+findings never go to a discovery-only claw
+either, even one holding `closure_steward`; `config_findings` flags that
+combination. Discovery findings are issued only in the `discover` lane, so a
+discovery-only claw named by `mech_owner` or pinned `mechs` gets no findings
+for that Mech, and the report's Responsible-claw column names the claw that
+does. Host-local hygiene is unchanged: a claw that also holds `fleet_maintainer`
+still gets its host's hygiene findings, including a watched path that falls
+back to the host's maintenance owner.
+
+Briefs and docs name goal-cycle stages by key only (`open_issue_triage`,
+`add_records`, `causal_graphs`, `protein_examples`, `record_review`,
+`resolve_review_findings`, `infrastructure`); stage numbers differ between
+goal-cycle versions. `INFRA_TASKS.md` is the infrastructure stage's notebook,
+not a stage key.
+
+An explicit `"mechs": []`, a `cohort_mechs` claw outside its matching lane, or a
+claw holding only `closure_steward` / `fleet_maintainer` never acts as a
+catch-all primary Mech owner. When a live `closure_steward` claw (not a
+discovery-only one) is configured,
+`user:merges` keeps merge authority while `closure_steward` receives read-only
+diff-review findings for unapproved green PRs, pre-undraft classification
+findings for green draft PRs (`mergeable == "MERGEABLE"` and `checks == "SUCCESS"`,
+excluding intentional WIP drafts; falling back to `user:merges` when no live
+`closure_steward` is in scope), and stale-draft triage. Undraft authority stays
+separate from merge authority. Closure briefs carry the canonical
+`closure_policy`: its nine steps by key, in order, with none skipped; an
+independent re-review of the new head after fixes (`rereview_after_fixes`),
+which is the head `--match-head-commit` pins; and per-PR evidence fields.
+They also state `blocked_closure_holds_goal` as the culturebotai-claw
+`mech-goal-cycle` 2.1.0 template defines it, under `pr_maintenance_policy`: a
+PR marked `blocked`, a blocked shared-check fix, or more open non-draft PRs
+than the open-PR limit holds the goal. The 1.0.0 and 2.0.0 templates lack the
+flag, so it applies only where the deployment's cycle sets it. Briefs add one
+XMechBay closure rule, which is not part of the flag's definition: a
+remote-branch or writer-host local-cleanup obligation still `pending` or
+`unverified_offline` also holds the goal open. These obligation-state names
+are XMechBay's own until the canonical cycle-status export defines them. A
+closure steward whose config sets `merge_authority: "after_per_pr_review"` gets
+brief and goal text that let it merge non-draft Mech-repository PRs after its
+own review of the exact head with green checks; every other claw keeps the
+no-merge rule. With `discover_ignores_issue_backlog`, a Mech whose only backlog
+is open issues stays in the `discover` lane. Its issue finding goes to a live
+stewardship claw, else a live cycle supervisor (then offline ones), as
+triage-only work with no record edits or PRs; when a discovery-only claw is the
+Mech's writer, the triage claw's brief also lists the Mech as triage-only, so
+the discovery claw remains the only writer. When the triage claw is itself the
+Mech's writer (a claw that is not discovery-only, such as a cycle supervisor),
+it gets a writer finding instead: triage and resolve the issues, without
+pausing discovery. With no such claw in scope, the finding goes to the user as a configuration warning, never to
+the discovery claw. `merge_authority` is rejected on a claw that also holds a
+supervisor (writer) role, and green PRs in `infra_repos` repositories always
+stay with `user:merges`. With a valid grant, the Mech's green-PR finding goes to
+that closure claw instead of `user:merges`.
+
+**Green-draft dedup needs reviewed-heads input.** Fleet-ops skips an
+already-reviewed green draft only when the backlog data it analyzes (`issues.json`,
+for example supplied with `observe --issues-json`) says so. It reads three
+optional keys: `reviewed_draft_heads` on a Mech's entry (a list of head SHAs),
+and `reviewed_head_sha` (skipped when it equals the PR's `head_sha`) and
+`intentional_wip: true` on a PR row. `collect_issues` sets only `head_sha`
+(from the head commit's `oid`, omitted when GitHub returns none) and never
+these three keys, and nothing in fleet-ops writes them. Without them, an
+unchanged green draft is offered for classification again on every run.
 
 ## 3. Plan
 
@@ -204,20 +272,40 @@ ignored `.local/fleet-ops.json` (or set `XMECHBAY_FLEET_OPS_CONFIG`):
   `display_name` and `github`), `repos` for additions or overrides.
 - `hosts.<key>.watch`: extra directories to size on that host, such as a
   campaign's `.temp`. A watched path whose name contains a Mech is routed to
-  that Mech's claw when it runs on the same host, or to the host's maintenance
-  owner otherwise.
+  the claw that owns that Mech's repair and maintenance findings (a stewardship
+  or cycle supervisor claw in place of a discovery-only one) when it runs on the
+  same host, or otherwise to the host's maintenance owner (a live
+  `fleet_maintainer` claw on that host, else XMechBay).
 - `claws.<key>`: `host`, `label`, `repo` (the claw checkout's basename),
-  `mechs` (explicit Mech names, `["*"]` for catch-all supervisors, or `[]` for
-  non-catch-all role claws), optional `roles` (`discovery_supervisor`,
+  `mechs` (explicit Mech names for pinned ownership, `["*"]` for catch-all
+  supervisors, or `[]` for non-catch-all / cohort-scoped claws), optional
+  `cohort_mechs` (explicit non-wildcard Mech names for lane-scoped role
+  routing without creating a `pinned`-lane bypass; the only way same-host
+  claws may share a supervisor role. `config_findings` flags `cohort_mechs: []`
+  as a no-op scope, and a cohort entry that another claw's `mechs` pins, that
+  `mech_owner` assigns, or that is held, since such an entry never routes; when
+  the pin or `mech_owner` names a discovery-only claw and the re-route could
+  pick the cohort claw (a stewardship or cycle claw, for a Mech that is not held
+  and that no two claws claim explicitly in one of those roles), the warning
+  says instead that the entry may still receive the Mech's re-routed repair and
+  maintenance findings, which any live claw ahead of it takes first),
+  optional `roles` (`discovery_supervisor`,
   `stewardship_supervisor`, `infrastructure_supervisor`, `closure_steward`,
   `fleet_maintainer`, `cycle_supervisor`), optional `accept_infra_cohorts`
   (boolean controlling whether an `infrastructure_supervisor` receives systemic
-  `infra` cohorts), optional `closure_mechs` (Mech scope override when a claw
+  `infra` cohorts of Mechs outside its scope; when omitted, a claw with
+  `cohort_mechs` does not; a claw whose scope is `*` is an infra catch-all
+  whatever this field says), optional `closure_mechs` (Mech scope override when a claw
   combines a supervisor role with `closure_steward`), optional `merge_authority`
   (only `"after_per_pr_review"`, only on a `closure_steward` claw; the owner's
   explicit grant, recorded in private config), `brief_dir` on that host,
   optional `target_hint`, and optional `tmux_session` (when one host runs
   multiple controller-owned tmux sessions).
+- `held_mechs`: optional list of explicit Mech names isolated from ordinary
+  fleet writer/backlog delegation while preserving human-blocker and
+  observation-error findings. Names match case-insensitively; a lone string is
+  held as a one-item list (with a warning); a name that matches no observed or
+  configured Mech is flagged, because the intended Mech is then not held.
 - `mech_owner`: explicit Mech-to-claw ownership overrides.
 - `hosts.<key>.tmux_session`: default controller-owned tmux session on that host.
 - `infra_repos`: map of infrastructure repositories (`xmechbay`, `claw`) checked
@@ -233,3 +321,84 @@ ignored `.local/fleet-ops.json` (or set `XMECHBAY_FLEET_OPS_CONFIG`):
 
 Keep the real config, runs, briefs and dispatch records under `.local/`; they
 hold hostnames and paths. Only synthetic examples belong in Git.
+
+## Migration notes
+
+These changes affect existing configurations without any config edit:
+
+- **Duplicate pinned Mechs route nowhere.** Two writer claws whose `mechs` lists
+  name the same Mech (with no `mech_owner` entry) used to route it to the live
+  claw or the one on its busiest loop's host. Now the claim is ambiguous: every
+  writer finding for that Mech goes to `user:unassigned-mech`, the report row
+  reads `pinned | … | unassigned`, and `config_findings` warns that pinned
+  ownership is claimed by multiple claws. To keep a single owner, add a
+  `mech_owner` entry naming it, or list the Mech in only one claw's `mechs`.
+  A `mech_owner` entry that names an unknown or non-writer claw does not settle
+  the claim: the Mech still goes to `user:unassigned-mech`, and the
+  duplicate-pinned warning does not fire, because any `mech_owner` entry for the
+  Mech suppresses it; only the `mech_owner` warning (and, when the pinning
+  claws share a supervisor role, the role overlap warning below) flags the
+  problem. Point `mech_owner` at a writer claw.
+- **Overlapping supervisor scopes warn even when `mech_owner` settles them.** A
+  new warning, "role R assigns M to multiple claws", fires whenever two claws
+  that share a supervisor role both name M in explicit `mechs` or
+  `cohort_mechs`, on the same host or not. A `mech_owner` entry settles who owns
+  M and suppresses only the duplicate-pinned warning, not this one. Keep
+  explicit scopes disjoint across claws that share a role.
+- **Green-draft findings appear on every run.** Any configuration, with or
+  without `roles`, now gets a "green draft PRs awaiting pre-undraft
+  classification" finding for each Mech with green drafts, owned by the closure steward in scope or
+  else `user:merges`. A stale green draft appears in both the stale-draft and
+  the green-draft finding. No setting turns this off; drafts titled as WIP
+  (`WIP`, `DNM`, `do not merge`) are skipped, and reviewed-heads input (above)
+  skips heads already reviewed.
+- **Repair and maintenance findings leave discovery-only claws.** A claw whose
+  only supervisor role is `discovery_supervisor` used to own every finding for
+  a Mech it held through `mech_owner` or pinned `mechs`, including failing-PR
+  and CI repair, and the stale-draft, backlog, stall and watched-path findings
+  of a `discover`-lane Mech it held through `cohort_mechs` or `["*"]`. Those
+  findings now go to the Mech's stewardship supervisor claw, then its cycle
+  supervisor claw, else `user:unassigned-mech`; a watched-path finding goes to
+  that claw only when it runs on the path's host, else to the host's
+  maintenance owner. Of a Mech's findings, a discovery-only claw keeps only
+  discovery ones, so a Mech pinned to one gets none from it (host hygiene for a
+  claw that also holds `fleet_maintainer` is unchanged), and the report's
+  Responsible-claw column names the claw that gets them. A `mech_owner` entry or pinned `mechs` on such
+  a claw also raises a configuration warning: move those Mechs to
+  `cohort_mechs`, or pin them to a stewardship or cycle supervisor claw. For a
+  `discover`-lane Mech, the discovery claw stays the only writer, so the claw
+  that receives its stale-draft, stall, paused-goal or watched-path findings is
+  told to close obsolete drafts, report (a watched path included, without asking
+  the writer's session) and hand work back, and its brief lists the Mech as
+  triage-only.
+- **Closure findings skip discovery-only claws.** A claw that holds
+  `closure_steward` but whose only supervisor role is `discovery_supervisor`
+  no longer receives green-PR diff review, green-draft classification or
+  stale-draft triage. They go to another closure steward in scope; without one,
+  green drafts go to `user:merges` and stale drafts to the Mech's stewardship
+  side. `config_findings` flags the combination.
+- **Same-host infrastructure catch-alls are ambiguous.** An
+  `infrastructure_supervisor` claw is an infra catch-all when its scope is `*`
+  (`mechs: ["*"]`, or `mechs` omitted on a claw that also holds a cycle,
+  discovery or stewardship role), whatever `accept_infra_cohorts` says, or when
+  it accepts infra cohorts. Two catch-alls on one host used to resolve by
+  liveness and sort order (with a duplicate-role warning). An `infra`-lane Mech
+  outside every explicit `cohort_mechs` now goes to `user:unassigned-mech`,
+  and the duplicate-role warning names the catch-alls. This includes a
+  `*`-scoped claw with `accept_infra_cohorts: false` beside a claw that
+  accepts infra cohorts. Keep one catch-all per host: set
+  `accept_infra_cohorts: false` on the others, and give any other `*`-scoped
+  claw explicit `cohort_mechs` or remove its `infrastructure_supervisor` role.
+  The plain duplicate-role warning remains while two infrastructure claws share
+  a host without explicit, pairwise-disjoint `cohort_mechs`.
+- **Briefs name stages by key.** Role briefs no longer carry stage numbers, and
+  closure briefs list the `closure_policy` steps by key.
+- **Brief evidence is compact JSON.** Each brief line's evidence used to be the
+  finding's evidence as JSON cut at 400 characters, which could stop in the
+  middle of a value. It is now compact JSON that never cuts a value, limited to
+  about 600 characters (`BRIEF_EVIDENCE_LIMIT`, plus the notes below):
+  `draft_heads` becomes a count plus a PR-number-to-SHA map of the first three,
+  a list of numbers or names that does not fit keeps its leading whole items
+  (its full length goes under `shortened_lists`), and any other value that does
+  not fit is named under `omitted_keys`. Anything that reads brief evidence
+  must expect this shape; the full evidence stays in `findings.json`.
