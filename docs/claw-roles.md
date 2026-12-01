@@ -150,7 +150,13 @@ export warnings are advisory and never gate. Stage 1 comes first: a repository
 whose canonical stage is `open_issue_triage` gets only stage-1 work. The
 `discover` lane and `add_records` discovery apply only while the canonical
 stage is `add_records` and the cycle's stage-1 closure is verified with a
-valid triage budget. An open obligation of the predecessor's verified closure,
+valid triage budget. Discovery also needs fresh evidence: the repository's
+oldest observation in the export must be at most 30 minutes old (configurable,
+never looser than the 6 h bound that all other work keeps) whenever fleet-ops
+reads it. It also needs a configured refresh command: every dispatch block
+that carries discovery work first regenerates the export, then re-verifies
+that the state is unchanged and the evidence fresh. An open obligation of the
+predecessor's verified closure,
 an unknown or alerted step of the current goal, the supervisor's own hold, or
 a latest supervisor tick it cannot classify holds the goal (no new goal,
 discovery or PR); the current goal's own pending steps before its first

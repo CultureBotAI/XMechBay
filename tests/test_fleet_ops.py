@@ -3252,6 +3252,23 @@ def cycle_payload(idle=(), absent=(), extra_sessions=()):
             "canonical_mechs": list(idle) + list(absent), "sessions": sessions}
 
 
+# A synthetic cycle_status_refresh_command (#136) for in-process gating tests: any valid argv enables discovery.
+CYCLE_REFRESH_EXAMPLE = ["example-cycle-status-refresh", "--output", "cycle-status.json"]
+# A refresh command for main()-level tests: it rewrites the export beside the config (its working directory) with
+# the bytes of SOURCE (default: the export itself), through a temporary file and os.replace, as the producer does.
+# When SOURCE is absent it writes nothing, and it exits with the number in SOURCE.exit when that file exists (else 0).
+CYCLE_REFRESH_REWRITE = ("import os, sys; target = sys.argv[1]; source = sys.argv[2] if len(sys.argv) > 2 else target; "
+                         "data = open(source, 'rb').read() if os.path.exists(source) else None; "
+                         "data is None or open(target + '.tmp', 'wb').write(data); "
+                         "data is None or os.replace(target + '.tmp', target); exit_file = source + '.exit'; "
+                         "sys.exit(int(open(exit_file).read()) if os.path.exists(exit_file) else 0)")
+
+
+def cycle_refresh_argv(source=None):
+    """The refresh stub as a cycle_status_refresh_command: no shell, relative paths from the config's directory."""
+    return [sys.executable, "-B", "-c", CYCLE_REFRESH_REWRITE, "export.json"] + ([source] if source else [])
+
+
 def cycle_config(**extra):
     claws = {
         "disc": {"host": "laptop-a", "repo": "sample-claw", "tmux_session": "example-disc",
@@ -3260,7 +3277,7 @@ def cycle_config(**extra):
         "stew": {"host": "laptop-a", "repo": "sample-claw", "tmux_session": "example-stew",
                  "brief_dir": "~/agent-work/claw/fleet-ops/stew", "roles": ["stewardship_supervisor"], "mechs": ["*"]},
     }
-    base = {"claws": claws, "mech_owner": {}, "held_mechs": []}
+    base = {"claws": claws, "mech_owner": {}, "held_mechs": [], "cycle_status_refresh_command": CYCLE_REFRESH_EXAMPLE}
     base.update(extra)
     return config(**base)
 
@@ -3296,6 +3313,7 @@ class GoalCycleStatusTests(unittest.TestCase):
                      "mechs": ["*"]},
         }
         data["mech_owner"] = {}
+        data["cycle_status_refresh_command"] = cycle_refresh_argv()
         data.update(cfg_extra or {})
         (tmp / "fleet-ops.json").write_text(json.dumps(data))
         payload = cycle_payload(idle=idle)
@@ -3329,6 +3347,19 @@ class GoalCycleStatusTests(unittest.TestCase):
         """The verify-binding command of a bound DISPATCH.md block's first line, `<command> && {` (#134)."""
         self.assertTrue(line.endswith(" && {"), line)
         return line[:-len(" && {")]
+
+    def _blocks(self, dispatch):
+        """The bash command blocks of a DISPATCH.md, each without its closing fence."""
+        return [block.split("```", 1)[0] for block in dispatch.split("```bash\n")[1:]]
+
+    def _guard_line(self, dispatch, discovery=False):
+        """The verify-binding line (`<command> && {`) of a DISPATCH.md's first block without add_records discovery, or
+        (discovery=True) of its first discovery block, whose first line is the refresh step (#136)."""
+        for block in self._blocks(dispatch):
+            lines = block.splitlines()
+            if ("refresh-cycle-status" in lines[0]) == discovery:
+                return lines[1] if discovery else lines[0]
+        self.fail(f"no {'discovery' if discovery else 'plain'} block in DISPATCH.md")
 
     def _verify_full(self, line=None, argv=None):
         """Run a DISPATCH.md block's verify-binding check in-process (from the block's first line, its argv after the
@@ -3374,17 +3405,22 @@ class GoalCycleStatusTests(unittest.TestCase):
                 tmp = self._write_case(tmp)
                 data = json.loads((tmp / "fleet-ops.json").read_text())
                 if variant == "keys_missing":
-                    for key in ("cycle_status_json", "cycle_excluded_mechs", "cycle_gated_mechs"):
+                    for key in ("cycle_status_json", "cycle_excluded_mechs", "cycle_gated_mechs",
+                                "cycle_status_refresh_command"):
                         data.pop(key, None)
                     data["thresholds"].pop("cycle_status_max_age_hours", None)
+                    data["thresholds"].pop("cycle_status_discovery_max_age_minutes", None)
                 elif variant == "keys_null":
+                    data["cycle_status_refresh_command"] = None
                     self.assertIsNone(data["cycle_status_json"])
                     self.assertEqual(data["cycle_excluded_mechs"], [])
                     self.assertIsNone(data["cycle_gated_mechs"])
                 else:
                     # Without an active export these keys change nothing, so even invalid values raise no warning
-                    data.update(cycle_excluded_mechs="GhostMech", cycle_gated_mechs=["*", ""])
+                    data.update(cycle_excluded_mechs="GhostMech", cycle_gated_mechs=["*", ""],
+                                cycle_status_refresh_command="refresh the export")
                     data["thresholds"]["cycle_status_max_age_hours"] = "six"
+                    data["thresholds"]["cycle_status_discovery_max_age_minutes"] = -30
                 (tmp / "fleet-ops.json").write_text(json.dumps(data))
                 run = tmp / "run-same"
                 self.assertEqual(self._observe(tmp, run, flag=False), 0)
@@ -3769,27 +3805,43 @@ class GoalCycleStatusTests(unittest.TestCase):
             dispatch = (run1 / "plan/DISPATCH.md").read_text()
             self.assertIn(f"Bound to goal-cycle state_revision `{doc['state_revision']}`", dispatch)
             # Every command block is one command list guarded by the read-only binding check (#134): the check and
-            # `&& {`, the block's commands inside the braces, then `}`; and that exact check passes
-            blocks = [block.split("```", 1)[0] for block in dispatch.split("```bash\n")[1:]]
-            self.assertTrue(blocks)
-            verify_lines = []
+            # `&& {`, the block's commands inside the braces, then `}`; and that exact check passes. The block that
+            # carries add_records discovery (disc, for BetaMech; #136) has the refresh step, ending ` &&`, before its
+            # check, which runs in discovery mode; stew's block carries none and is unchanged
+            blocks = self._blocks(dispatch)
+            self.assertEqual(len(blocks), 2)
+            verify_lines, discovery_blocks = [], []
             for block in blocks:
                 lines = block.rstrip("\n").splitlines()
+                head = 2 if "refresh-cycle-status" in lines[0] else 1
+                discovery_blocks.append(head == 2)
+                if head == 2:
+                    self.assertTrue(lines[0].endswith(" &&"), block)
+                    refresh = shlex.split(lines[0][:-len(" &&")])
+                    self.assertEqual(refresh[:2], ["python3", str(Path(OPS.__file__).resolve())])
+                    self.assertEqual(refresh[refresh.index("refresh-cycle-status") + 1], str(run1.resolve()))
                 self.assertEqual(lines[-1], "}", block)
-                self.assertGreater(len(lines), 2, block)
-                self.assertTrue(all(line.startswith("  ") for line in lines[1:-1]), block)
-                self.assertFalse(any("verify-binding" in line for line in lines[1:]), block)
-                verify_lines.append(lines[0])
+                self.assertGreater(len(lines), head + 1, block)
+                self.assertTrue(all(line.startswith("  ") for line in lines[head:-1]), block)
+                self.assertFalse(any("verify-binding" in line or "refresh-cycle-status" in line for line in lines[head:]),
+                                 block)
+                verify_lines.append(lines[head - 1])
+            self.assertEqual(discovery_blocks, [True, False])
             for line in verify_lines:
                 argv = shlex.split(self._verify_command(line))
                 self.assertEqual(argv[:2], ["python3", str(Path(OPS.__file__).resolve())])
                 self.assertIn("verify-binding", argv)
                 self.assertEqual(argv[argv.index("verify-binding") + 1], str(run1.resolve()))
+            self.assertEqual(shlex.split(self._verify_command(verify_lines[0]))[-2:], ["--discovery", "disc"])
+            self.assertNotIn("--discovery", verify_lines[1])
+            self.assertEqual(self._verify(verify_lines[1]), (0, ""))
             self.assertEqual(self._verify(verify_lines[0]), (0, ""))
-            # Pasted whole, a block runs its dispatch commands once its check passes
-            code, ran = self._run_block(tmp, blocks[0])
-            self.assertEqual(code, 0)
-            self.assertTrue(ran)
+            # Pasted whole, a block runs its dispatch commands once its check passes (the discovery block once its
+            # refresh rewrote the export and its discovery check passed)
+            for block in blocks:
+                code, ran = self._run_block(tmp, block)
+                self.assertEqual(code, 0)
+                self.assertTrue(ran)
             brief = (run1 / "plan/briefs/stew.md").read_text()
             self.assertIn("## Goal cycle (canonical export)", brief)
             self.assertIn("- AlphaMech: canonical stage `open_issue_triage` (status `waiting`, mandatory); "
@@ -3809,11 +3861,12 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(code, 2)
             # The earlier plan is invalidated, not left usable: plan/STALE, and its own first lines now fail
             self.assertIn("a later plan of this run was refused", (run1 / "plan" / OPS.PLAN_STALE_FILE).read_text())
-            code, err = self._verify(verify_lines[0])
+            code, err = self._verify(verify_lines[1])
             self.assertEqual(code, 2)
             self.assertIn("binding check failed, do not dispatch", err)
-            # ... and pasted whole, the block stops at that failed check: nothing is copied or pasted, and it exits 2
-            self.assertEqual(self._run_block(tmp, blocks[0]), (2, []))
+            # ... and pasted whole, each block stops at its first step: nothing is copied or pasted, and it exits 2
+            for block in blocks:
+                self.assertEqual(self._run_block(tmp, block), (2, []))
             # The refused fresh run got no plan/ at all, so no marker either
             self.assertFalse((run2 / "plan").exists())
             # Same rows (same revision) but the export has gone stale since observe
@@ -3845,13 +3898,13 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual(self._plan(tmp, run1)[0], 0)
             self.assertFalse(os.path.lexists(run1 / "plan" / OPS.PLAN_STALE_FILE))
-            self.assertEqual(self._verify(verify_lines[0])[0], 0)
+            self.assertEqual(self._verify(verify_lines[1])[0], 0)
             # A plan/ written for another binding than the run's is refused by verify-binding
             summary_path = run1 / "plan/summary.json"
             summary = json.loads(summary_path.read_text())
             summary["cycle_binding"]["state_revision"] = "0" * 64
             summary_path.write_text(json.dumps(summary))
-            code, err = self._verify(verify_lines[0])
+            code, err = self._verify(verify_lines[1])
             self.assertEqual(code, 2)
             self.assertIn("another goal-cycle binding", err)
             # recommend recomputes findings with the run's own gates (stage 1 first, no discovery for AlphaMech)
@@ -4402,6 +4455,415 @@ class GoalCycleStatusTests(unittest.TestCase):
                       brief_after)
         self.assert_gated_findings_report_only(run(cycle_writer, "cyc", export=True)[0], "cyc", why)
 
+    def _cli(self, argv):
+        """Run fleet_ops.main in-process (so a mutated module is what runs); returns (exit code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = OPS.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _discovery_block_argv(self, block):
+        """(refresh argv, discovery verify-binding argv) of a discovery block's first two lines, without python3 and
+        the script path (#136)."""
+        lines = block.splitlines()
+        self.assertTrue(lines[0].endswith(" &&"), block)
+        return shlex.split(lines[0][:-len(" &&")])[2:], shlex.split(self._verify_command(lines[1]))[2:]
+
+    def test_discovery_needs_cycle_evidence_at_most_30_minutes_old(self):
+        """#136: add_records discovery needs the row's oldest observation (its observed_at, latest tick and closure
+        obligation observations) at most 30 min old when read; the Mech's other work keeps the 6 h bound."""
+        issues = cycle_issues(("AlphaMech", "BetaMech", "DeltaMech"))
+        payload = cycle_payload(idle=("AlphaMech", "BetaMech"), absent=("DeltaMech",))
+
+        def gates(beta=None, alpha_age=timedelta(minutes=5), delta_age=timedelta(minutes=5), **cfg_extra):
+            cfg = cycle_config(**cfg_extra)
+            rows = [cycle_row("AlphaMech", "open_issue_triage", age=alpha_age), beta or cycle_row("BetaMech"),
+                    cycle_row("DeltaMech", age=delta_age)]
+            state = self._activate(cfg, cycle_export(rows), payload, issues)
+            self.assertTrue(state["valid"], state["error"])
+            return cfg, OPS.analyze(payload, {}, issues, cfg)
+
+        # 29 minutes: discovery, owned by the discovery claw and marked as discovery work for dispatch. The row's
+        # event times (a closure verified 1 h ago, a stage-1 budget that ended a day ago) are not observations.
+        cfg, findings = gates(cycle_row("BetaMech", age=timedelta(minutes=29)))
+        beta = cfg["_cycle"]["mechs"]["BetaMech"]
+        self.assertEqual((beta["discovery"], beta["routing"]), (True, "discovery allowed"))
+        self.assertEqual(beta["discovery_evidence_at"], cycle_stamp(CYCLE_NOW - timedelta(minutes=29)))
+        self.assertEqual(cfg["_cycle"]["discovery_max_age_minutes"], 30)
+        self.assertEqual(OPS.mech_lane_label("BetaMech", cfg, issues=issues), "discover")
+        idle = self._finding(findings, "BetaMech: no session is working")
+        self.assertEqual(idle["owner"], {"kind": "claw", "key": "disc"})
+        self.assertIn("Run bounded source discovery", idle["action"])
+        self.assertIs(idle["evidence"]["cycle_discovery"], True)
+        ready = self._finding(findings, "DeltaMech: no active session (ready for discovery)")
+        self.assertEqual((ready["evidence"]["cycle_discovery"], ready["evidence"]["stage_key"]), (True, "add_records"))
+        self.assertEqual(OPS.cycle_discovery_mechs(findings), {"disc": ["BetaMech", "DeltaMech"]})
+        self.assertFalse(any("discovery bound" in f["title"] for f in findings))
+        # 31 minutes: discovery paused; the Mech is not blocked and keeps its other (stewardship) work
+        stamp = cycle_stamp(CYCLE_NOW - timedelta(minutes=31))
+        cfg, findings = gates(cycle_row("BetaMech", age=timedelta(minutes=31)))
+        beta = cfg["_cycle"]["mechs"]["BetaMech"]
+        self.assertEqual((beta["discovery"], beta["discovery_eligible"], beta["blocked"], beta["new_work"]),
+                         (False, True, False, True))
+        self.assertEqual(beta["routing"], "add_records paused; cycle evidence older than the 30-min discovery bound")
+        # The pause never moves the lane (test_a_discovery_pause_never_moves_the_mechs_other_work); the idle finding
+        # leaves the discovery-only claw because it is no discovery work
+        self.assertEqual(OPS.mech_lane_label("BetaMech", cfg, issues=issues), "discover")
+        idle = self._finding(findings, "BetaMech: no session is working")
+        self.assertEqual(idle["owner"], {"kind": "claw", "key": "stew"})
+        self.assertNotIn("Run bounded source discovery", idle["action"])
+        self.assertIn(f"Its goal-cycle evidence (oldest observation {stamp}) was older than the add_records discovery "
+                      "bound when read", idle["action"])
+        self.assertNotIn("cycle_discovery", idle["evidence"])
+        warning = self._finding(findings, f"BetaMech: goal-cycle evidence older than the 30-min discovery bound (oldest "
+                                          f"observation {stamp}); discovery paused")
+        self.assertEqual(warning["owner"], {"kind": "user", "key": "cycle-status"})
+        self.assertEqual(OPS.cycle_discovery_mechs(findings), {"disc": ["DeltaMech"]})
+        # An absent Mech whose discovery is paused is not ready for discovery: it is listed as dormant
+        cfg, findings = gates(delta_age=timedelta(minutes=31))
+        self.assertNotIn("DeltaMech: no active session (ready for discovery)", [f["title"] for f in findings])
+        self.assertEqual(self._finding(findings, "1 fleet Mechs have no session on any observed host")["evidence"],
+                         {"mechs": ["DeltaMech"]})
+        self.assertEqual(OPS.cycle_discovery_mechs(findings), {"disc": ["BetaMech"]})
+        # Without roles, a catch-all claw's next goal for an add_records Mech is discovery work too
+        solo = {"solo": {"host": "laptop-a", "repo": "sample-claw", "mechs": ["*"], "brief_dir": "~/agent-work/x"}}
+        for age, tagged in ((29, True), (31, False)):
+            cfg, findings = gates(cycle_row("BetaMech", age=timedelta(minutes=age)), claws=solo)
+            idle = self._finding(findings, "BetaMech: no session is working")
+            self.assertEqual(idle["owner"], {"kind": "claw", "key": "solo"})
+            self.assertEqual(idle["evidence"].get("cycle_discovery", False), tagged)
+            self.assertEqual(idle["action"].startswith("Check the backlog and propose the next goal"), tagged)
+        # The oldest observation decides: a latest tick or a closure obligation's observation 31 minutes old pauses
+        # discovery of a row observed 5 minutes ago; a tick 29 minutes old does not
+        tick = {"phase": "waiting", "blocker": None, "observed_at": stamp}
+        cfg, _ = gates(cycle_row("BetaMech", tick=tick))
+        beta = cfg["_cycle"]["mechs"]["BetaMech"]
+        self.assertEqual((beta["discovery"], beta["discovery_evidence_at"]), (False, stamp))
+        cfg, _ = gates(cycle_row("BetaMech", tick=dict(tick, observed_at=cycle_stamp(CYCLE_NOW - timedelta(minutes=29)))))
+        self.assertTrue(cfg["_cycle"]["mechs"]["BetaMech"]["discovery"])
+        row = cycle_row("BetaMech")
+        durability = row["closure_obligations"]["local"][-1]
+        self.assertEqual((durability["step"], durability["status"]), ("session_durability", "verified"))
+        durability["observed_at"] = stamp
+        cfg, _ = gates(row)
+        self.assertEqual(cfg["_cycle"]["mechs"]["BetaMech"]["discovery_evidence_at"], stamp)
+        self.assertFalse(cfg["_cycle"]["mechs"]["BetaMech"]["discovery"])
+        # The bound is thresholds.cycle_status_discovery_max_age_minutes
+        bound = {"cycle_status_discovery_max_age_minutes": 10}
+        cfg, _ = gates(cycle_row("BetaMech", age=timedelta(minutes=11)), thresholds=bound)
+        self.assertEqual(cfg["_cycle"]["mechs"]["BetaMech"]["routing"],
+                         "add_records paused; cycle evidence older than the 10-min discovery bound")
+        cfg, _ = gates(cycle_row("BetaMech", age=timedelta(minutes=9)), thresholds=bound)
+        self.assertTrue(cfg["_cycle"]["mechs"]["BetaMech"]["discovery"])
+        # Work other than discovery keeps the 6 h bound: a stage-1 row 5 h 59 min old routes, 6 h 1 min is row_stale
+        cfg, findings = gates(alpha_age=timedelta(hours=5, minutes=59))
+        alpha = cfg["_cycle"]["mechs"]["AlphaMech"]
+        self.assertEqual((alpha["blocked"], alpha["new_work"], alpha["routing"]), (False, True, "open_issue_triage work only"))
+        self.assertEqual(self._finding(findings, "AlphaMech: no session is working")["owner"], {"kind": "claw", "key": "stew"})
+        cfg, findings = gates(alpha_age=timedelta(hours=6, minutes=1))
+        self.assertEqual(cfg["_cycle"]["mechs"]["AlphaMech"]["routing"], "blocked: row_stale")
+        self.assertNotIn("AlphaMech: no session is working", [f["title"] for f in findings])
+
+    def test_a_discovery_pause_never_moves_the_mechs_other_work(self):
+        """#136: evidence beyond the discovery bound, or no refresh command, pauses add_records discovery only. The Mech
+        stays in the discover lane, so its stale draft, stalled goal, watched path and issue backlog go to the same
+        claw with the same actions as with fresh evidence (here: hand-back and triage-only beside a discovery claw)."""
+        names = ("BetaMech", "EtaMech")
+        issues = cycle_issues(names)
+        stale_draft = cycle_pr(9, draft=True, updated_at="2026-10-01T00:00:00Z")
+        for name in names:
+            issues[name].update(open_issues=160, open_prs=1, prs=[stale_draft])
+        payload = cycle_payload(extra_sessions=[session("laptop-a", "mech", "BetaMech", "Goal stalled", target="T3/1"),
+                                                session("laptop-a", "mech", "EtaMech", "Goal paused", target="T4/1")])
+        resources = {"laptop-a": healthy_host(watched=[{"path": f"~/work/{m}/.temp", "exists": True, "gib": 150.0 + n}
+                                                       for n, m in enumerate(names)])}
+        thresholds = dict(json.loads((EXAMPLES / "fleet-ops.json").read_text())["thresholds"],
+                          discover_ignores_issue_backlog=True)
+
+        def claw_findings(age, refresh=CYCLE_REFRESH_EXAMPLE):
+            cfg = cycle_config(thresholds=thresholds, cycle_status_refresh_command=refresh)
+            self._activate(cfg, cycle_export([cycle_row(m, age=timedelta(minutes=age)) for m in names]), payload, issues)
+            findings = OPS.analyze(payload, resources, issues, cfg)
+            self.assertEqual([OPS.mech_lane_label(m, cfg, issues=issues) for m in names], ["discover", "discover"])
+            return cfg, sorted(({k: v for k, v in f.items() if k != "id"} for f in findings if f["owner"]["kind"] == "claw"),
+                               key=lambda f: (f["title"], f["owner"]["key"]))
+
+        cfg, fresh = claw_findings(29)
+        self.assertTrue(all(cfg["_cycle"]["mechs"][m]["discovery"] for m in names))
+        actions = " ".join(f["action"] for f in fresh)
+        self.assertEqual(len(fresh), 8)
+        self.assertEqual({f["owner"]["key"] for f in fresh}, {"stew"})
+        self.assertEqual(actions.count("this discover-lane Mech's only writer"), 6)
+        self.assertEqual(actions.count("Triage open issues only"), 2)
+        for age, refresh in ((31, CYCLE_REFRESH_EXAMPLE), (29, None)):
+            cfg, paused = claw_findings(age, refresh)
+            self.assertFalse(any(cfg["_cycle"]["mechs"][m]["discovery"] for m in names))
+            self.assertEqual(paused, fresh, (age, refresh))
+
+    def test_plain_binding_keeps_the_six_hour_bound_and_discovery_mode_needs_30_minutes(self):
+        """#136: verify-binding without --discovery ignores the discovery bound (the Mechs' other work keeps 6 h);
+        --discovery CLAW also needs CLAW's discovery Mechs' evidence within 30 min at that moment."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        rows = [cycle_row("AlphaMech", "open_issue_triage", now=now, age=timedelta(hours=5, minutes=30)),
+                cycle_row("BetaMech", now=now)]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = self._write_case(tmp, doc=cycle_export(rows, now=now))
+            run = tmp / "run"
+            self.assertEqual(self._observe(tmp, run), 0)
+            code, err = self._plan(tmp, run)
+            self.assertEqual(code, 0, err)
+            cfg = OPS.load_config(tmp / "fleet-ops.json")
+            setting = {"path": tmp / "export.json", "error": None}
+
+            def check(minutes, claw=None):
+                try:
+                    return OPS.verify_binding(run, cfg, setting, now=now + timedelta(minutes=minutes), discovery_claw=claw)
+                except OPS.PlanRefused as refused:
+                    return f"refused: {refused}"
+
+            self.assertTrue(check(24, "disc").startswith("binding ok (discovery, claw disc): state_revision"))
+            self.assertIn("goal-cycle evidence at most 30 min old for BetaMech", check(24, "disc"))
+            self.assertTrue(check(26, "disc").startswith(
+                "refused: add_records discovery needs goal-cycle evidence at most 30 min old, but it no longer holds for: "
+                f"BetaMech (oldest observation {cycle_stamp(now - timedelta(minutes=5))}, older than 30 min)"))
+            self.assertTrue(check(26).startswith("binding ok: state_revision"))
+            self.assertTrue(check(29).startswith("binding ok: state_revision"))
+            self.assertEqual(check(31), "refused: per-Mech goal-cycle gates changed since observe (row freshness against "
+                                        "the clock): AlphaMech. Re-run observe, then plan.")
+            self.assertTrue(check(0, "disc").startswith("binding ok (discovery"))
+            self.assertEqual(check(0, "stew"), "refused: claw 'stew' has no add_records discovery work in this run's "
+                                               "findings; this is not its discovery check")
+
+    def test_discovery_dispatch_refreshes_the_export_then_checks_it_then_dispatches(self):
+        """#136: a block that carries discovery is refresh-cycle-status && verify-binding --discovery && { ... }: the
+        refresh must rewrite the export, the refreshed export must keep the bound state_revision and the discovery
+        Mechs' evidence within 30 min; otherwise nothing is dispatched. Blocks without discovery are unaffected."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+
+        def export(age, stage="add_records"):
+            return cycle_export([cycle_row("AlphaMech", "open_issue_triage", now=now),
+                                 cycle_row("BetaMech", stage, now=now, age=age)], now=now)
+
+        fresh, aged, changed = export(timedelta(minutes=1)), export(timedelta(minutes=31)), export(
+            timedelta(minutes=1), stage="causal_graphs")
+        self.assertEqual(fresh["state_revision"], aged["state_revision"])
+        self.assertNotEqual(fresh["state_revision"], changed["state_revision"])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = self._write_case(tmp, doc=fresh,
+                                   cfg_extra={"cycle_status_refresh_command": cycle_refresh_argv("refreshed.json")})
+            source, exit_file, run = tmp / "refreshed.json", tmp / "refreshed.json.exit", tmp / "run"
+            self.assertEqual(self._observe(tmp, run), 0)
+            code, err = self._plan(tmp, run)
+            self.assertEqual(code, 0, err)
+            dispatch = (run / "plan/DISPATCH.md").read_text()
+            self.assertIn("Refresh command (no shell, run in the config's directory): \x60", dispatch)
+            self.assertEqual(json.loads((run / "plan/summary.json").read_text())["claws"]["disc"]["discovery_mechs"],
+                             ["BetaMech"])
+            blocks = self._blocks(dispatch)
+            disc = [b for b in blocks if "refresh-cycle-status" in b]
+            stew = [b for b in blocks if "refresh-cycle-status" not in b]
+            self.assertEqual((len(disc), len(stew)), (1, 1))
+            self.assertIn("/disc/", disc[0])
+            refresh_argv, verify_argv = self._discovery_block_argv(disc[0])
+            self.assertEqual(verify_argv[-2:], ["--discovery", "disc"])
+
+            def setup(refreshed, exit_code=None):
+                """The aged export (same state) on disk, and what the refresh stub will write (None: nothing)."""
+                (tmp / "export.json").write_text(json.dumps(aged))
+                if refreshed is None:
+                    if source.exists():
+                        source.unlink()
+                else:
+                    source.write_text(json.dumps(refreshed))
+                if exit_code is None:
+                    if exit_file.exists():
+                        exit_file.unlink()
+                else:
+                    exit_file.write_text(str(exit_code))
+
+            def steps(refreshed, exit_code=None):
+                """The block's refresh and discovery check, in-process: (refresh exit, its stderr, check exit, its
+                output), the check only after a successful refresh."""
+                setup(refreshed, exit_code)
+                code, _, err = self._cli(refresh_argv)
+                if code:
+                    return code, err, None, None
+                check, out, check_err = self._cli(verify_argv)
+                return code, err, check, out + check_err
+
+            def pasted(refreshed, exit_code=None):
+                setup(refreshed, exit_code)
+                return self._run_block(tmp, disc[0])
+
+            # The discovery check alone refuses the aged export, so a passing block shows the refresh ran first
+            setup(fresh)
+            self.assertEqual(self._cli(verify_argv)[0], 2)
+            self.assertEqual(steps(fresh)[0::2], (0, 0))
+            code, ran = pasted(fresh)
+            self.assertEqual(code, 0)
+            self.assertTrue(ran)
+            self.assertEqual(json.loads((tmp / "export.json").read_text()), fresh)
+            # The producer's exit 3 (an export written with warnings) is a successful refresh
+            self.assertEqual(steps(fresh, exit_code=3)[0::2], (0, 0))
+            # The refreshed export's evidence is still 31 minutes old: the check refuses, nothing is dispatched
+            refresh, _, check, out = steps(aged)
+            self.assertEqual((refresh, check), (0, 2))
+            self.assertIn("no longer holds for: BetaMech", out)
+            self.assertEqual(pasted(aged), (2, []))
+            # ... while a block without discovery keeps the 6 h bound and dispatches on that same export
+            code, ran = self._run_block(tmp, stew[0])
+            self.assertEqual(code, 0)
+            self.assertTrue(ran)
+            # The state changed: refused, re-run observe and plan
+            refresh, _, check, out = steps(changed)
+            self.assertEqual((refresh, check), (0, 2))
+            self.assertIn("goal-cycle state_revision changed", out)
+            self.assertIn("Re-run observe, then plan.", out)
+            self.assertEqual(pasted(changed), (2, []))
+            # A refresh that rewrites nothing, or exits 1, fails the block before its check
+            refresh, err, check, _ = steps(None)
+            self.assertEqual((refresh, check), (2, None))
+            self.assertIn("did not rewrite the export at the path fleet-ops reads (export.json)", err)
+            self.assertEqual(pasted(None), (2, []))
+            refresh, err, check, _ = steps(fresh, exit_code=1)
+            self.assertEqual((refresh, check), (2, None))
+            self.assertIn("the refresh command exited 1", err)
+            self.assertEqual(pasted(fresh, exit_code=1), (2, []))
+            # The refresh runs only the command observe bound: with a changed config it runs nothing
+            original = (tmp / "fleet-ops.json").read_text()
+            data = json.loads(original)
+            data["thresholds"]["pr_backlog_warn"] = 30
+            (tmp / "fleet-ops.json").write_text(json.dumps(data))
+            refresh, err, check, _ = steps(fresh)
+            self.assertEqual((refresh, check), (2, None))
+            self.assertIn("config_fingerprint", err)
+            self.assertEqual(json.loads((tmp / "export.json").read_text()), aged)
+            (tmp / "fleet-ops.json").write_text(original)
+            self.assertEqual(steps(fresh)[0::2], (0, 0))
+            # ... and nothing for a plan marked stale
+            (run / "plan" / OPS.PLAN_STALE_FILE).write_text("stale\n")
+            refresh, err, check, _ = steps(fresh)
+            self.assertEqual((refresh, check), (2, None))
+            self.assertIn("marks this run's plan stale", err)
+            self.assertEqual(json.loads((tmp / "export.json").read_text()), aged)
+
+    def test_without_a_refresh_command_no_discovery_is_routed_or_dispatched(self):
+        """#136: no usable cycle_status_refresh_command fails closed for discovery only: a finding asks for it, no
+        Mech gets discovery work and no block refreshes, while every other block is planned and dispatched."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        doc = cycle_export([cycle_row("AlphaMech", "open_issue_triage", now=now), cycle_row("BetaMech", now=now)], now=now)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = self._write_case(tmp, doc=doc, cfg_extra={"cycle_status_refresh_command": None})
+            run = tmp / "run"
+            self.assertEqual(self._observe(tmp, run), 0)
+            code, err = self._plan(tmp, run)
+            self.assertEqual(code, 0, err)
+            findings = json.loads((run / "findings.json").read_text())
+            missing = self._finding(findings, "cycle_status_refresh_command is not configured: no Mech gets add_records "
+                                              "discovery work")
+            self.assertEqual(missing["owner"], {"kind": "user", "key": "config"})
+            self.assertEqual(OPS.cycle_discovery_mechs(findings), {})
+            beta = self._finding(findings, "BetaMech: no session is working")
+            self.assertEqual(beta["owner"], {"kind": "claw", "key": "stew"})
+            self.assertIn("No valid cycle_status_refresh_command is configured", beta["action"])
+            view = json.loads((run / OPS.CYCLE_STATUS_RUN_FILE).read_text())
+            self.assertEqual(view["mechs"]["BetaMech"]["routing"], "add_records paused; no valid cycle_status_refresh_command")
+            self.assertIn("cycle_status_refresh_command: **not configured**, so no discovery", (run / "REPORT.md").read_text())
+            dispatch = (run / "plan/DISPATCH.md").read_text()
+            self.assertNotIn("refresh-cycle-status", dispatch)
+            self.assertNotIn("--discovery", dispatch)
+            blocks = self._blocks(dispatch)
+            self.assertEqual(len(blocks), 1)
+            code, ran = self._run_block(tmp, blocks[0])
+            self.assertEqual(code, 0)
+            self.assertTrue(ran)
+            code, _, err = self._cli(["--config", str(tmp / "fleet-ops.json"), "refresh-cycle-status", str(run),
+                                      "--cycle-status-json", str(tmp / "export.json")])
+            self.assertEqual(code, 2)
+            self.assertIn("no valid cycle_status_refresh_command is configured", err)
+        # A malformed value is no refresh command either
+        payload, issues = cycle_payload(idle=("BetaMech",)), cycle_issues(("BetaMech",))
+        for value in ("refresh the export", [], ["", "x"], [" "], ["refresh", "a\nb"], ["refresh", 1]):
+            cfg = cycle_config(cycle_status_refresh_command=value)
+            self._activate(cfg, cycle_export([cycle_row("BetaMech")]), payload, issues)
+            self.assertIsNone(OPS.cycle_refresh_command(cfg), value)
+            self.assertEqual(cfg["_cycle"]["mechs"]["BetaMech"]["routing"],
+                             "add_records paused; no valid cycle_status_refresh_command")
+            self.assertIn("cycle_status_refresh_command must be a non-empty list of non-empty strings without control "
+                          "characters", [f["title"] for f in OPS.cycle_config_findings(cfg, ["BetaMech"])])
+
+    def test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound(self):
+        """#136: plan checks the discovery bound too. A discovery claw's block is withheld when its Mechs' evidence is
+        older than 30 min at plan (same state, so the binding holds); the other blocks are planned as usual."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+
+        def export(age):
+            return cycle_export([cycle_row("AlphaMech", "open_issue_triage", now=now),
+                                 cycle_row("BetaMech", now=now, age=age)], now=now)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = self._write_case(tmp, doc=export(timedelta(minutes=25)))
+            run = tmp / "run"
+            self.assertEqual(self._observe(tmp, run), 0)
+            self.assertEqual(json.loads((run / OPS.CYCLE_STATUS_RUN_FILE).read_text())["mechs"]["BetaMech"]["routing"],
+                             "discovery allowed")
+            (tmp / "export.json").write_text(json.dumps(export(timedelta(minutes=35))))
+            code, err = self._plan(tmp, run)
+            self.assertEqual(code, 0, err)
+            dispatch = (run / "plan/DISPATCH.md").read_text()
+            self.assertIn("## disc (1 findings, host laptop-a)\n\n**Withheld: this claw's brief carries add_records "
+                          "discovery work (BetaMech), and at plan, add_records discovery no longer holds for: BetaMech "
+                          f"(oldest observation {cycle_stamp(now - timedelta(minutes=35))}, older than 30 min). No command is given for it: "
+                          "refresh the export, then re-run observe and plan.**", dispatch)
+            blocks = self._blocks(dispatch)
+            self.assertEqual(len(blocks), 1)
+            self.assertIn("/stew/", blocks[0])
+            self.assertNotIn("refresh-cycle-status", blocks[0])
+            summary = json.loads((run / "plan/summary.json").read_text())
+            self.assertTrue(summary["claws"]["disc"]["reason"].startswith("withheld: at plan"))
+            self.assertIn("- Waiting on target resolution or blocker clearance before dispatch: `disc` (withheld: at plan, "
+                          "add_records discovery no longer holds for: BetaMech", (run / "plan/DECISIONS.md").read_text())
+            code, ran = self._run_block(tmp, blocks[0])
+            self.assertEqual(code, 0)
+            self.assertTrue(ran)
+            # Fresh evidence again (a refresh, same state): the same run plans its discovery block
+            (tmp / "export.json").write_text(json.dumps(export(timedelta(minutes=1))))
+            self.assertEqual(self._plan(tmp, run)[0], 0)
+            self.assertEqual(len([b for b in self._blocks((run / "plan/DISPATCH.md").read_text())
+                                  if "refresh-cycle-status" in b]), 1)
+
+    def test_discovery_bound_and_refresh_command_config_findings(self):
+        """#136: the discovery bound must be a positive number no larger than the non-discovery bound (else the
+        smaller of 30 min and that bound applies), and the refresh command an argv list; warned only with an export."""
+        payload, issues = cycle_payload(idle=("BetaMech",)), cycle_issues(("BetaMech",))
+
+        def check(**extra):
+            cfg = cycle_config(**extra)
+            self._activate(cfg, cycle_export([cycle_row("BetaMech")]), payload, issues)
+            titles = [f["title"] for f in OPS.cycle_config_findings(cfg, ["BetaMech"])
+                      if f["title"].startswith(("thresholds.cycle_status_discovery", "cycle_status_refresh"))]
+            return OPS.cycle_status_discovery_max_age_minutes(cfg), titles
+
+        self.assertEqual(check(), (30, []))
+        self.assertEqual(check(thresholds={"cycle_status_discovery_max_age_minutes": 360}), (360, []))
+        positive = "thresholds.cycle_status_discovery_max_age_minutes must be a positive number"
+        for bad in (0, -5, "30", True, None):
+            self.assertEqual(check(thresholds={"cycle_status_discovery_max_age_minutes": bad}), (30, [positive]), bad)
+        self.assertEqual(check(thresholds={"cycle_status_discovery_max_age_minutes": 361}),
+                         (30, ["thresholds.cycle_status_discovery_max_age_minutes (361) exceeds the non-discovery bound "
+                               "thresholds.cycle_status_max_age_hours (360 min)"]))
+        self.assertEqual(check(thresholds={"cycle_status_max_age_hours": 0.25}),
+                         (15, ["thresholds.cycle_status_discovery_max_age_minutes (30) exceeds the non-discovery bound "
+                               "thresholds.cycle_status_max_age_hours (15 min)"]))
+        self.assertEqual(check(cycle_status_refresh_command=None),
+                         (30, ["cycle_status_refresh_command is not configured: no Mech gets add_records discovery work"]))
+        self.assertEqual(check(cycle_status_refresh_command=["example-refresh", ""]),
+                         (30, ["cycle_status_refresh_command must be a non-empty list of non-empty strings without "
+                               "control characters"]))
+        # Without an export none of this is checked (the no-export identity test runs the CLI with invalid values)
+        cfg = cycle_config(cycle_status_refresh_command=[], thresholds={"cycle_status_discovery_max_age_minutes": -1})
+        self.assertEqual(OPS.cycle_config_findings(cfg, ["BetaMech"]), [])
+
     def assert_gated_findings_report_only(self, findings, key, why):
         """Every finding the claw gets for a Mech under a gate that forbids new work is report, triage and close only,
         and names the gate: no resolve, fix, advance, repair, resume or request to the Mech's session."""
@@ -4439,7 +4901,7 @@ class GoalCycleStatusTests(unittest.TestCase):
                 "findings_sha256": hashlib.sha256((run / "findings.json").read_bytes()).hexdigest()})
             bound_view, bound_binding = view_path.read_bytes(), binding_path.read_bytes()
             self.assertEqual(self._plan(tmp, run)[0], 0)
-            line = (run / "plan/DISPATCH.md").read_text().split("```bash\n")[1].splitlines()[0]
+            line = self._guard_line((run / "plan/DISPATCH.md").read_text())
             self.assertEqual(self._verify(line)[0], 0)
             # Observe again into the same --out without the export: the earlier view and binding are gone
             self.assertEqual(self._observe(tmp, run, flag=False), 0)
@@ -4477,7 +4939,7 @@ class GoalCycleStatusTests(unittest.TestCase):
             # written in between is refused, since its findings are no longer the run's
             self.assertEqual(self._observe(tmp, run), 0)
             self.assertEqual(self._plan(tmp, run)[0], 0)
-            line = (run / "plan/DISPATCH.md").read_text().split("```bash\n")[1].splitlines()[0]
+            line = self._guard_line((run / "plan/DISPATCH.md").read_text())
             self.assertEqual(self._verify(line)[0], 0)
             issues = json.loads((tmp / "issues.json").read_text())
             issues["AlphaMech"]["open_issues"] = 150
@@ -4487,7 +4949,7 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("plan/ was written from other findings than the run's findings.json", err)
             self.assertEqual(self._plan(tmp, run)[0], 0)
-            line = (run / "plan/DISPATCH.md").read_text().split("```bash\n")[1].splitlines()[0]
+            line = self._guard_line((run / "plan/DISPATCH.md").read_text())
             self.assertEqual(self._verify(line)[0], 0)
             # An edited findings.json is refused
             (run / "findings.json").write_text("[]\n")
@@ -4514,7 +4976,7 @@ class GoalCycleStatusTests(unittest.TestCase):
             run = tmp / "run"
             self.assertEqual(self._observe(tmp, run), 0)
             self.assertEqual(self._plan(tmp, run)[0], 0)
-            line = (run / "plan/DISPATCH.md").read_text().split("```bash\n")[1].splitlines()[0]
+            line = self._guard_line((run / "plan/DISPATCH.md").read_text())
             # 700 levels: json.loads accepts it, but a recursive walk of it overflows the interpreter's stack
             fresh[1]["revision"]["parent_revision"] = "@deep@"
             raw = json.dumps(cycle_export(fresh, now=now)).replace('"@deep@"', "[" * 700 + "]" * 700)

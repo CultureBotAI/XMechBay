@@ -27,7 +27,10 @@ recommendations.json under <run>/recommendations/ without creating issues.
 
 `verify-binding RUN` is read-only: it exits 2 unless the run's plan is current (no plan/STALE marker) and the
 run's goal-cycle binding still matches the current export and config. DISPATCH.md of a bound run starts every
-command block with it.
+command block with it. A block that carries add_records discovery work first runs `refresh-cycle-status RUN`
+(the configured cycle_status_refresh_command, which must rewrite the export) and then `verify-binding RUN
+--discovery CLAW`, which also requires that claw's discovery Mechs' cycle evidence to be at most
+thresholds.cycle_status_discovery_max_age_minutes old (#136).
 
 Inputs: a private config (default .local/fleet-ops.json; see
 examples/fleet-ops.json), and optionally the canonical goal-cycle status export
@@ -86,6 +89,9 @@ DEFAULT_THRESHOLDS = {
     "pr_ci_cohort_ratio": 0.5,
     # Only read when a goal-cycle status export is active: an export or observation older than this fails closed.
     "cycle_status_max_age_hours": 6,
+    # Only read when a goal-cycle status export is active: add_records discovery needs every observation in the
+    # Mech's row at most this old when observe, plan and each discovery dispatch read it (#136).
+    "cycle_status_discovery_max_age_minutes": 30,
 }
 KNOWN_CLAW_ROLES = frozenset({
     "cycle_supervisor",
@@ -1375,6 +1381,18 @@ CYCLE_STATUS_SCHEMA_VERSION = 1
 CYCLE_STATUS_EXPORT_NAME = "cycle-status-export"
 CYCLE_STATUS_MAX_BYTES = 4 * 1024 * 1024
 CYCLE_STATUS_DEFAULT_MAX_AGE_HOURS = 6
+# add_records discovery only (#136): the default bound on the age of a row's oldest observation, and how the
+# configured refresh command (cycle_status_refresh_command, an argv list run without a shell) is judged. The
+# producer exits 0 (ok), 2 (partial) or 3 (warnings) after writing an export and 1 when it wrote nothing; a refresh
+# must also have rewritten the export file since it started (CYCLE_REFRESH_MTIME_SLACK_NS for coarse file clocks).
+CYCLE_STATUS_DEFAULT_DISCOVERY_MAX_AGE_MINUTES = 30
+CYCLE_REFRESH_OK_EXIT_CODES = (0, 2, 3)
+CYCLE_REFRESH_TIMEOUT_SECONDS = 300
+CYCLE_REFRESH_MTIME_SLACK_NS = 2_000_000_000
+CYCLE_REFRESH_ARG_RE = re.compile(r"[\x00-\x1f\x7f]")
+# Gate keys derived from the clock, the latest refresh and the discovery bound: plain plan and verify-binding
+# compare gates without them, so non-discovery work keeps the cycle_status_max_age_hours bound (#136).
+CYCLE_DISCOVERY_FRESHNESS_KEYS = frozenset({"discovery", "routing", "discovery_evidence_at", "discovery_evidence_fresh"})
 CYCLE_STATUS_FUTURE_TOLERANCE_SECONDS = 60
 CYCLE_STATUS_RUN_FILE = "cycle_status.json"
 # Written by observe last, only with an active export: binds findings.json to the run's cycle_status.json (#133).
@@ -1537,8 +1555,9 @@ def _cycle_list_has_invalid(raw) -> bool:
 
 def cycle_config_findings(config: dict, known_mechs) -> list:
     """Findings about the goal-cycle config keys, raised only while an export is active (without one these keys change
-    nothing): malformed `cycle_excluded_mechs` or `cycle_gated_mechs`, a bad max-age threshold, and listed names
-    that match no observed or configured Mech (case-insensitively)."""
+    nothing): malformed `cycle_excluded_mechs` or `cycle_gated_mechs`, a bad max-age threshold, a discovery bound that
+    is not positive or exceeds the non-discovery bound, a missing or malformed `cycle_status_refresh_command` (#136),
+    and listed names that match no observed or configured Mech (case-insensitively)."""
     if not isinstance(config.get("_cycle"), dict):
         return []
     out = []
@@ -1572,6 +1591,36 @@ def cycle_config_findings(config: dict, known_mechs) -> list:
         out.append(finding("warning", "observation", "thresholds.cycle_status_max_age_hours must be a positive number",
                            f"Set it to a positive number of hours; until then {CYCLE_STATUS_DEFAULT_MAX_AGE_HOURS} h applies.",
                            owner("user", "config")))
+    # #136: the discovery bound is positive and never looser than the bound for all other work.
+    discovery_age = config["thresholds"].get("cycle_status_discovery_max_age_minutes")
+    other_minutes = cycle_status_max_age_hours(config) * 60
+    applies = f"until then {cycle_status_discovery_max_age_minutes(config):g} min applies to add_records discovery."
+    if not _cycle_positive_number(discovery_age):
+        out.append(finding("warning", "observation",
+                           "thresholds.cycle_status_discovery_max_age_minutes must be a positive number",
+                           f"Set it to a positive number of minutes, at most the non-discovery bound ({other_minutes:g} min); "
+                           + applies, owner("user", "config")))
+    elif discovery_age > other_minutes:
+        out.append(finding("warning", "observation",
+                           f"thresholds.cycle_status_discovery_max_age_minutes ({discovery_age:g}) exceeds the non-discovery "
+                           f"bound thresholds.cycle_status_max_age_hours ({other_minutes:g} min)",
+                           f"Set it to at most {other_minutes:g} min; " + applies, owner("user", "config")))
+    # #136: discovery dispatch refreshes the export first, so without a usable refresh command no discovery is routed.
+    if config.get("cycle_status_refresh_command") is None:
+        out.append(finding("warning", "observation",
+                           "cycle_status_refresh_command is not configured: no Mech gets add_records discovery work",
+                           "Set cycle_status_refresh_command to the argv (a list of strings, run without a shell in the "
+                           "config's directory) that regenerates the export at the path fleet-ops reads (cycle_status_json, "
+                           "or the --cycle-status-json path given to plan), then re-run observe and plan. Every discovery "
+                           "dispatch runs it first; until it is set, all other work is routed and dispatched as usual.",
+                           owner("user", "config")))
+    elif cycle_refresh_command(config) is None:
+        out.append(finding("warning", "observation",
+                           "cycle_status_refresh_command must be a non-empty list of non-empty strings without control "
+                           "characters",
+                           "Write it as an argv list (no shell; the first item is the program), then re-run observe and plan; "
+                           "until then no Mech gets add_records discovery work, and all other work is unaffected.",
+                           owner("user", "config")))
     known = {m.strip().casefold() for m in known_mechs if isinstance(m, str) and m.strip()}
     known |= {m.casefold() for m in configured_mech_names(config)}
     for key, names, effect in (
@@ -1589,6 +1638,33 @@ def cycle_status_max_age_hours(config: dict) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not raw > 0 or raw == float("inf"):
         return CYCLE_STATUS_DEFAULT_MAX_AGE_HOURS
     return raw
+
+
+def _cycle_positive_number(value) -> bool:
+    return (not isinstance(value, bool) and isinstance(value, (int, float)) and value > 0
+            and value != float("inf"))
+
+
+def cycle_status_discovery_max_age_minutes(config: dict) -> float:
+    """The add_records discovery bound in minutes (#136): thresholds.cycle_status_discovery_max_age_minutes when it is a
+    positive number no larger than the non-discovery bound, else the smaller of the default (30) and that bound."""
+    other = cycle_status_max_age_hours(config) * 60
+    raw = (config.get("thresholds") or {}).get("cycle_status_discovery_max_age_minutes")
+    if not _cycle_positive_number(raw) or raw > other:
+        return min(CYCLE_STATUS_DEFAULT_DISCOVERY_MAX_AGE_MINUTES, other)
+    return raw
+
+
+def cycle_refresh_command(config: dict) -> list | None:
+    """The configured cycle_status_refresh_command (#136) as an argv list, or None when it is absent or unusable: it
+    must be a non-empty list of non-empty strings without control characters, the first not blank. It is run without
+    a shell, with the config's directory as its working directory."""
+    raw = config.get("cycle_status_refresh_command")
+    if not isinstance(raw, list) or not raw or not isinstance(raw[0], str) or not raw[0].strip():
+        return None
+    if any(not isinstance(arg, str) or not arg or CYCLE_REFRESH_ARG_RE.search(arg) for arg in raw):
+        return None
+    return list(raw)
 
 
 def config_fingerprint(config: dict) -> str:
@@ -2001,27 +2077,60 @@ def cycle_status_freshness(doc: dict, problems: list, now: datetime, max_age_hou
     return out
 
 
+def cycle_row_evidence_at(row: dict) -> str:
+    """The oldest observation time in a validated ok row (#136): its own observed_at (the supervisor's last observation
+    of the repository, the ledger's last_observed_at), its latest tick's observed_at (status.json, which the producer
+    may report older than the row in the middle of a sweep) and each closure obligation's observed_at (a session
+    durability observation). These are the keys state_revision leaves out: the times that age while the reported state
+    stays the same. exported_at is not one of them (every export rewrites it without a new observation), nor are the
+    event times evidence_at, frozen_at, started_at and ended_at, which say when something happened, not when it was
+    last seen."""
+    stamps = [row["observed_at"]]
+    tick = row["status"]["latest_tick"]
+    if tick is not None:
+        stamps.append(tick["observed_at"])
+    closure = row["closure_obligations"]
+    stamps += [item["observed_at"] for side in ("remote", "local") for item in closure[side]
+               if item["observed_at"] is not None]
+    return min(stamps, key=datetime.fromisoformat)
+
+
+def cycle_discovery_evidence(doc: dict, problems: list, now: datetime, max_age_minutes: float) -> list:
+    """Per row, for add_records discovery (#136): None for a row that is not ok or has a problem, else {"at": its oldest
+    observation (`cycle_row_evidence_at`), "fresh": that observation is at most max_age_minutes old at `now`}."""
+    out = []
+    for index, row in enumerate(doc["repositories"]):
+        if problems[index] is not None or row["state"] != "ok":
+            out.append(None)
+            continue
+        at = cycle_row_evidence_at(row)
+        out.append({"at": at, "fresh": (now - datetime.fromisoformat(at)).total_seconds() <= max_age_minutes * 60})
+    return out
+
+
 def read_cycle_status(setting: dict, config: dict, now: datetime | None = None) -> dict:
     """Read, validate and age-check the export once. Never raises for its content: an untrustworthy export comes
     back with valid False and a closed error code (every gated Mech is then blocked); a usable one carries
-    `row_problems`, one entry per row, each None or the problem that blocks that row's Mech."""
+    `row_problems`, one entry per row, each None or the problem that blocks that row's Mech, and `row_evidence`,
+    each row's oldest observation and whether it is fresh enough for add_records discovery at `read_at` (#136)."""
     path = setting.get("path")
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     state = {"source": Path(path).name if path else None, "valid": False, "error": None, "document": None,
-             "row_problems": None}
+             "row_problems": None, "row_evidence": None, "read_at": now.isoformat()}
     try:
         if setting.get("error"):
             raise CycleStatusError(*setting["error"])
         doc = parse_cycle_status_json(_read_cycle_status_bytes(path))
         problems = validate_cycle_status(doc)
-        problems = cycle_status_freshness(doc, problems, (now or datetime.now(timezone.utc)).astimezone(timezone.utc),
-                                          cycle_status_max_age_hours(config))
+        problems = cycle_status_freshness(doc, problems, now, cycle_status_max_age_hours(config))
+        evidence = cycle_discovery_evidence(doc, problems, now, cycle_status_discovery_max_age_minutes(config))
     except CycleStatusError as error:
         state["error"] = {"code": error.code, "detail": error.detail}
         return state
     except RecursionError:  # unreachable after the depth bound; kept so content can never raise (#137)
         state["error"] = {"code": "schema_violation", "detail": "JSON nested too deeply to validate"}
         return state
-    state.update(valid=True, document=doc, row_problems=problems)
+    state.update(valid=True, document=doc, row_problems=problems, row_evidence=evidence)
     return state
 
 
@@ -2057,10 +2166,11 @@ def _cycle_obligation_label(item: dict) -> str:
 
 def _cycle_gate(mech: str, entries: list, view: dict, doc: dict | None, unsupervised: set, issues: dict,
                 config: dict) -> dict:
-    """One Mech's gate. `entries` are its export rows as (row, problem) pairs, the problem being None or the row's own
-    schema, stale or future problem (which blocks only this Mech)."""
+    """One Mech's gate. `entries` are its export rows as (row, problem, evidence) triples, the problem being None or the
+    row's own schema, stale or future problem (which blocks only this Mech), and the evidence None or the row's oldest
+    observation with its add_records discovery freshness (`cycle_discovery_evidence`)."""
     key = mech.casefold()
-    rows = [row for row, _ in entries]
+    rows = [entry[0] for entry in entries]
     gate = {"mech": mech, "repository_key": rows[0]["repository_key"] if rows else None, "export_rows": len(rows),
             "gated": True, "blocked": False, "reason": None, "detail": None, "row_state": None, "stage_key": None,
             "stage": None, "cycle": None, "status": None, "blocker_code": None, "latest_tick": None,
@@ -2068,8 +2178,9 @@ def _cycle_gate(mech: str, entries: list, view: dict, doc: dict | None, unsuperv
             "awaiting_goal": None, "mandatory": None, "applicability": None, "open_pr_limit": None,
             "open_non_draft": None, "pr_limit_reached": None, "closure_goal": None, "held_obligations": [],
             "current_goal_pending": 0, "closure_hold": False, "stage1": None, "stage1_evidence": None,
-            "new_work": False, "discovery": False, "routing": ""}
-    row, problem = entries[0] if len(entries) == 1 else (None, None)
+            "new_work": False, "discovery_eligible": False, "discovery_evidence_at": None,
+            "discovery_evidence_fresh": None, "discovery": False, "routing": ""}
+    row, problem, evidence = entries[0] if len(entries) == 1 else (None, None, None)
     readable = row is not None and (problem or {}).get("code") != "schema_violation"
     if readable:
         gate["row_state"] = row["state"]
@@ -2100,6 +2211,8 @@ def _cycle_gate(mech: str, entries: list, view: dict, doc: dict | None, unsuperv
                     current_goal_pending=len(open_items) - len(held),
                     held_obligations=[{k: item[k] for k in ("side", "step", "status", "reason")} for item in held],
                     stage1=stage1,
+                    discovery_evidence_at=(evidence or {}).get("at"),
+                    discovery_evidence_fresh=(evidence or {}).get("fresh"),
                     stage1_evidence=(None if row["stage_key"] in (None, "open_issue_triage") else
                                      stage1["budget"] in CS_STAGE1_BUDGET_OK
                                      and stage1["issues"] not in CS_STAGE1_INVENTORY_INCOMPLETE
@@ -2156,6 +2269,12 @@ def _cycle_gate(mech: str, entries: list, view: dict, doc: dict | None, unsuperv
                 and reached is False)
     discovery = (new_work and gate["stage_key"] == "add_records" and gate["applicability"] == "enabled"
                  and stage1_ok)
+    # #136: add_records discovery also needs the row's oldest observation within the discovery bound when it is read,
+    # and a refresh command that every discovery dispatch runs first. Neither touches the Mech's other work (new_work).
+    eligible = discovery
+    fresh = gate["discovery_evidence_fresh"] is True
+    refresh_ok = cycle_refresh_command(config) is not None
+    discovery = eligible and fresh and refresh_ok
     if discovery:
         routing = "discovery allowed"
     else:
@@ -2174,8 +2293,13 @@ def _cycle_gate(mech: str, entries: list, view: dict, doc: dict | None, unsuperv
             parts.append("open-PR limit reached")
         elif reached is None:
             parts.append("open-PR limit unknown" if limit["value"] is None else "open non-draft PR count unobserved")
+        if eligible and not fresh:
+            parts.append(f"cycle evidence older than the {view['discovery_max_age_minutes']:g}-min discovery bound")
+        if eligible and not refresh_ok:
+            parts.append("no valid cycle_status_refresh_command")
         routing = "; ".join(parts)
-    gate.update(pr_limit_reached=reached, new_work=new_work, discovery=discovery, routing=routing)
+    gate.update(pr_limit_reached=reached, new_work=new_work, discovery_eligible=eligible, discovery=discovery,
+                routing=routing)
     return gate
 
 
@@ -2193,14 +2317,19 @@ def build_cycle_view(state: dict, config: dict, known_mechs, issues: dict | None
         "complete": doc["complete"] if doc else None, "export_warnings": warnings["total"] if warnings else None,
         "warning_codes": warnings["codes"] if warnings else None,
         "unrecognized_warnings": warnings["unrecognized"] if warnings else None,
-        "max_age_hours": cycle_status_max_age_hours(config), "excluded": sorted(cycle_excluded_set(config)),
+        "max_age_hours": cycle_status_max_age_hours(config),
+        "discovery_max_age_minutes": cycle_status_discovery_max_age_minutes(config), "read_at": state.get("read_at"),
+        "refresh_command_configured": cycle_refresh_command(config) is not None,
+        "excluded": sorted(cycle_excluded_set(config)),
         "gated_only": None if gated_only is None else sorted({m.casefold() for m in gated_only}),
         "mechs": {}, "unmatched_rows": [],
     }
     problems = state.get("row_problems") or []
+    evidence = state.get("row_evidence") or []
     entries = defaultdict(list)
     for index, row in enumerate((doc or {}).get("repositories", [])):
-        entries[row["repository_key"]].append((row, problems[index] if index < len(problems) else None))
+        entries[row["repository_key"]].append((row, problems[index] if index < len(problems) else None,
+                                               evidence[index] if index < len(evidence) else None))
     unsupervised = set((doc or {}).get("unsupervised_repository_keys") or ())
     names = ({m.strip() for m in known_mechs if isinstance(m, str) and m.strip()} | set(cycle_excluded_list(config))
              | set(gated_only or ()))
@@ -2251,15 +2380,25 @@ def cycle_blocks_writer(mech: object, config: dict) -> bool:
 
 
 def cycle_allows_discovery(mech: object, config: dict) -> bool:
+    """True when nothing in the goal cycle keeps the Mech from add_records discovery work now: no gate, or a gate with
+    `discovery` (its cycle state allows it, its evidence is within the discovery bound and a refresh command exists)."""
     gate = cycle_gate(mech, config)
     return gate is None or gate.get("discovery") is True
+
+
+def cycle_allows_discovery_lane(mech: object, config: dict) -> bool:
+    """True when the Mech's canonical cycle state allows the `discover` lane (`discovery_eligible`). The discovery
+    bound and the refresh command (#136) pause discovery work itself but never move the lane, so the Mech's other
+    findings (stale drafts, stalls, watched paths, the issue backlog) route exactly as with fresh evidence."""
+    gate = cycle_gate(mech, config)
+    return gate is None or gate.get("discovery_eligible", gate.get("discovery")) is True
 
 
 def cycle_capped_mode(mech: str, issues: dict | None, config: dict) -> str:
     """`mech_mode` capped by the goal cycle: backlog never puts a Mech in the `discover` lane while its canonical
     stage, closure obligations, supervisor hold or open-PR limit rule discovery out; it is `steward` instead."""
     mode = mech_mode(mech, (issues or {}).get(mech), config["thresholds"])
-    if mode == "discover" and not cycle_allows_discovery(mech, config):
+    if mode == "discover" and not cycle_allows_discovery_lane(mech, config):
         return "steward"
     return mode
 
@@ -2296,6 +2435,13 @@ def cycle_stage_action(gate: dict) -> str:
     if key == "add_records" and gate.get("stage1_evidence") is False:
         parts.append(f"Its stage-1 evidence is missing or invalid ({cycle_stage1_text(gate)}): start no add_records "
                      "discovery until the cycle supervisor verifies this cycle's stage-1 closure.")
+    if gate.get("discovery_eligible") and gate.get("discovery_evidence_fresh") is not True:
+        parts.append(f"Its goal-cycle evidence (oldest observation {gate.get('discovery_evidence_at')}) was older than the "
+                     "add_records discovery bound when read: start no add_records discovery until the export is refreshed "
+                     "and observe and plan re-run.")
+    if gate.get("discovery_eligible") and gate.get("discovery_evidence_fresh") is True and not gate.get("discovery"):
+        parts.append("No valid cycle_status_refresh_command is configured, so no dispatch can refresh the export first: "
+                     "start no add_records discovery.")
     if gate.get("closure_hold"):
         parts.append(f"Closure obligations hold the goal ({cycle_held_obligations_text(gate, open_goal=False)}): finish and verify "
                      "them, and start no new goal or PR until they are verified.")
@@ -2440,6 +2586,17 @@ def cycle_findings(config: dict, by_mech: dict, live: set | None = None, issues:
                                "Check the cycle supervisor's latest tick for this Mech; XMechBay starts no discovery, new "
                                "goal or PR here until a tick is recognized again.", owner("user", "cycle-status"),
                                mech=name, evidence=dict(evidence, latest_tick=tick)))
+        if gate.get("discovery_eligible") and gate.get("discovery_evidence_fresh") is not True:
+            bound = view.get("discovery_max_age_minutes")
+            out.append(finding("warning", "cycle",
+                               f"{name}: goal-cycle evidence older than the {bound:g}-min discovery bound (oldest "
+                               f"observation {gate.get('discovery_evidence_at')}); discovery paused",
+                               "Refresh the export (cycle_status_refresh_command) and check that the cycle supervisor still "
+                               "observes this Mech, then re-run observe and plan. Only add_records discovery needs evidence "
+                               "this fresh; the Mech's other work keeps the cycle_status_max_age_hours bound.",
+                               owner("user", "cycle-status"), mech=name,
+                               evidence=dict(evidence, evidence_at=gate.get("discovery_evidence_at"),
+                                             discovery_max_age_minutes=bound)))
         if gate.get("stage_key") == "add_records" and gate.get("stage1_evidence") is False:
             out.append(finding("warning", "cycle",
                                f"{name}: Stage-1 evidence missing or invalid ({cycle_stage1_text(gate)}); discovery blocked",
@@ -2484,6 +2641,13 @@ def render_cycle_section(view: dict) -> list:
                      f"exported {view.get('exported_at')}, oldest observation {view.get('observed_at')}, "
                      f"{'complete' if view.get('complete') else 'incomplete'}, {_md(_cycle_warning_text(view))}. "
                      "Plans are bound to this revision and fingerprint.")
+        lines += ["", f"add_records discovery needs a Mech's oldest observation (row, latest tick and closure-obligation "
+                      f"`observed_at`) at most {view.get('discovery_max_age_minutes'):g} min old when observe, plan and "
+                      f"each discovery dispatch read it (read at {view.get('read_at')}), and a refresh command "
+                      f"(cycle_status_refresh_command: "
+                      f"{'configured' if view.get('refresh_command_configured') else '**not configured**, so no discovery'}) "
+                      f"that every discovery dispatch runs first; all other work keeps the "
+                      f"{view.get('max_age_hours'):g} h bound."]
     else:
         error = view.get("error") or {}
         lines.append(f"**Canonical export `{_md(view.get('source'))}` is unusable ({_md(error.get('code'))}: "
@@ -2635,16 +2799,62 @@ def check_findings_binding(run_dir: Path, bound: dict | None) -> None:
                           f"from {CYCLE_BINDING_RUN_FILE}); re-run observe")
 
 
-def cycle_gates_changed(run_dir: Path, bound: dict, current: dict, config: dict) -> list:
-    """Mechs whose gate, rebuilt from the current export with the run's own sessions and backlog, differs from the bound
-    one. The state_revision ignores observation times, so this catches a row that has gone stale (or future) since
-    observe without any change to its reported state."""
+def rebuild_cycle_view(run_dir: Path, current: dict, config: dict) -> dict:
+    """The goal-cycle view rebuilt from the current export read (`read_cycle_status`, with its clock) and the run's own
+    sessions and backlog, as JSON (the form observe saved)."""
     run_dir = Path(run_dir)
     payload = json.loads((run_dir / "sessions.json").read_text())
     issues = json.loads((run_dir / "issues.json").read_text()) if (run_dir / "issues.json").exists() else {}
-    rebuilt = json.loads(json.dumps(build_cycle_view(current, config, known_mech_names(payload, issues), issues)))
+    return json.loads(json.dumps(build_cycle_view(current, config, known_mech_names(payload, issues), issues)))
+
+
+def _cycle_gate_core(gate):
+    """A gate without what the add_records discovery bound derives from the clock and the latest refresh (#136)."""
+    if not isinstance(gate, dict):
+        return gate
+    return {key: value for key, value in gate.items() if key not in CYCLE_DISCOVERY_FRESHNESS_KEYS}
+
+
+def cycle_gates_changed(bound: dict, rebuilt: dict) -> list:
+    """Mechs whose gate in the rebuilt view (`rebuild_cycle_view`) differs from the bound one, compared without the
+    add_records discovery freshness (`_cycle_gate_core`), so work other than discovery keeps the
+    cycle_status_max_age_hours bound (#136). The state_revision ignores observation times, so this catches a row that
+    has gone stale (or future) since observe without any change to its reported state."""
     before, after = bound.get("mechs") or {}, rebuilt["mechs"]
-    return sorted((name for name in set(before) | set(after) if before.get(name) != after.get(name)), key=str.casefold)
+    return sorted((name for name in set(before) | set(after)
+                   if _cycle_gate_core(before.get(name)) != _cycle_gate_core(after.get(name))), key=str.casefold)
+
+
+def cycle_discovery_mechs(findings: list) -> dict:
+    """{claw key: sorted Mech names} of the findings that carry add_records discovery work for a cycle-gated Mech
+    (evidence `cycle_discovery`, #136); their dispatch blocks refresh the export and check the discovery bound first."""
+    out = defaultdict(set)
+    for item in findings if isinstance(findings, list) else []:
+        if not isinstance(item, dict) or (item.get("evidence") or {}).get("cycle_discovery") is not True:
+            continue
+        who = item.get("owner") or {}
+        if who.get("kind") == "claw" and isinstance(who.get("key"), str) and isinstance(item.get("mech"), str):
+            out[who["key"]].add(item["mech"])
+    return {key: sorted(names, key=str.casefold) for key, names in out.items()}
+
+
+def cycle_discovery_problems(rebuilt: dict | None, mechs) -> list:
+    """The listed Mechs that no longer get add_records discovery in the view rebuilt from the current export and clock,
+    each with the reason (#136). With an unchanged binding (`cycle_gates_changed` empty) only the discovery bound can
+    differ: the Mech's oldest observation is now older than it."""
+    gates = {name.casefold(): gate for name, gate in ((rebuilt or {}).get("mechs") or {}).items()
+             if isinstance(name, str) and isinstance(gate, dict)}
+    bound = (rebuilt or {}).get("discovery_max_age_minutes")
+    out = []
+    for mech in mechs:
+        gate = gates.get(mech.casefold())
+        if gate is not None and gate.get("discovery") is True:
+            continue
+        if gate is not None and gate.get("discovery_evidence_fresh") is False:
+            out.append(f"{mech} (oldest observation {gate.get('discovery_evidence_at')}, older than {bound:g} min)")
+        else:
+            out.append(f"{mech} ({(gate or {}).get('routing') or 'not in the current goal-cycle view'})")
+    return out
 
 
 def verify_cycle_binding(run_dir: Path, config: dict, setting: dict | None, now: datetime | None = None) -> dict | None:
@@ -2654,11 +2864,18 @@ def verify_cycle_binding(run_dir: Path, config: dict, setting: dict | None, now:
     A run whose export was unusable at observe still plans while the current export is unusable with the same error
     code: observe's findings already block every gated Mech's cycle-dependent work, and the rest of the plan does not
     depend on the export. A usable binding must keep its state_revision and every per-Mech gate (row freshness is
-    re-checked against the clock)."""
+    re-checked against the clock; the add_records discovery bound is checked separately, #136)."""
+    return _verify_cycle_binding(run_dir, config, setting, now=now)[0]
+
+
+def _verify_cycle_binding(run_dir: Path, config: dict, setting: dict | None, now: datetime | None = None) -> tuple:
+    """`verify_cycle_binding` returning (bound view, view rebuilt from the current export and clock); the rebuilt view
+    is None unless the binding is usable now, and is what `cycle_discovery_problems` reads (#136)."""
+    rebuilt = None
     bound = read_run_cycle_view(run_dir)
     check_findings_binding(run_dir, bound)
     if bound is None and setting is None:
-        return None
+        return None, None
     if bound is None:
         raise PlanRefused("a goal-cycle status export is configured (cycle_status_json or --cycle-status-json), but this "
                           "run was observed without one; re-run observe with it.")
@@ -2679,7 +2896,8 @@ def verify_cycle_binding(run_dir: Path, config: dict, setting: dict | None, now:
         problems.append(f"goal-cycle state_revision changed ({str(bound.get('state_revision'))[:12]} at observe, "
                         f"{current['document']['state_revision'][:12]} now)")
     elif config_fingerprint(config) == bound.get("config_fingerprint"):
-        changed = cycle_gates_changed(run_dir, bound, current, config)
+        rebuilt = rebuild_cycle_view(run_dir, current, config)
+        changed = cycle_gates_changed(bound, rebuilt)
         if changed:
             problems.append("per-Mech goal-cycle gates changed since observe (row freshness against the clock): "
                             + ", ".join(changed[:10]) + (" ..." if len(changed) > 10 else ""))
@@ -2687,7 +2905,7 @@ def verify_cycle_binding(run_dir: Path, config: dict, setting: dict | None, now:
         problems.append("config_fingerprint changed (the fleet-ops config differs from the one observe used)")
     if problems:
         raise PlanRefused("; ".join(problems) + ". Re-run observe, then plan.")
-    return bound
+    return bound, rebuilt
 
 
 def mark_plan_stale(run_dir: Path, reason: str) -> None:
@@ -2700,15 +2918,23 @@ def mark_plan_stale(run_dir: Path, reason: str) -> None:
                            f"command in DISPATCH.md may be run.\nReason: {reason}\nRe-run observe, then plan.\n")
 
 
-def verify_binding(run_dir: Path, config: dict, setting: dict | None, now: datetime | None = None) -> str:
+def verify_binding(run_dir: Path, config: dict, setting: dict | None, now: datetime | None = None,
+                   discovery_claw: str | None = None) -> str:
     """Read-only check that DISPATCH.md runs before each command block: refuses (PlanRefused) when the run's plan is
-    marked stale, was written for another binding, or the run's goal-cycle binding no longer holds."""
+    marked stale, was written for another binding, or the run's goal-cycle binding no longer holds.
+
+    Discovery mode (`discovery_claw`, #136), run in a discovery block right after its refresh: the same checks, so the
+    refreshed export must keep the bound state_revision, and in addition every Mech of that claw's add_records
+    discovery findings must still get discovery from the export read now, that is with its oldest observation at
+    most thresholds.cycle_status_discovery_max_age_minutes old."""
     run_dir = Path(run_dir)
     if os.path.lexists(run_dir / "plan" / PLAN_STALE_FILE):
         raise PlanRefused(f"plan/{PLAN_STALE_FILE} marks this run's plan stale (a later plan was refused); re-run observe, "
                           "then plan")
-    bound = verify_cycle_binding(run_dir, config, setting, now=now)
+    bound, rebuilt = _verify_cycle_binding(run_dir, config, setting, now=now)
     summary_path = run_dir / "plan" / "summary.json"
+    if bound is None and discovery_claw is not None:
+        raise PlanRefused("discovery mode needs a run bound to a goal-cycle export; this run has no binding")
     if bound is None:
         if summary_path.is_file() and json.loads(summary_path.read_text()).get("cycle_binding"):
             raise PlanRefused("plan/ was written for a goal-cycle binding this run no longer has (observe re-ran without "
@@ -2723,10 +2949,91 @@ def verify_binding(run_dir: Path, config: dict, setting: dict | None, now: datet
     if planned.get("findings_sha256") != _sha256_bytes((run_dir / "findings.json").read_bytes()):
         raise PlanRefused("plan/ was written from other findings than the run's findings.json (observe re-ran); re-run plan")
     fingerprint = str(bound.get("config_fingerprint"))[:12]
+    if discovery_claw is not None:
+        return verify_discovery_binding(run_dir, bound, rebuilt, discovery_claw)
     if not bound.get("valid"):
         return (f"binding ok: export unusable at observe and now ({(bound.get('error') or {}).get('code')}), "
                 f"config_fingerprint {fingerprint}")
     return f"binding ok: state_revision {str(bound.get('state_revision'))[:12]}, config_fingerprint {fingerprint}"
+
+
+def verify_discovery_binding(run_dir: Path, bound: dict, rebuilt: dict | None, claw: str) -> str:
+    """The discovery half of `verify_binding` (#136), after the binding itself has been verified: the claw must have
+    add_records discovery work in the run's findings, and each of its discovery Mechs must still get discovery in the
+    view rebuilt from the export read now (its oldest observation within the discovery bound)."""
+    if not bound.get("valid") or rebuilt is None:
+        raise PlanRefused("discovery mode needs a usable goal-cycle binding; this run's export is unusable")
+    mechs = cycle_discovery_mechs(json.loads((Path(run_dir) / "findings.json").read_text())).get(claw)
+    if not mechs:
+        raise PlanRefused(f"claw {claw!r} has no add_records discovery work in this run's findings; this is not its "
+                          "discovery check")
+    stale = cycle_discovery_problems(rebuilt, mechs)
+    bound_minutes = rebuilt.get("discovery_max_age_minutes")
+    if stale:
+        raise PlanRefused(f"add_records discovery needs goal-cycle evidence at most {bound_minutes:g} min old, but it no "
+                          f"longer holds for: {', '.join(stale)}. Refresh the export (the block's refresh step), or check "
+                          "that the cycle supervisor still observes these Mechs; then re-run observe, then plan.")
+    return (f"binding ok (discovery, claw {claw}): state_revision {str(bound.get('state_revision'))[:12]}, "
+            f"config_fingerprint {str(bound.get('config_fingerprint'))[:12]}, goal-cycle evidence at most "
+            f"{bound_minutes:g} min old for {', '.join(mechs)}")
+
+
+def _cycle_file_signature(path: Path) -> tuple | None:
+    """(type, device, inode, size, mtime_ns) of the path itself (a symlink is not followed), or None when it is absent."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return stat.S_IFMT(info.st_mode), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def refresh_cycle_status(run_dir: Path, config: dict, setting: dict | None,
+                         timeout: float = CYCLE_REFRESH_TIMEOUT_SECONDS) -> str:
+    """The first step of a discovery dispatch block (#136): run cycle_status_refresh_command, so that the export
+    `verify-binding --discovery` reads next is regenerated, and refuse (PlanRefused) unless it did.
+
+    It runs nothing unless the run is bound to an export, its plan is not stale, and the config is the one observe
+    bound (config_fingerprint), so it runs exactly the command plan saw. The argv runs without a shell, in the config's
+    directory, with no input, for at most `timeout` seconds. It succeeds when the command exits 0, 2 or 3 (the
+    producer's codes for an export it wrote: ok, partial, with warnings) and the export path that fleet-ops reads
+    (cycle_status_json, or --cycle-status-json) now holds a regular file that was replaced or rewritten since the
+    command started. Whether that export may be trusted is verify-binding's question. Nothing in the run is written."""
+    run_dir = Path(run_dir)
+    if os.path.lexists(Path(run_dir, "plan", PLAN_STALE_FILE)):
+        raise PlanRefused(f"plan/{PLAN_STALE_FILE} marks this run's plan stale; re-run observe, then plan")
+    bound = read_run_cycle_view(run_dir)
+    if bound is None:
+        raise PlanRefused("this run has no goal-cycle binding, so it has no discovery dispatch to refresh for")
+    if bound.get("config_fingerprint") != config_fingerprint(config):
+        raise PlanRefused("the fleet-ops config differs from the one observe used (config_fingerprint), so its refresh "
+                          "command is not run; re-run observe, then plan")
+    argv = cycle_refresh_command(config)
+    if argv is None:
+        raise PlanRefused("no valid cycle_status_refresh_command is configured")
+    if setting is None or setting.get("error") or setting.get("path") is None:
+        raise PlanRefused("no usable export path is configured (cycle_status_json or --cycle-status-json)")
+    target = Path(setting["path"])
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    before = _cycle_file_signature(target)
+    started = time.time_ns()
+    try:
+        result = subprocess.run(argv, cwd=config["_dir"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PlanRefused(f"the refresh command did not finish within {timeout:g} s")
+    except OSError as error:
+        raise PlanRefused(f"the refresh command could not be started ({error.strerror or type(error).__name__})")
+    if result.returncode not in CYCLE_REFRESH_OK_EXIT_CODES:
+        tail = (result.stderr or "").strip()[-400:]
+        raise PlanRefused(f"the refresh command exited {result.returncode}" + (f": {tail}" if tail else ""))
+    after = _cycle_file_signature(target)
+    if after is None or not stat.S_ISREG(after[0]):
+        raise PlanRefused(f"after the refresh command, the export path ({target.name}) holds no regular file")
+    if after == before or after[4] < started - CYCLE_REFRESH_MTIME_SLACK_NS:
+        raise PlanRefused(f"the refresh command did not rewrite the export at the path fleet-ops reads ({target.name}); "
+                          "make it write there (cycle_status_json, or the --cycle-status-json path given to plan)")
+    return f"export refreshed: {target.name} (refresh command exit {result.returncode})"
 
 
 # --------------------------------------------------------------------------- rules
@@ -3185,6 +3492,10 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                     # new goal: only the current stage's work, never a discovery claw (the lane is already capped).
                     m_owner = mech_owner(mech, by_mech, config, live=live, issues=issues)
                     action = cycle_stage_action(gate)
+                else:
+                    # add_records discovery (or the next goal at that stage) for a gated Mech: its dispatch block
+                    # refreshes the export and re-checks the discovery bound first (#136).
+                    evidence["cycle_discovery"] = True
             out.append(finding("info", "activity", f"{mech}: no session is working", action, m_owner, None, mech, evidence))
     absent = [mech for mech in (payload.get("canonical_mechs") or []) if isinstance(mech, str) and mech and mech not in by_mech and not is_held_mech(mech, config)]
     observed_hosts = [h for h in (payload.get("hosts") or ()) if isinstance(h, dict)]
@@ -3230,13 +3541,21 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
             lane = mech_lane_label(mech, config, issues=issues)
             if lane == "discover":
                 primary = claw_for_mech(mech, by_mech, config, live, issues=issues)
+                # A gated Mech in the discover lane whose discovery is paused (#136: evidence beyond the discovery
+                # bound, or no refresh command) is not ready for discovery; it is listed as dormant instead.
                 if (primary and live is not None and primary in live
-                        and "discovery_supervisor" in claw_roles(config["claws"].get(primary))):
+                        and "discovery_supervisor" in claw_roles(config["claws"].get(primary))
+                        and cycle_allows_discovery(mech, config)):
                     m_owner = mech_owner(mech, by_mech, config, live=live, issues=issues, discovery=True)
+                    absent_evidence = {"mode": "discover", "states": {}}
+                    gate = cycle_gate(mech, config)
+                    if gate is not None and gate.get("discovery") is True:
+                        # A gated Mech's discovery: its dispatch block refreshes and re-checks the export first (#136).
+                        absent_evidence.update(stage_key=gate.get("stage_key"), cycle_discovery=True)
                     out.append(finding(
                         "info", "activity", f"{mech}: no active session (ready for discovery)",
                         "Run bounded source discovery and add_records up to the open-PR WIP cap, recording the discovery saturation ledger.",
-                        m_owner, None, mech, {"mode": "discover", "states": {}},
+                        m_owner, None, mech, absent_evidence,
                     ))
                     continue
         dormant.append(mech)
@@ -4024,6 +4343,12 @@ def render_decisions_md(decisions: list, claw_summary: dict) -> str:
     lines = ["# Decisions for the user", ""]
     if not decisions:
         lines.append("No user decisions required in this run.")
+        # #136: a discovery block withheld at plan (goal-cycle export only) is still reported when nothing else is.
+        withheld = [k for k, v in sorted((claw_summary or {}).items()) if str(v.get("reason", "")).startswith("withheld:")]
+        if withheld:
+            lines += ["", "## Prepared claw briefs (`DISPATCH.md`)", "",
+                      "- Waiting on target resolution or blocker clearance before dispatch: "
+                      + ", ".join(f"`{k}` ({claw_summary[k]['reason']})" for k in withheld) + "."]
         return "\n".join(lines) + "\n"
     lines += [
         "Recommended continuation order: (1) submit or clear pasted prompts that are not running, "
@@ -4084,7 +4409,7 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
     # (PlanRefused otherwise, and an earlier plan/ of the run is marked stale); an unbound run with no export
     # configured is unchanged.
     try:
-        bound = verify_cycle_binding(run_dir, config, cycle_setting)
+        bound, rebuilt = _verify_cycle_binding(run_dir, config, cycle_setting)
     except PlanRefused as refused:
         mark_plan_stale(run_dir, str(refused))
         raise PlanRefused(f"{refused} No dispatch commands were written.") from None
@@ -4116,7 +4441,9 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
                 "verify it accepted the goal and is working, then the rest. Each command is guarded by mac-term.sh: it refuses "
                 "unreadable screens and screens showing a prompt. Re-check the target's tty and screen first; window ids are transient.", ""]
     summary = {"run": run_id, "claws": {}, "user_decisions": 0, "maintenance": 0}
-    verify_line = None
+    verify_line = refresh_line = None
+    # #136: claws whose findings carry add_records discovery work for a cycle-gated Mech (none without an export)
+    discovery_by_claw = cycle_discovery_mechs(findings) if bound is not None else {}
     if bound is not None:
         if bound.get("valid"):
             dispatch.append(f"Bound to goal-cycle state_revision `{bound.get('state_revision')}` and config_fingerprint "
@@ -4132,12 +4459,24 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
         verify_line = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
         if config_path is not None:
             verify_line += f" --config {shlex.quote(str(Path(config_path).expanduser().resolve()))}"
-        verify_line += f" verify-binding {shlex.quote(str(run_dir))}"
+        flag = ""
         if (cycle_setting or {}).get("from_flag") and cycle_setting.get("path") is not None:
-            verify_line += f" --cycle-status-json {shlex.quote(str(Path(cycle_setting['path']).expanduser().resolve()))}"
+            flag = f" --cycle-status-json {shlex.quote(str(Path(cycle_setting['path']).expanduser().resolve()))}"
+        refresh_line = f"{verify_line} refresh-cycle-status {shlex.quote(str(run_dir))}{flag}"
+        verify_line += f" verify-binding {shlex.quote(str(run_dir))}{flag}"
         summary["cycle_binding"] = {"state_revision": bound.get("state_revision"),
                                     "config_fingerprint": bound.get("config_fingerprint"), "valid": bound.get("valid"),
                                     "findings_sha256": _sha256_bytes(findings_raw)}
+        if discovery_by_claw:
+            refresh_argv = cycle_refresh_command(config)
+            dispatch += [f"A block whose brief carries add_records discovery work for a goal-cycle-gated Mech is "
+                         f"`refresh-cycle-status ... && verify-binding ... --discovery CLAW && {{ ... }}` (#136): the refresh "
+                         f"step runs cycle_status_refresh_command and exits 2 unless it rewrote the export; the discovery "
+                         f"check then also needs the refreshed export's state_revision unchanged and those Mechs' oldest "
+                         f"observations at most {bound.get('discovery_max_age_minutes'):g} min old. A changed state "
+                         f"means: re-run observe, then plan.",
+                         "Refresh command (no shell, run in the config's directory): "
+                         + (f"`{shlex.join(refresh_argv)}`." if refresh_argv else "**none configured**."), ""]
     shared_brief_dirs = Counter(
         (c.get("host"), (c.get("brief_dir") or "~/agent-work/claw/fleet-ops").rstrip("/"))
         for c in config["claws"].values() if isinstance(c, dict) and c.get("host")
@@ -4183,6 +4522,22 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
         chosen, reason = choose_target(targets, claw, controller)
         brief_file, goal_file = (out / "briefs" / f"{key}.md").resolve(), (out / "goals" / f"{key}.txt").resolve()
         mt = (ROOT / ".agents/skills/mac-orchestration/scripts/mac-term.sh").resolve()
+        discovery_mechs = discovery_by_claw.get(key) or []
+        if discovery_mechs:
+            # #136: at plan too, every discovery Mech's oldest observation must be within the discovery bound (observe
+            # routes no discovery without a refresh command, and the config fingerprint keeps that command); otherwise
+            # the whole block, which carries that discovery work, is withheld and the other claws' blocks are unaffected.
+            stale = cycle_discovery_problems(rebuilt, discovery_mechs)
+            withheld = f"at plan, add_records discovery no longer holds for: {', '.join(stale)}" if stale else None
+            if withheld:
+                dispatch += [f"## {key} ({len(items)} findings, host {claw.get('host')})", "",
+                             f"**Withheld: this claw's brief carries add_records discovery work ({', '.join(discovery_mechs)}), "
+                             f"and {withheld}. No command is given for it: refresh the export, then re-run observe and "
+                             "plan.**", ""]
+                summary["claws"][key] = {"findings": len(items), "targets": len(targets),
+                                         "target_resolved": False, "reason": "withheld: " + withheld,
+                                         "discovery_mechs": discovery_mechs}
+                continue
         dispatch += [f"## {key} ({len(items)} findings, host {claw.get('host')})", "",
                      f"Live claw candidates: {json.dumps(targets)}",
                      ("Chosen target: " + json.dumps(chosen)) if chosen else f"**Not resolved: {reason}. Confirm the claw session before sending.**",
@@ -4200,12 +4555,19 @@ def plan(run_dir: Path, config: dict, cycle_setting: dict | None = None, config_
                          f"bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} screen {window} 40",
                          f"bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} paste {window} {shlex.quote(str(goal_file))}",
                          f"bash {shlex.quote(str(mt))} {mt_alias_str}-H {q_dest} screen {window} 40"]
-        if verify_line is not None:
+        if verify_line is not None and discovery_mechs:
+            # A discovery block (#136): refresh the export, then the discovery check, then the commands, as one command
+            # list; a failed refresh or check leaves the block's exit status 2 and runs nothing after it.
+            commands = ([f"{refresh_line} &&", f"{verify_line} --discovery {shlex.quote(str(key))} && {{"]
+                        + [f"  {line}" for line in commands] + ["}"])
+        elif verify_line is not None:
             # A bound block is one command list: nothing in it runs unless verify-binding exits 0, and a failed check
             # leaves the block's exit status 2 (#134).
             commands = [f"{verify_line} && {{"] + [f"  {line}" for line in commands] + ["}"]
         dispatch += commands + ["```", ""]
         summary["claws"][key] = {"findings": len(items), "targets": len(targets), "target_resolved": chosen is not None, "reason": reason}
+        if discovery_mechs:
+            summary["claws"][key]["discovery_mechs"] = discovery_mechs
     decisions = [f for f in findings if f["owner"]["kind"] == "user"]
     maintenance = [f for f in findings if f["owner"]["kind"] == "xmechbay"]
     write_private_file(out / "DECISIONS.md", render_decisions_md(decisions, summary["claws"]))
@@ -5137,6 +5499,15 @@ def main(argv=None) -> int:
     vb.add_argument("run_dir", type=Path)
     vb.add_argument("--cycle-status-json", type=Path,
                     help="the goal-cycle status export to verify the run's binding against; overrides config cycle_status_json")
+    vb.add_argument("--discovery", metavar="CLAW",
+                    help="discovery mode for CLAW's dispatch block (after refresh-cycle-status): also require each of its "
+                         "add_records discovery Mechs' goal-cycle evidence within the discovery bound now")
+    rf = sub.add_parser("refresh-cycle-status",
+                        help="run cycle_status_refresh_command for a bound run's discovery dispatch and exit 2 unless it "
+                             "rewrote the export (DISPATCH.md runs it first in each discovery block); writes nothing in the run")
+    rf.add_argument("run_dir", type=Path)
+    rf.add_argument("--cycle-status-json", type=Path,
+                    help="the export path the refresh must rewrite; overrides config cycle_status_json")
     rc = sub.add_parser("recommend", help="synthesize systemic conclusions, reconcile open issues and draft non-duplicate GitHub issues")
     rc.add_argument("run_dir", type=Path)
     rc_src = rc.add_mutually_exclusive_group()
@@ -5157,9 +5528,18 @@ def main(argv=None) -> int:
         return 0
     if args.command == "verify-binding":
         try:
-            message = verify_binding(args.run_dir, config, cycle_status_setting(args.cycle_status_json, config))
+            message = verify_binding(args.run_dir, config, cycle_status_setting(args.cycle_status_json, config),
+                                     discovery_claw=args.discovery)
         except PlanRefused as refused:
             print(f"binding check failed, do not dispatch: {refused}", file=sys.stderr)
+            return 2
+        print(message)
+        return 0
+    if args.command == "refresh-cycle-status":
+        try:
+            message = refresh_cycle_status(args.run_dir, config, cycle_status_setting(args.cycle_status_json, config))
+        except PlanRefused as refused:
+            print(f"refresh failed, do not dispatch discovery: {refused}", file=sys.stderr)
             return 2
         print(message)
         return 0

@@ -56,6 +56,9 @@ first; the backlog rows can be long.
 python3 $S observe --cycle-status-json path/to/cycle-status.json   # or set cycle_status_json in the config
 python3 $S plan .local/fleet-ops/runs/<run> --cycle-status-json path/to/cycle-status.json
 python3 $S verify-binding .local/fleet-ops/runs/<run> --cycle-status-json path/to/cycle-status.json
+# a dispatch block that carries add_records discovery runs these two first (see "Discovery freshness" below)
+python3 $S refresh-cycle-status .local/fleet-ops/runs/<run> --cycle-status-json path/to/cycle-status.json
+python3 $S verify-binding .local/fleet-ops/runs/<run> --cycle-status-json path/to/cycle-status.json --discovery <claw>
 ```
 
 The canonical goal-cycle owner (the culturebotai-claw supervisor) exports each
@@ -116,7 +119,7 @@ Mechs are gated. For each gated Mech:
 |---|---|
 | No row (or `unsupervised_repository_keys`), two rows for one key, a row `not_initialized`, `state_invalid`, `row_invalid`, `row_future` or `row_stale`, `status.phase` `unknown`, or no `stage_key` (stage 0 while the supervisor closes adopted work before stage 1, or a stage outside the pinned plan, such as a legacy cycle needing migration) | `cycle-blocked` lane with no writer, as for a held Mech: no discovery, next-goal, stall, failing-PR, backlog or triage finding; a `user:cycle-status` warning names the reason and what resolves it. Human blockers, usage limits, observation errors, closure-steward review, green drafts and merge decisions stay. |
 | Any `stage_key` but `add_records`; Stage 1 first: `open_issue_triage` gets only stage-1 work | Never the `discover` lane (a backlog-derived `discover` becomes `steward`). An idle Mech's finding names the canonical stage and rules out discovery and new record PRs. The cap never turns a triage-only issue backlog into resolve work: one that is triage-only in the `discover` lane (`discover_ignores_issue_backlog`) stays triage-only for the same claw. The Mech's other findings follow the `steward` lane, so without a hold or open-PR limit (rows below) the stewardship claw handles its stale drafts, stalls and watched paths as their writer. |
-| `add_records` | Discovery as before, but only with applicability `enabled`, valid stage-1 evidence, no closure or supervisor hold, a recognized latest tick, and the open-PR limit not reached. A legacy (ledger `schema_version` 1) row has applicability `unknown`, so it never gets discovery. |
+| `add_records` | Discovery as before, but only with applicability `enabled`, valid stage-1 evidence, no closure or supervisor hold, a recognized latest tick, the open-PR limit not reached, the row's oldest observation within the discovery bound (30 min by default), and a configured refresh command (see "Discovery freshness" below). A legacy (ledger `schema_version` 1) row has applicability `unknown`, so it never gets discovery. |
 | Stage-1 evidence at `add_records`: `stage1_budget_state` other than `consumed`, `unused` or `not_applicable_parent_version` (so `no_verified_closure` or `invalid`), or a stage-1 issue or PR inventory `invalid` or `pending_freshness` | No discovery, and a `user:cycle-status` warning: the cycle reached `add_records` without a verified, budgeted stage-1 closure. An `absent` inventory past stage 1 is accepted, since the producer reads only the current cycle's archive. |
 | A closure obligation of the predecessor's verified closure (`closure_obligations.goal` set, its stage 0..7, 0 being the closure of adopted work) still `pending` or `unknown`; or, before the first verified closure (`goal` null), a step that is `unknown` or `pending` with a reason (such as `durability_alert`) | Holds the goal: no discovery, new goal or new PR, while the current stage's own work continues. Failing-PR and stale-draft findings switch to report and close actions; only a failing PR that closes a held obligation may still be fixed, no draft is advanced, and no PR is split or opened. The issue backlog is triage-only, and a stalled or paused goal or a large watched path is reported only (no repair, resume, archive or input to the Mech's sessions). A hold from a verified predecessor closure also raises a `user:cycle-status` warning. Before the first verified closure the export lists the current goal's own steps as plain `pending`: they are that goal's work, reported as "current goal not yet closed" but not a hold, since otherwise the PR that closes the goal could never start. |
 | `status.held`, the supervisor's own hold (`held_phase`, `stop_requested` and the other `hold_reasons`) | As a closure hold, with an info finding naming `hold_reasons`. The Mech's failing-PR and stale-draft findings switch to report and close actions only: no fix, advance (undraft), split or new PR until the hold is resolved. Its issue backlog is triage-only (label, deduplicate, close obsolete issues; no resolution, record edit or PR), whichever claw owns it, and a stalled or paused goal or a large watched path is reported only. |
@@ -172,6 +175,74 @@ records the SHA-256 of `findings.json`, so a later observe invalidates it), when
 the plan is bound but the run no longer is, or when the binding check above
 fails. Briefs state the bound revision and each listed Mech's canonical stage
 key. `recommend` reuses the run's `cycle_status.json`.
+
+#### Discovery freshness and the refresh command
+
+`add_records` discovery has its own, tighter bound, checked whenever
+fleet-ops reads the export: at observe, at plan and in each discovery
+dispatch. It is `thresholds.cycle_status_discovery_max_age_minutes` (default
+30), and it applies to a row's **oldest observation**:
+
+- the row's `observed_at`, the supervisor's last observation of the
+  repository (the ledger's `last_observed_at`);
+- `status.latest_tick.observed_at`, which the producer may report older than
+  the row in the middle of a sweep;
+- each closure obligation's `observed_at` (a session-durability observation).
+
+These are exactly the keys `state_revision` leaves out: the times that age
+while the state stays the same. `exported_at` is not used, because every
+export rewrites it without observing anything. Event times (`evidence_at`,
+`frozen_at`, `started_at`, `ended_at`) are not used either: they record when
+something happened, not when it was last seen.
+
+A Mech whose evidence is older keeps its stage and all its other work, which
+stay under `cycle_status_max_age_hours`; only discovery pauses. Its routing
+says "cycle evidence older than the N-min discovery bound", a
+`user:cycle-status` warning names its oldest observation, and its idle action
+rules out discovery until the export is refreshed and observe and plan re-run.
+
+`cycle_status_refresh_command` is the argv that regenerates the export at
+the path fleet-ops reads (`cycle_status_json`, or the `--cycle-status-json`
+path given to plan). For example, the producer with `--output`:
+`["kg-microbe-workflows", "cycle-status-export", "--runtime",
+"path/to/runtime", "--output", "cycle-status.json"]`. It is a list of
+strings, run without a shell, in the config file's directory, with no input,
+for at most 300 s. Without a usable one, no Mech gets discovery (routing "no
+valid cycle_status_refresh_command") and a `user:config` warning asks for
+it; every other finding and block is unchanged.
+
+Findings that carry discovery work for a gated Mech have `cycle_discovery` in
+their evidence: an idle Mech's discovery (or its next goal at `add_records`)
+and an absent Mech ready for discovery. The dispatch block of a claw with such
+a finding is:
+
+```bash
+python3 .../fleet_ops.py --config CONFIG refresh-cycle-status RUN &&
+python3 .../fleet_ops.py --config CONFIG verify-binding RUN --discovery CLAW && {
+  ...dispatch commands...
+}
+```
+
+- **`refresh-cycle-status`** runs nothing unless the run is bound, its plan
+  is not stale, and the config is the one observe bound, so it runs exactly
+  the command plan saw. It exits 2 unless the command exits 0, 2 or 3 (the
+  producer's codes for an export it wrote: ok, partial, with warnings) and the
+  export path then holds a regular file replaced or rewritten since the command
+  started. It writes nothing in the run.
+- **`verify-binding --discovery CLAW`** makes every check of the plain
+  verify-binding. The refreshed export must therefore keep the bound
+  `state_revision`: an unchanged state keeps it, since `observed_at` is
+  excluded, and a changed state means re-run observe, then plan. In addition,
+  each of CLAW's discovery Mechs must still get discovery from the export read
+  at that moment. It refuses a claw that has no discovery work.
+- **Plain verify-binding and plan** compare gates without the discovery
+  bound, so blocks without discovery keep the 6 h bound.
+- **Plan** still checks the bound. If a claw's discovery Mechs' evidence is
+  older at plan, that claw gets no command block, only a **Withheld** note
+  (refresh the export, then re-run observe and plan); the other blocks are
+  planned as usual.
+- A claw's block is refreshed, checked or withheld as a whole, including any
+  findings in it that are not discovery.
 
 `cycle_excluded_mechs` keeps named Mechs, such as a pinned specialist outside
 the goal cycle, out of gating: they route as without an export, also when the
@@ -334,7 +405,9 @@ commands. It sends nothing. A run observed with a goal-cycle status export is
 planned only while its binding still holds (section 1); otherwise plan exits 2,
 writes no new plan and marks an earlier one `plan/STALE`. Each command block
 of such a run starts with a read-only `verify-binding` line: run it first and
-continue only if it exits 0.
+continue only if it exits 0. A block that carries `add_records` discovery
+starts with `refresh-cycle-status` and then `verify-binding --discovery CLAW`
+(section 1).
 
 ## 3b. Interpret, recommend, and draft systemic issues (read-only)
 
@@ -413,7 +486,10 @@ explicit yes/no approval in the current conversation.
    In a run bound to a goal-cycle export, every block's first line is the
    read-only `verify-binding` check: run it immediately before the rest of
    that block and continue only if it exits 0. Exit 2 means the plan is stale
-   or its binding moved; re-run observe, then plan.
+   or its binding moved; re-run observe, then plan. A block that carries
+   `add_records` discovery first runs `refresh-cycle-status` (it regenerates
+   the export) and checks with `verify-binding --discovery CLAW`; paste the
+   block whole, so a failed step stops it.
 3. **Canary one claw**: copy its brief to the claw's host, read the screen,
    paste the goal with `mac-term.sh paste` (Terminal) or `tmux-paste` (tmux),
    read the screen again, and confirm the claw started on the brief.
@@ -494,9 +570,18 @@ ignored `.local/fleet-ops.json` (or set `XMECHBAY_FLEET_OPS_CONFIG`):
   gates every Mech (with a warning); empty or non-string entries are flagged
   and skipped; a name that matches no observed or configured Mech is flagged,
   because that Mech is then not gated.
+- `cycle_status_refresh_command`: optional argv list (no shell; run in this
+  file's directory) that regenerates the export at the path fleet-ops reads.
+  Every dispatch block that carries `add_records` discovery runs it first
+  (section 1). With an active export, `null` or absent means that no Mech gets
+  discovery work, with a warning. So does any value that is not a non-empty
+  list of non-empty strings without control characters.
 - The goal-cycle keys (`cycle_excluded_mechs`, `cycle_gated_mechs`,
-  `thresholds.cycle_status_max_age_hours`) are validated, and their warnings
-  raised, only while an export is active.
+  `cycle_status_refresh_command`, `thresholds.cycle_status_max_age_hours`,
+  `thresholds.cycle_status_discovery_max_age_minutes`) are validated, and
+  their warnings raised, only while an export is active. The discovery bound
+  must be a positive number of minutes no larger than the non-discovery bound;
+  otherwise the smaller of 30 minutes and that bound applies.
 - `mech_owner`: explicit Mech-to-claw ownership overrides.
 - `hosts.<key>.tmux_session`: default controller-owned tmux session on that host.
 - `infra_repos`: map of infrastructure repositories (`xmechbay`, `claw`) checked
@@ -508,7 +593,8 @@ ignored `.local/fleet-ops.json` (or set `XMECHBAY_FLEET_OPS_CONFIG`):
   `idle_sessions_warn`, `non_working_sessions_warn`, `blind_sessions_warn`,
   `achieved_goal_age_hours`, `pr_stale_days`, `pr_backlog_warn`,
   `issue_steward_warn`, `discover_ignores_issue_backlog`, `pr_ci_cohort_min`,
-  `pr_ci_cohort_ratio`, `cycle_status_max_age_hours`).
+  `pr_ci_cohort_ratio`, `cycle_status_max_age_hours`,
+  `cycle_status_discovery_max_age_minutes`).
 
 Keep the real config, runs, briefs and dispatch records under `.local/`; they
 hold hostnames and paths. Only synthetic examples belong in Git.
