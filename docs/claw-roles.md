@@ -174,8 +174,9 @@ failing PR that closes a held obligation be fixed; no draft is advanced and no
 PR is split or opened), the open-issue backlog is triage-only, and stalled or
 paused goals and large watched paths are reported only. An idle repository
 there whose only writer without the export is a discovery-only claw is handed
-back to that claw: the claw that gets the finding reports the held obligations
-and stage state, finishes, continues or starts no goal, and keeps the
+back to that claw: the claw that gets the finding (the one that triages the
+repository's issues without the export) reports the held obligations and
+stage state, finishes, continues or starts no goal, and keeps the
 repository on its triage-only list; any other idle repository's stage work
 keeps its owner without the export. The lane cap moves a repository out of the
 `discover` lane without turning its triage-only issue backlog into resolve
@@ -184,8 +185,10 @@ paths to another claw: under every gate they keep their owner without the
 export, and under the cap alone also their action, a hand-back where a
 discovery-only claw is the repository's only writer without the export. Under
 the cap alone its stage work goes to that writer when it may own non-discovery
-work, and otherwise to the `steward`-lane claw, so Stage 1 always has a claw
-that may do it.
+work, otherwise to the stewardship or cycle claw that triages the repository's
+issues without the export (chosen without preferring the host of its
+sessions), and only when no claw writes the repository without the export to
+the `steward`-lane claw, so Stage 1 always has a claw that may do it.
 Observe and plan outputs are bound to the export's `state_revision`, the
 per-repository gates, the configuration's fingerprint and the run's findings:
 plan refuses a run whose binding no longer holds, or whose findings were not

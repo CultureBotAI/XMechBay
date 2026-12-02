@@ -10,7 +10,10 @@ discovery blocks last and the producer bound stated, withheld blocks in
 DECISIONS.md and their marked files, 2026-12-01, and the fix for issues #145 and
 #139: the export never moves a Mech's idle stage action, stall, stale draft or
 watched path to another claw than the routing without it, and the lane cap alone
-hands them back like that routing, 2026-12-02) that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
+hands them back like that routing, 2026-12-02, and the fix for issue #147: an
+idle gated Mech's stage action and hand-back take their owner from the routing
+without the export, never from the capped routing's host preference, 2026-12-02)
+that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
 detects its distinction instead of merely passing: every fix has a mutation
 that reverts it.
 Inputs: none beyond the checkout. Each mutation is one exact-text replacement in
@@ -414,11 +417,12 @@ MUTATIONS = [
      "                        m_owner = mech_owner(mech, by_mech, config, live=live, issues=issues)",
      "test_active_export_never_widens_the_issue_backlog"),
     ("#145 idle stage action under the lane cap alone not kept by the writer without the export",
-     '                    elif not writer and base_key and not is_discovery_only_claw(config["claws"].get(base_key)):',
-     "                    elif False:", "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+     "                    if restriction is not None or base_key:", "                    if restriction is not None:",
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
     ("#145 Stage-1 work under the lane cap alone given to a discovery-only writer",
-     '                    elif not writer and base_key and not is_discovery_only_claw(config["claws"].get(base_key)):',
-     "                    elif not writer and base_key:",
+     "                        m_owner = mech_owner(mech, by_mech, idle_base, live=live, issues=issues)",
+     "                        m_owner = mech_owner(mech, by_mech, idle_base, live=live, issues=issues,\n"
+     "                                             discovery=restriction is None)",
      "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
     ("#139 stall not handed back under the lane cap alone",
      "                          else discover_lane_writer(mech, by_mech, goal_routing, live=live, issues=issues))",
@@ -465,6 +469,17 @@ MUTATIONS = [
      '    if lane == "discover":\n        return "this discover-lane Mech\'s only writer"',
      '    if True:\n        return "this discover-lane Mech\'s only writer"',
      "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    # Fix for issue #147 (per-host stewardship claws: an idle gated Mech's stage action and hand-back take their owner
+    # from the routing without the export, 2026-12-02)
+    ("#147 lane cap alone: a discovery-only writer's stage action from the capped (host-preferring) routing",
+     "                    if restriction is not None or base_key:",
+     "                    if restriction is not None or (base_key and not is_discovery_only_claw(\n"
+     '                            config["claws"].get(base_key))):',
+     "test_per_host_stewardship_claws_never_split_a_gated_mechs_work"),
+    ("#147 forbidding gate: the hand-back's owner from the capped (host-preferring) routing",
+     "                    if restriction is not None or base_key:",
+     "                    if (restriction is not None or base_key) and not writer:",
+     "test_per_host_stewardship_claws_never_split_a_gated_mechs_work"),
 ]
 
 

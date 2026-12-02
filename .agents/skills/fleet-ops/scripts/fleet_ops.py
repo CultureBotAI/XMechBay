@@ -3521,8 +3521,8 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                 if not gate.get("discovery"):
                     # The canonical stage, a closure or supervisor hold, or the open-PR limit rules out discovery and a
                     # new goal: only the current stage's work, never a discovery claw (the lane is already capped).
-                    # #145: that work stays with the Mech's writer claw without the export (`idle_base`) when it may own
-                    # non-discovery work, so the cap never moves it to another claw.
+                    # #145, #147: that work keeps the owner that the routing without the export (`idle_base`) gives the
+                    # Mech's non-discovery work, so the cap never moves it to another claw.
                     m_owner = mech_owner(mech, by_mech, config, live=live, issues=issues)
                     action = cycle_stage_action(gate)
                     restriction = cycle_backlog_restriction(gate)
@@ -3530,15 +3530,18 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                     writer = (discover_lane_writer(mech, by_mech, idle_base, live=live, issues=issues)
                               if restriction is not None else None)
                     base_key = claw_for_mech(mech, by_mech, idle_base, live, issues=issues)
-                    if restriction is not None and not writer:
-                        # Under a gate that forbids new work the owner is exactly the one without the export: that claw,
-                        # or user:unassigned-mech when no claw writes the Mech without the export.
+                    if restriction is not None or base_key:
+                        # The owner that the routing without the export gives the Mech's non-discovery work (#145,
+                        # #147): its writer claw when that claw may own such work; for a discovery-only writer, the
+                        # stewardship or cycle claw that triages the Mech's issues without the export (and has its stale
+                        # drafts unless a closure steward takes them), chosen without the capped routing's preference
+                        # for the host of the Mech's sessions, so that one stewardship claw per host never splits a
+                        # Mech's work. It gets the stage action under the lane cap alone and the hand-back below under a
+                        # gate that forbids new work, under which a Mech that no claw writes without the export goes to
+                        # user:unassigned-mech.
                         m_owner = mech_owner(mech, by_mech, idle_base, live=live, issues=issues)
-                    elif not writer and base_key and not is_discovery_only_claw(config["claws"].get(base_key)):
-                        # The lane cap alone (Stage 1 first, missing Stage-1 evidence, another stage): the same claw. A
-                        # discovery-only writer without the export (or none) cannot do stage work, so the capped
-                        # routing keeps it, and the Mech's Stage-1 work always has a claw.
-                        m_owner = owner("claw", base_key)
+                    # Otherwise (the lane cap alone, and no claw writes the Mech without the export) the capped routing
+                    # keeps the stage action, so that the Mech's Stage-1 work has a claw (#148).
                     if writer:
                         # #142: with an active export no claw gets wider work than without it. Under a gate that forbids
                         # new work, a Mech whose only writer without the export is a discovery-only claw is handed back
