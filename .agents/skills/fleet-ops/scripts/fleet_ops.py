@@ -1150,6 +1150,29 @@ def _handback_evidence(evidence: dict, writer: str) -> dict:
     return dict(evidence, mode="discover", triage_only=True, writer_claw=writer)
 
 
+def cycle_routing_config(mech: object, config: dict) -> dict:
+    """The config that routes a gated Mech's stalled or paused goal, stale drafts and watched paths (#139, #145): the
+    routing without the goal-cycle export (`without_cycle`) when the export gates the Mech and places it in a stage, so
+    the cycle's lane cap never gives that work to another claw than without the export, and a discovery-only claw that
+    is the Mech's only writer without the export still gets it handed back. The config itself for an ungated Mech (the
+    two route alike) and for a cycle-blocked one, which keeps no writer."""
+    gate = cycle_gate(mech, config)
+    return without_cycle(config) if gate is not None and not gate.get("blocked") else config
+
+
+def _writer_handback(evidence: dict, writer: str, mech: str, config: dict, issues: dict | None) -> tuple:
+    """(role text, evidence) for a finding handed back to `writer`, the discovery-only claw that is the Mech's only
+    writer in the routing the finding follows (`cycle_routing_config`). While the goal cycle's lane cap holds the Mech
+    out of the `discover` lane (#139), `writer` is its only writer without the export: the evidence keeps the capped
+    lane as `mode` with `lane_without_cycle`, and has no `triage_only`, because the brief's Triage-only Mechs rule
+    would forbid the stage work the cap gives the Mech (its idle stage action goes to a claw that may do it)."""
+    lane = mech_lane_label(mech, config, issues=issues)
+    if lane == "discover":
+        return "this discover-lane Mech's only writer", _handback_evidence(evidence, writer)
+    return ("this Mech's only writer without the goal-cycle export",
+            dict(evidence, mode=lane, lane_without_cycle="discover", writer_claw=writer))
+
+
 def config_findings(config: dict) -> list:
     """Configuration errors that would misroute work."""
     out = []
@@ -3100,20 +3123,23 @@ def resource_findings(resources: dict, config: dict, by_mech: dict, mechs=(), is
                                    "Temporary roots are purged by macOS and hold only scratch: point test basetemps and work dirs at a repository .temp/ or ~/agent-work, then remove verified scratch.", maint, host, evidence={"top": item.get("children", [])}))
             elif limit == "watch_warn_gib":
                 mech = mech_in_path(path, set(by_mech) | set(mechs))
-                mo = mech_owner(mech, by_mech, config, live=live, issues=issues) if mech else None
+                # The owner follows the routing without the goal-cycle export (#139, #145; `cycle_routing_config`).
+                watch_routing = cycle_routing_config(mech, config) if mech else config
+                mo = mech_owner(mech, by_mech, watch_routing, live=live, issues=issues) if mech else None
                 owner_here = bool(mo and mo["kind"] == "claw" and (config["claws"].get(mo["key"]) or {}).get("host") == host)
                 watch_owner = mo if owner_here else maint
-                # A discover-lane Mech's discovery writer keeps its session: the claw its findings were re-routed to
-                # reports the path and hands it back instead of asking that session (see `discover_lane_writer`).
-                writer = discover_lane_writer(mech, by_mech, config, live=live, issues=issues) if owner_here else None
                 # A goal-cycle gate that forbids new work leaves the path reported, never requested from the Mech's
                 # sessions or archived (#132).
-                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))
+                restriction = cycle_backlog_restriction(cycle_gate(mech, config))
+                # A discover-lane Mech's discovery writer keeps its session: the claw its findings were re-routed to
+                # reports the path and hands it back instead of asking that session (see `discover_lane_writer`).
+                writer = (discover_lane_writer(mech, by_mech, watch_routing, live=live, issues=issues)
+                          if owner_here and restriction is None else None)
                 if writer:
-                    watch_action = (f"Report the path and its size for {writer}, this discover-lane Mech's only writer, or the "
+                    role, watch_evidence = _writer_handback({"path": path}, writer, mech, config, issues)
+                    watch_action = (f"Report the path and its size for {writer}, {role}, or the "
                                     "user to take a retention inventory (what it still needs). Do not archive or delete it, "
                                     "and send no input to its session.")
-                    watch_evidence = _handback_evidence({"path": path}, writer)
                 elif restriction is not None:
                     watch_action = (f"{restriction[0]}: report the path and its size for the user to take a retention "
                                     "inventory (what it still needs); do not archive or delete it, and send no input to the "
@@ -3430,17 +3456,23 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                 out.append(finding("warning", "activity", f"{mech} on {host} hit usage limits", "Decide whether and when to resume; resumes spend usage.", owner("user", "usage"), host, mech, where))
             elif not is_held and status.startswith(("Goal stalled", "Goal paused")):
                 stalled = status.startswith("Goal stalled")
-                writer = discover_lane_writer(mech, by_mech, config, live=live, issues=issues)
                 # A goal-cycle gate that forbids new work leaves a stalled or paused goal reported, never repaired,
-                # resumed or closed (#132).
-                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))
+                # resumed or closed (#132). Its owner, and otherwise any hand-back, follow the routing without the export
+                # (#139, #145).
+                goal_routing = cycle_routing_config(mech, config)
+                restriction = cycle_backlog_restriction(cycle_gate(mech, config))
+                writer = (None if restriction is not None
+                          else discover_lane_writer(mech, by_mech, goal_routing, live=live, issues=issues))
+                evidence = where
+                if writer:
+                    role, evidence = _writer_handback(where, writer, mech, config, issues)
                 if writer and stalled:
                     action = (f"Diagnose the stall read-only from authoritative state (ledger, receipts, GitHub) and report the "
-                              f"blocker for {writer}, this discover-lane Mech's only writer, or the user. Do not repair, edit "
+                              f"blocker for {writer}, {role}, or the user. Do not repair, edit "
                               "records, push or open PRs, and send no input to its session.")
                 elif writer:
                     action = (f"Report whether to resume or close the paused goal, with the reason. Do not resume or close it "
-                              f"or send input to its session: {writer} remains this discover-lane Mech's only writer.")
+                              f"or send input to its session: {writer} remains {role}.")
                 elif restriction is not None and stalled:
                     action = (f"{restriction[0]}: diagnose the stall read-only from authoritative state (ledger, receipts, "
                               "GitHub) and report the blocker; do not repair, edit records, push or open PRs, and send no "
@@ -3452,10 +3484,9 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                     action = "Diagnose the stall from authoritative state (ledger, receipts, GitHub); repair with verified facts or report the blocker."
                 else:
                     action = "Propose resume or close with the reason; do not resume without approval."
-                evidence = _handback_evidence(where, writer) if writer else where
                 out.append(finding("warning" if stalled else "info", "activity",
                                    f"{mech} on {host}: goal {'stalled' if stalled else 'paused'}", action,
-                                   mech_owner(mech, by_mech, config, live=live, issues=issues), host, mech, evidence))
+                                   mech_owner(mech, by_mech, goal_routing, live=live, issues=issues), host, mech, evidence))
             if not is_keystroke_prompt_row(row):
                 if is_agent_message_row(row):
                     out.append(build_human_blocker_finding(row, mech, "mech", host, mech, where, "agent_message"))
@@ -3490,16 +3521,29 @@ def activity_findings(payload: dict, config: dict, by_mech: dict, issues: dict |
                 if not gate.get("discovery"):
                     # The canonical stage, a closure or supervisor hold, or the open-PR limit rules out discovery and a
                     # new goal: only the current stage's work, never a discovery claw (the lane is already capped).
+                    # #145: that work stays with the Mech's writer claw without the export (`idle_base`) when it may own
+                    # non-discovery work, so the cap never moves it to another claw.
                     m_owner = mech_owner(mech, by_mech, config, live=live, issues=issues)
                     action = cycle_stage_action(gate)
                     restriction = cycle_backlog_restriction(gate)
-                    writer = (discover_lane_writer(mech, by_mech, without_cycle(config), live=live, issues=issues)
+                    idle_base = without_cycle(config)
+                    writer = (discover_lane_writer(mech, by_mech, idle_base, live=live, issues=issues)
                               if restriction is not None else None)
+                    base_key = claw_for_mech(mech, by_mech, idle_base, live, issues=issues)
+                    if restriction is not None and not writer:
+                        # Under a gate that forbids new work the owner is exactly the one without the export: that claw,
+                        # or user:unassigned-mech when no claw writes the Mech without the export.
+                        m_owner = mech_owner(mech, by_mech, idle_base, live=live, issues=issues)
+                    elif not writer and base_key and not is_discovery_only_claw(config["claws"].get(base_key)):
+                        # The lane cap alone (Stage 1 first, missing Stage-1 evidence, another stage): the same claw. A
+                        # discovery-only writer without the export (or none) cannot do stage work, so the capped
+                        # routing keeps it, and the Mech's Stage-1 work always has a claw.
+                        m_owner = owner("claw", base_key)
                     if writer:
                         # #142: with an active export no claw gets wider work than without it. Under a gate that forbids
                         # new work, a Mech whose only writer without the export is a discovery-only claw is handed back
                         # to it: whoever gets the finding reports and finishes, continues or starts nothing (the
-                        # brief's Triage-only Mechs rule). The lane cap alone (#139) is not decided here.
+                        # brief's Triage-only Mechs rule). Under the lane cap alone it is not handed back (see above).
                         action = (f"{restriction[0]}, at the `{gate.get('stage_key')}` stage: report the held obligations "
                                   f"and the stage state for {writer}, this Mech's only writer without the goal-cycle "
                                   "export, or the user. Do not finish, continue or start a goal, push, or delete a branch "
@@ -3729,16 +3773,20 @@ def backlog_findings(issues: dict, config: dict, by_mech: dict, live: set | None
             out.append(finding("warning", "backlog", f"{mech}: {len(failing)} PRs with failing checks",
                                failing_action, mech_owner(mech, by_mech, config, live=live, issues=issues), mech=mech, evidence={"repo": repo["repo"], "prs": failing[:30]}))
         if stale and (closure_key or not cycle_blocked):
-            stale_owner = owner("claw", closure_key) if closure_key else mech_owner(mech, by_mech, config, live=live, issues=issues)
+            # Without a closure steward, the owner and otherwise any hand-back follow the routing without the export
+            # (#139, #145); a gate that forbids new work leaves report and close actions (#132).
+            stale_routing = cycle_routing_config(mech, config)
+            stale_owner = owner("claw", closure_key) if closure_key else mech_owner(mech, by_mech, stale_routing, live=live, issues=issues)
             stale_evidence = {"repo": repo["repo"], "prs": stale[:30]}
-            writer = None if closure_key else discover_lane_writer(mech, by_mech, config, live=live, issues=issues)
+            writer = (None if closure_key or restriction is not None
+                      else discover_lane_writer(mech, by_mech, stale_routing, live=live, issues=issues))
             if closure_key:
                 stale_action = "Inspect stale drafts read-only via gh, classify obsolete vs salvageable drafts, and route closure or handoff actions without pushing to another writer's branch."
             elif writer:
+                role, stale_evidence = _writer_handback(stale_evidence, writer, mech, config, issues)
                 stale_action = ("Inspect each stale draft via gh without writing to the repository: close an obsolete one "
-                                f"with a reason, and report a salvageable one to hand back to {writer}, this discover-lane "
-                                "Mech's only writer. Never advance, rebase or push to another session's branch.")
-                stale_evidence = _handback_evidence(stale_evidence, writer)
+                                f"with a reason, and report a salvageable one to hand back to {writer}, {role}. Never "
+                                "advance, rebase or push to another session's branch.")
             elif restriction is not None:
                 stale_action = (f"{restriction[0]}: report each stale draft and close obsolete ones with a reason; advance "
                                 f"(undraft), split or open no PR {restriction[1]}.")

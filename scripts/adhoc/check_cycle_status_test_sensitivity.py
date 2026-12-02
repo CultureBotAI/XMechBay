@@ -7,7 +7,10 @@ findings 1-16, its fix round 2 for issues #132-#135, #137 and #138,
 issue #136, the discovery freshness bound and refresh before each discovery
 dispatch, and the fix round for issues #142-#144: idle gated Mechs handed back,
 discovery blocks last and the producer bound stated, withheld blocks in
-DECISIONS.md and their marked files, 2026-12-01) that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
+DECISIONS.md and their marked files, 2026-12-01, and the fix for issues #145 and
+#139: the export never moves a Mech's idle stage action, stall, stale draft or
+watched path to another claw than the routing without it, and the lane cap alone
+hands them back like that routing, 2026-12-02) that each test in tests/test_fleet_ops.py::GoalCycleStatusTests
 detects its distinction instead of merely passing: every fix has a mutation
 that reverts it.
 Inputs: none beyond the checkout. Each mutation is one exact-text replacement in
@@ -228,14 +231,14 @@ MUTATIONS = [
     ("#132 brief omits cycle triage-only backlogs", "    if cycle_triage:", "    if False:",
      "test_active_export_never_widens_the_issue_backlog"),
     ("#132 stalled or paused goal ignores the gate",
-     "                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))\n"
-     "                if writer and stalled:",
-     "                restriction = None\n                if writer and stalled:",
+     "                restriction = cycle_backlog_restriction(cycle_gate(mech, config))\n"
+     "                writer = (None if restriction is not None\n",
+     "                restriction = None\n                writer = (None if restriction is not None\n",
      "test_active_export_never_widens_the_issue_backlog"),
     ("#132 watched path ignores the gate",
-     "                restriction = None if writer else cycle_backlog_restriction(cycle_gate(mech, config))\n"
-     "                if writer:\n                    watch_action",
-     "                restriction = None\n                if writer:\n                    watch_action",
+     "                restriction = cycle_backlog_restriction(cycle_gate(mech, config))\n"
+     "                # A discover-lane Mech's discovery writer keeps its session",
+     "                restriction = None\n                # A discover-lane Mech's discovery writer keeps its session",
      "test_active_export_never_widens_the_issue_backlog"),
     ("#133 observe keeps an earlier binding",
      "    remove_run_binding(run_dir)  # a reused --out keeps no earlier goal-cycle binding (#133)", "    pass",
@@ -377,7 +380,7 @@ MUTATIONS = [
      "                    if False:\n                        # #142: with an active export",
      "test_active_export_never_widens_the_issue_backlog"),
     ("#142 hand-back writer taken from the capped routing",
-     "discover_lane_writer(mech, by_mech, without_cycle(config), live=live, issues=issues)\n"
+     "discover_lane_writer(mech, by_mech, idle_base, live=live, issues=issues)\n"
      "                              if restriction is not None else None)",
      "discover_lane_writer(mech, by_mech, config, live=live, issues=issues)\n"
      "                              if restriction is not None else None)",
@@ -405,6 +408,63 @@ MUTATIONS = [
      "test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound"),
     ("#144 withheld brief and goal not marked", '            brief, goal = f"{mark}\\n\\n{brief}", mark', "            pass",
      "test_plan_withholds_a_discovery_block_whose_evidence_aged_past_the_bound"),
+    # Fix for issues #145 and #139 (the export never moves a Mech's work to another claw, 2026-12-02)
+    ("#145 idle owner under a forbidding gate taken from the capped routing",
+     "                        m_owner = mech_owner(mech, by_mech, idle_base, live=live, issues=issues)",
+     "                        m_owner = mech_owner(mech, by_mech, config, live=live, issues=issues)",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#145 idle stage action under the lane cap alone not kept by the writer without the export",
+     '                    elif not writer and base_key and not is_discovery_only_claw(config["claws"].get(base_key)):',
+     "                    elif False:", "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#145 Stage-1 work under the lane cap alone given to a discovery-only writer",
+     '                    elif not writer and base_key and not is_discovery_only_claw(config["claws"].get(base_key)):',
+     "                    elif not writer and base_key:",
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#139 stall not handed back under the lane cap alone",
+     "                          else discover_lane_writer(mech, by_mech, goal_routing, live=live, issues=issues))",
+     "                          else discover_lane_writer(mech, by_mech, config, live=live, issues=issues))",
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#145 stall owner taken from the capped routing",
+     "mech_owner(mech, by_mech, goal_routing, live=live, issues=issues), host, mech, evidence))",
+     "mech_owner(mech, by_mech, config, live=live, issues=issues), host, mech, evidence))",
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#132 stall hand-back ahead of a forbidding gate's restriction",
+     "                writer = (None if restriction is not None\n"
+     "                          else discover_lane_writer(mech, by_mech, goal_routing",
+     "                writer = (None if False\n"
+     "                          else discover_lane_writer(mech, by_mech, goal_routing",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#139 stale draft not handed back under the lane cap alone",
+     "                      else discover_lane_writer(mech, by_mech, stale_routing, live=live, issues=issues))",
+     "                      else discover_lane_writer(mech, by_mech, config, live=live, issues=issues))",
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#145 stale-draft owner taken from the capped routing",
+     "mech_owner(mech, by_mech, stale_routing, live=live, issues=issues)",
+     "mech_owner(mech, by_mech, config, live=live, issues=issues)",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#132 stale-draft hand-back ahead of a forbidding gate's restriction",
+     "            writer = (None if closure_key or restriction is not None", "            writer = (None if closure_key",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#139 watched path not handed back under the lane cap alone",
+     "                writer = (discover_lane_writer(mech, by_mech, watch_routing, live=live, issues=issues)",
+     "                writer = (discover_lane_writer(mech, by_mech, config, live=live, issues=issues)",
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#145 watched-path owner taken from the capped routing",
+     "                mo = mech_owner(mech, by_mech, watch_routing, live=live, issues=issues) if mech else None",
+     "                mo = mech_owner(mech, by_mech, config, live=live, issues=issues) if mech else None",
+     "test_active_export_never_widens_the_issue_backlog"),
+    ("#139 cycle-blocked Mech routed as without the export",
+     '    return without_cycle(config) if gate is not None and not gate.get("blocked") else config',
+     "    return without_cycle(config) if gate is not None else config",
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#139 capped hand-back lists the Mech as triage-only",
+     '            dict(evidence, mode=lane, lane_without_cycle="discover", writer_claw=writer))',
+     '            dict(evidence, mode=lane, lane_without_cycle="discover", writer_claw=writer, triage_only=True))',
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
+    ("#139 capped hand-back worded and marked as discover-lane",
+     '    if lane == "discover":\n        return "this discover-lane Mech\'s only writer"',
+     '    if True:\n        return "this discover-lane Mech\'s only writer"',
+     "test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export"),
 ]
 
 

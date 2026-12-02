@@ -4539,6 +4539,201 @@ class GoalCycleStatusTests(unittest.TestCase):
             self.assertNotIn("writer_claw", now_["evidence"], mech)
         self.assert_gated_findings_report_only(findings, "cyc", {m: r for m, r in why.items() if m not in idle})
 
+        # #145: a discovery writer that also holds another writer role (mix: discovery_supervisor and cycle_supervisor for
+        # a cohort of four idle Mechs) keeps them under every gate that forbids new work. The export gives their stage
+        # action, stale drafts and watched paths to no other claw than without it, in particular not to the catch-all
+        # stewardship claw (stew), which without the export only triages their issues.
+        mixed = ("KappaMech", "LambdaMech", "MuMech", "NuMech")
+        mixed_rows = [cycle_row("KappaMech", obligations=closure_hold),
+                      cycle_row("LambdaMech", "record_review", phase="blocked", hold_reasons=("held_phase",)),
+                      cycle_row("MuMech", tick={"phase": "unknown", "blocker": None, "observed_at": at}),
+                      cycle_row("NuMech", "record_review", limit=3)]
+        mixed_why = {"KappaMech": why["ThetaMech"], "LambdaMech": why["IotaMech"], "MuMech": why["GammaMech"],
+                     "NuMech": why["DeltaMech"]}
+        mixed_issues = cycle_issues(mixed)
+        for name in mixed:
+            mixed_issues[name].update(open_issues=160, open_prs=1, prs=[stale_draft])
+        mixed_issues["NuMech"].update(open_prs=4, prs=[cycle_pr(1), cycle_pr(2), cycle_pr(3), stale_draft])
+        mixed_payload = cycle_payload(idle=mixed)
+        mixed_resources = {"laptop-a": healthy_host(watched=[{"path": f"~/work/{m}/.temp", "exists": True, "gib": 150.0 + n}
+                                                             for n, m in enumerate(mixed)])}
+        mix_and_stew = {
+            "mix": dict(claw, tmux_session="example-disc", roles=["discovery_supervisor", "cycle_supervisor"], mechs=[],
+                        cohort_mechs=list(mixed)),
+            "stew": dict(claw, tmux_session="example-stew", roles=["stewardship_supervisor"], mechs=["*"])}
+
+        def run_mixed(export, claws=mix_and_stew):
+            cfg = cycle_config(claws=claws, thresholds=thresholds)
+            if export:
+                self._activate(cfg, cycle_export(mixed_rows), mixed_payload, mixed_issues)
+            return OPS.analyze(mixed_payload, mixed_resources, mixed_issues, cfg)
+
+        findings_before, findings = run_mixed(export=False), run_mixed(export=True)
+        days = OPS.DEFAULT_THRESHOLDS["pr_stale_days"]
+        stage_text = {"KappaMech": "at the `add_records` stage. Closure obligations hold the goal",
+                      "LambdaMech": "at the `record_review` stage. Propose or continue that stage's goal only",
+                      "MuMech": "The cycle supervisor's latest tick is unrecognized",
+                      "NuMech": "at the `record_review` stage. Propose or continue that stage's goal only"}
+        for mech in mixed:
+            prior = {f["title"]: f for f in findings_before if f.get("mech") == mech}
+            now_ = {f["title"]: f for f in findings if f.get("mech") == mech}
+            for title in set(prior) & set(now_):
+                self.assertEqual(now_[title]["owner"], prior[title]["owner"], (mech, title))
+            idle_title = f"{mech}: no session is working"
+            self.assertEqual(prior[idle_title]["owner"], {"kind": "claw", "key": "mix"}, mech)
+            self.assertIn("Run bounded source discovery", prior[idle_title]["action"])
+            self.assertTrue(now_[idle_title]["action"].startswith("The canonical goal cycle has this Mech at the"), mech)
+            self.assertIn(stage_text[mech], now_[idle_title]["action"])
+            self.assertNotIn("writer_claw", now_[idle_title]["evidence"], mech)
+            stale = now_[f"{mech}: 1 draft PRs untouched for {days}+ days"]
+            self.assertEqual(stale["owner"], {"kind": "claw", "key": "mix"}, mech)
+            self.assertTrue(stale["action"].startswith(f"{mixed_why[mech]}: report each stale draft"), stale["action"])
+            [watched] = [f for t, f in now_.items() if t.endswith("GiB in a watched path")]
+            self.assertEqual(watched["owner"], {"kind": "claw", "key": "mix"}, mech)
+            self.assertTrue(watched["action"].startswith(f"{mixed_why[mech]}: report the path and its size"), mech)
+            backlog = now_[f"{mech}: 160 open issues, {mixed_issues[mech]['open_prs']} open PRs"]
+            self.assertEqual(backlog["owner"], {"kind": "claw", "key": "stew"}, mech)
+            self.assertTrue(backlog["action"].startswith(f"{mixed_why[mech]}: triage open issues only"), mech)
+        # stew keeps only the issue triage it has without the export, plus the open-PR limit warning that only the
+        # export raises (the Mech's stewardship side)
+        self.assertEqual(sorted(f["title"] for f in findings
+                                if f["owner"] == {"kind": "claw", "key": "stew"} and f.get("mech") in mixed),
+                         sorted([f"{m}: 160 open issues, {mixed_issues[m]['open_prs']} open PRs" for m in mixed]
+                                + ["NuMech: open non-draft PRs at or above the canonical open-PR limit 3"]))
+        # With no writer claw without the export, the idle Mechs' stage action goes to user:unassigned-mech, as their
+        # idle finding does without the export, not to stew
+        stew_only = {"stew": mix_and_stew["stew"]}
+        lone_before, lone = run_mixed(False, stew_only), run_mixed(True, stew_only)
+        for mech in mixed:
+            title = f"{mech}: no session is working"
+            self.assertEqual(self._finding(lone_before, title)["owner"], {"kind": "user", "key": "unassigned-mech"}, mech)
+            self.assertEqual(self._finding(lone, title)["owner"], {"kind": "user", "key": "unassigned-mech"}, mech)
+            self.assertTrue(self._finding(lone, title)["action"].startswith("The canonical goal cycle has this Mech at the"))
+
+    def test_lane_cap_alone_routes_a_capped_mechs_work_as_without_the_export(self):
+        """#139, #145: under the goal cycle's lane cap alone (no gate that forbids new work), a capped Mech's stalled or
+        paused goal, stale draft and watched path follow the routing without the export: a hand-back when a
+        discovery-only claw is its only writer without the export, else that writer with the same action. Its idle stage
+        action (Stage 1 first, missing Stage-1 evidence, a later stage) always stays with a claw that may do stage work:
+        the writer without the export when it may own non-discovery work, else the capped routing's claw, never a
+        hand-back; the hand-backs leave the brief's Triage-only Mechs rule out, since it would forbid that stage work. A
+        cycle-blocked Mech keeps no writer."""
+        names = ("AlphaMech", "BetaMech", "GammaMech", "DeltaMech", "EpsilonMech", "ZetaMech")
+        idle = ("AlphaMech", "BetaMech", "GammaMech", "ZetaMech")
+        # ZetaMech has no row, so it is cycle-blocked
+        rows = [cycle_row("AlphaMech", "open_issue_triage"), cycle_row("BetaMech", budget="no_verified_closure"),
+                cycle_row("GammaMech", "record_review"), cycle_row("DeltaMech", budget="no_verified_closure"),
+                cycle_row("EpsilonMech", "open_issue_triage")]
+        stale_draft = cycle_pr(9, draft=True, updated_at="2026-10-01T00:00:00Z")
+        issues = cycle_issues(names)
+        for name in names:
+            issues[name].update(open_prs=1, prs=[stale_draft])
+        payload = cycle_payload(idle=idle, extra_sessions=[
+            session("laptop-a", "mech", "DeltaMech", "Goal stalled", target="T9/1"),
+            session("laptop-a", "mech", "EpsilonMech", "Goal paused", target="T10/1")])
+        resources = {"laptop-a": healthy_host(watched=[{"path": f"~/work/{m}/.temp", "exists": True, "gib": 150.0 + n}
+                                                       for n, m in enumerate(names)])}
+        thresholds = dict(json.loads((EXAMPLES / "fleet-ops.json").read_text())["thresholds"],
+                          discover_ignores_issue_backlog=True)
+        claw = {"host": "laptop-a", "repo": "sample-claw", "brief_dir": "~/agent-work/claw/fleet-ops/x"}
+        stew = {"kind": "claw", "key": "stew"}
+        days = OPS.DEFAULT_THRESHOLDS["pr_stale_days"]
+        capped = ("AlphaMech", "BetaMech", "GammaMech", "DeltaMech", "EpsilonMech")
+        stage_text = {"AlphaMech": "Stage 1 first: do only open-issue triage",
+                      "BetaMech": "Its stage-1 evidence is missing or invalid (budget no_verified_closure)",
+                      "GammaMech": "Propose or continue that stage's goal only"}
+        strip = lambda item: {k: v for k, v in item.items() if k != "id"}  # noqa: E731
+
+        def run(writer_roles):
+            claws = {"writer": dict(claw, tmux_session="example-disc", roles=writer_roles, mechs=[], cohort_mechs=list(names)),
+                     "stew": dict(claw, tmux_session="example-stew", roles=["stewardship_supervisor", "cycle_supervisor"]
+                                  if writer_roles == ["discovery_supervisor"] else ["stewardship_supervisor"], mechs=["*"])}
+            out = []
+            for export in (False, True):
+                cfg = cycle_config(claws=claws, thresholds=thresholds)
+                if export:
+                    self._activate(cfg, cycle_export(rows), payload, issues)
+                    self.assertEqual({m: cfg["_cycle"]["mechs"][m]["new_work"] for m in capped}, dict.fromkeys(capped, True))
+                findings = OPS.analyze(payload, resources, issues, cfg)
+                items = [f for f in findings if f["owner"] == stew]
+                out += [findings, OPS.render_brief("run", "stew", cfg["claws"]["stew"], items, "~/x", cfg["thresholds"],
+                                                   cycle_view=cfg.get("_cycle"))]
+            return out
+
+        def mine(findings, mech):
+            return {f["title"]: f for f in findings if f.get("mech") == mech}
+
+        # A discovery-only writer: stew (stewardship and cycle supervisor) gets hand-backs, as without the export
+        before, brief_before, after, brief_after = run(["discovery_supervisor"])
+        role = "writer, this Mech's only writer without the goal-cycle export"
+        for mech in capped:
+            prior, now_ = mine(before, mech), mine(after, mech)
+            for title in set(prior) & set(now_) - {f"{mech}: no session is working"}:
+                self.assertEqual(now_[title]["owner"], prior[title]["owner"], (mech, title))
+            stale = now_[f"{mech}: 1 draft PRs untouched for {days}+ days"]
+            self.assertEqual(stale["owner"], stew, mech)
+            self.assertEqual(stale["action"], "Inspect each stale draft via gh without writing to the repository: close an "
+                             f"obsolete one with a reason, and report a salvageable one to hand back to {role}. Never "
+                             "advance, rebase or push to another session's branch.")
+            [watched] = [f for t, f in now_.items() if t.endswith("GiB in a watched path")]
+            self.assertEqual(watched["owner"], stew, mech)
+            self.assertTrue(watched["action"].startswith(f"Report the path and its size for {role}, or the user"), mech)
+            for item in (stale, watched):
+                self.assertEqual({k: item["evidence"].get(k) for k in ("mode", "lane_without_cycle", "writer_claw", "triage_only")},
+                                 {"mode": "steward", "lane_without_cycle": "discover", "writer_claw": "writer",
+                                  "triage_only": None}, (mech, item["title"]))
+        stall = self._finding(after, "DeltaMech on laptop-a: goal stalled")
+        self.assertEqual(stall["owner"], stew)
+        self.assertTrue(stall["action"].startswith("Diagnose the stall read-only from authoritative state (ledger, receipts, "
+                                                   f"GitHub) and report the blocker for {role}, or the user. Do not repair"))
+        paused = self._finding(after, "EpsilonMech on laptop-a: goal paused")
+        self.assertEqual(paused["owner"], stew)
+        self.assertTrue(paused["action"].endswith("send input to its session: writer remains this Mech's only writer "
+                                                  "without the goal-cycle export."), paused["action"])
+        # Stage-1 work keeps a claw: the idle stage action goes to stew, the cycle supervisor, and is not handed back
+        # to the discovery-only writer, which may do no stage work
+        for mech, text in stage_text.items():
+            prior = self._finding(before, f"{mech}: no session is working")
+            self.assertEqual(prior["owner"], {"kind": "claw", "key": "writer"}, mech)
+            now_ = self._finding(after, f"{mech}: no session is working")
+            self.assertEqual(now_["owner"], stew, mech)
+            self.assertIn(text, now_["action"], mech)
+            self.assertNotIn("writer_claw", now_["evidence"], mech)
+        for mech in ("BetaMech", "DeltaMech"):
+            warning = self._finding(after, f"{mech}: Stage-1 evidence missing or invalid (budget no_verified_closure); "
+                                           "discovery blocked")
+            self.assertEqual(warning["owner"], {"kind": "user", "key": "cycle-status"})
+        # Without the export these Mechs are triage-only for stew; with it the cap gives stew their stage work, which the
+        # Triage-only Mechs rule would forbid, so no capped Mech is listed there
+        self.assertIn("- Triage-only Mechs (AlphaMech, BetaMech, DeltaMech, EpsilonMech, GammaMech, ZetaMech)", brief_before)
+        self.assertNotIn("- Triage-only Mechs", brief_after)
+        # A cycle-blocked Mech keeps no writer: its watched path goes to the host's maintenance owner, unchanged by #139
+        [zeta] = [f for f in after if f.get("mech") == "ZetaMech" and f["title"].endswith("GiB in a watched path")]
+        self.assertEqual(zeta["owner"], {"kind": "xmechbay", "key": "maintenance"})
+        self.assertEqual(zeta["action"], "Ask the owning session for a retention inventory (what it still needs), then "
+                                         "archive or delete with approval.")
+
+        # A writer that may own non-discovery work (discovery and cycle supervisor) keeps every one of these findings,
+        # with the action it has without the export; its idle stage action stays with it too, so stew (stewardship
+        # only) never writes beside it
+        before, _, after, brief_after = run(["discovery_supervisor", "cycle_supervisor"])
+        for mech in capped:
+            prior, now_ = mine(before, mech), mine(after, mech)
+            for title in set(prior) & set(now_):
+                self.assertEqual(now_[title]["owner"], prior[title]["owner"], (mech, title))
+                if title != f"{mech}: no session is working":
+                    self.assertEqual(strip(now_[title]), strip(prior[title]), (mech, title))
+            self.assertEqual(now_[f"{mech}: 1 draft PRs untouched for {days}+ days"]["owner"],
+                             {"kind": "claw", "key": "writer"}, mech)
+        self.assertEqual(self._finding(after, "DeltaMech on laptop-a: goal stalled")["action"],
+                         "Diagnose the stall from authoritative state (ledger, receipts, GitHub); repair with verified facts "
+                         "or report the blocker.")
+        for mech, text in stage_text.items():
+            now_ = self._finding(after, f"{mech}: no session is working")
+            self.assertEqual(now_["owner"], {"kind": "claw", "key": "writer"}, mech)
+            self.assertIn(text, now_["action"], mech)
+        self.assertFalse([f["title"] for f in after if f["owner"] == stew and f.get("mech") in capped])
+
     def _cli(self, argv):
         """Run fleet_ops.main in-process (so a mutated module is what runs); returns (exit code, stdout, stderr)."""
         out, err = io.StringIO(), io.StringIO()

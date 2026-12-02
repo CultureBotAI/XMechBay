@@ -176,9 +176,16 @@ paused goals and large watched paths are reported only. An idle repository
 there whose only writer without the export is a discovery-only claw is handed
 back to that claw: the claw that gets the finding reports the held obligations
 and stage state, finishes, continues or starts no goal, and keeps the
-repository on its triage-only list. The lane cap moves a
-repository out of the `discover` lane without turning its triage-only issue
-backlog into resolve work; its other findings follow the `steward` lane.
+repository on its triage-only list; any other idle repository's stage work
+keeps its owner without the export. The lane cap moves a repository out of the
+`discover` lane without turning its triage-only issue backlog into resolve
+work, and without giving its stalled or paused goal, stale drafts or watched
+paths to another claw: under every gate they keep their owner without the
+export, and under the cap alone also their action, a hand-back where a
+discovery-only claw is the repository's only writer without the export. Under
+the cap alone its stage work goes to that writer when it may own non-discovery
+work, and otherwise to the `steward`-lane claw, so Stage 1 always has a claw
+that may do it.
 Observe and plan outputs are bound to the export's `state_revision`, the
 per-repository gates, the configuration's fingerprint and the run's findings:
 plan refuses a run whose binding no longer holds, or whose findings were not
