@@ -2,6 +2,10 @@
   "schema_version": 1,
   "fleet_status_config": "fleet-hosts.json",
   "fleet_manifest": null,
+  "cycle_status_json": null,
+  "cycle_excluded_mechs": [],
+  "cycle_gated_mechs": null,
+  "cycle_status_refresh_command": null,
   "repos": {
     "SampleMech": "example-org/SampleMech",
     "OtherMech": "example-org/OtherMech"
@@ -9,7 +13,9 @@
   "thresholds": {
     "disk_warn_gib": 100,
     "disk_critical_gib": 50,
-    "discover_ignores_issue_backlog": false
+    "discover_ignores_issue_backlog": false,
+    "cycle_status_max_age_hours": 6,
+    "cycle_status_discovery_max_age_minutes": 30
   },
   "held_mechs": [],
   "hosts": {
