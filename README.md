@@ -32,6 +32,7 @@ guide](docs/publication-migration.md) and install the local publication guard.
 | `scripts/check_public_content.py` | Check publishable files and Git history for private-data patterns |
 | `scripts/install_publication_guard.py` | Install a clone-local pre-push guard that pins the expected repository identity and clean history root |
 | `scripts/tmp_state_guard.py` | Copy unpushed, uncommitted or soon-deleted agent work out of `/private/tmp` and the per-user temporary directory before macOS cleans them; `scripts/install_tmp_state_guard.py` schedules it nightly ([guide](docs/tmp-state-guard.md)) |
+| `scripts/literature_store.py` and `scripts/literature_sync.py` | Keep a private central publication collection with matching local catalogs, on-demand PDF/full-text caches and verified SSH synchronization ([guide](docs/shared-literature-store.md)) |
 
 Python 3.10 or later is required for the general script suite; `fleet-session-status`
 (`fleet_collect.py`, `fleet_view.py`, `fleet_status.py`, `fleet_dashboard.py`),
