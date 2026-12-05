@@ -250,6 +250,18 @@ class IdentityTests(unittest.TestCase):
         identities = {11: prompt, 12: COLLECTOR.argv_identity("codex sandbox -c example.setting=1", "codex")}
         self.assertEqual([row["pid"] for row in COLLECTOR.logical_agents(processes, identities)], [11])
 
+    def test_sandbox_prompt_session_started_through_a_launcher_stays_visible(self):
+        # The launcher carries the same words as its native child; it is that
+        # session's own wrapper, not a session above it.
+        words = "sandbox the flaky example tests"
+        processes = {10: process(10, 1, "bash"), 11: process(11, 10, "node"), 12: process(12, 11, "codex"),
+                     13: process(13, 12, "codex")}
+        identities = {11: COLLECTOR.argv_identity("node /opt/lib/node_modules/@openai/codex/bin/codex.js " + words, "node"),
+                      12: COLLECTOR.argv_identity("codex " + words, "codex"),
+                      13: COLLECTOR.argv_identity("codex sandbox -c example.setting=1", "codex")}
+        self.assertEqual(identities[11]["agent"], "codex")
+        self.assertEqual([row["pid"] for row in COLLECTOR.logical_agents(processes, identities)], [12])
+
     def test_sandbox_option_and_other_agents_are_not_helpers(self):
         for text, agent in (("codex --sandbox read-only", "codex"), ("codex -s read-only", "codex"),
                             ("claude sandbox", "claude"), ("agy sandbox", "agy")):

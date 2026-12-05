@@ -585,7 +585,10 @@ def logical_agents(processes, identities):
             return False
         for ancestor in list(ancestors(pid, processes))[1:]:
             parent = candidates.get(ancestor)
+            # A launcher repeats its native child's words, so only a native
+            # process counts as the session above.
             if (parent and parent["agent"] == row["agent"] and parent["tty"] == row["tty"]
+                    and parent["executable"] in AGENTS
                     and not session_helper(ancestor, seen + (pid,))):
                 return True
         return False
