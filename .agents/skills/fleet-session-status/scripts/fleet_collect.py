@@ -513,6 +513,10 @@ def argv_identity(text, executable):
             return {"agent": None, "session_id": None, "service": False, "skip_permissions": None}
     rest = tokens[offset + 1:]
     service = bool(rest and rest[0] in {"app-server", "app-server-daemon", "remote-control", "mic-serve", "mcp"})
+    # `codex sandbox` runs one tool for a parent session on that session's tty.
+    # Counting it as an agent makes the parent's screen look shared and unread.
+    if agent == "codex" and rest and rest[0] == "sandbox":
+        service = True
     session_id, inheritable = (None, False) if ambiguous else session_id_evidence(agent, rest)
     skip_perm = None if service else skip_permissions_evidence(agent, rest, ambiguous=ambiguous, raw_len=len(text))
     return {"agent": agent, "session_id": session_id, "service": service,

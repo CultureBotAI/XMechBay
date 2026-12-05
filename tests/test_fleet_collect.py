@@ -212,6 +212,25 @@ class IdentityTests(unittest.TestCase):
         identities = {10: COLLECTOR.argv_identity("codex app-server", "codex")}
         self.assertEqual(COLLECTOR.logical_agents(processes, identities), [])
 
+    def test_codex_sandbox_helpers_are_not_agent_sessions(self):
+        # A session's tool sandbox runs under the same executable name and tty.
+        processes = {10: process(10, 1, "codex"), 11: process(11, 10, "codex"),
+                     12: process(12, 10, "codex")}
+        helper = "codex sandbox -c example.setting=1 -- /opt/example/bin/tool"
+        identities = {10: COLLECTOR.argv_identity("codex --no-alt-screen", "codex"),
+                      11: COLLECTOR.argv_identity(helper, "codex"),
+                      12: COLLECTOR.argv_identity(helper, "codex")}
+        self.assertTrue(identities[11]["service"])
+        rows = COLLECTOR.logical_agents(processes, identities)
+        self.assertEqual([row["pid"] for row in rows], [10])
+
+    def test_sandbox_option_and_other_agents_remain_sessions(self):
+        self.assertFalse(COLLECTOR.argv_identity("codex --sandbox read-only", "codex")["service"])
+        self.assertFalse(COLLECTOR.argv_identity("codex -s read-only", "codex")["service"])
+        # Only Codex has a sandbox subcommand; elsewhere the word is a prompt.
+        self.assertFalse(COLLECTOR.argv_identity("claude sandbox", "claude")["service"])
+        self.assertFalse(COLLECTOR.argv_identity("agy sandbox", "agy")["service"])
+
     def test_only_agent_candidates_and_known_runtime_ancestors_get_argv_read(self):
         processes = {1: process(1, 0, "launchd"), 10: process(10, 1, "bash"),
                      11: process(11, 10, "node"), 12: process(12, 11, "codex"),
@@ -440,6 +459,36 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual([json.loads(command[-1]) for command in terminal_calls], [[], ["ttys001"]])
         self.assertEqual(report["coverage"]["agent_discovery"], "partial")
         self.assertIn("agent_discovery_partial", report["errors"])
+
+    @patch.object(COLLECTOR.shutil, "which", return_value=None)
+    @patch.object(COLLECTOR.Path, "is_file", return_value=False)
+    def test_codex_sandbox_helpers_do_not_hide_their_sessions_screen(self, is_file, which):
+        class FakeRunner:
+            def run(self, command, **kwargs):
+                if command[0] == "/usr/bin/env":
+                    return ("1 0 ?? 02:00 Mon Jan 5 12:00:00 2026 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal\n"
+                            "10 1 ttys001 01:00 Mon Jan 5 12:00:00 2026 /bin/zsh\n"
+                            "11 10 ttys001 00:59 Mon Jan 5 12:00:01 2026 /opt/bin/codex\n"
+                            "12 11 ttys001 00:30 Mon Jan 5 12:00:30 2026 /opt/example/codex\n"
+                            "13 11 ttys001 00:30 Mon Jan 5 12:00:30 2026 /opt/example/codex\n")
+                if command[0] == "/usr/bin/osascript":
+                    wanted = json.loads(command[-1])
+                    return json.dumps({"tabs": [{"window_id": 4, "tab": 1, "tty": "ttys001",
+                                      "selected": True, "visible": True, "minimized": False,
+                                      "title": "example-project", "process_names": ["zsh", "codex"],
+                                      "screen": "verified agent screen" if "ttys001" in wanted else "", "errors": []}], "errors": []})
+                if command[0] == "/bin/ps":
+                    helper = "/opt/example/codex sandbox -c example.setting=1 -- /opt/example/bin/tool\n"
+                    return "10 /bin/zsh\n11 /opt/bin/codex --no-alt-screen\n12 " + helper + "13 " + helper
+                if command[0] == "/usr/sbin/lsof":
+                    return "p11\nfcwd\nn/srv/example-project\n"
+                raise AssertionError(command)
+        report = COLLECTOR.collect(Path("/example/absent-health.json"), FakeRunner())
+        self.assertEqual([row["pid"] for row in report["sessions"]], [11])
+        row = report["sessions"][0]
+        self.assertEqual(row["agent"], "codex")
+        self.assertEqual(row["screen"], "verified agent screen")
+        self.assertNotIn("screen_shared_between_agents", row["errors"])
 
     @patch.object(COLLECTOR.shutil, "which", return_value=None)
     @patch.object(COLLECTOR.Path, "is_file", return_value=False)
