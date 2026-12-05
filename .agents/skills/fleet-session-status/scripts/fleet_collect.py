@@ -513,13 +513,13 @@ def argv_identity(text, executable):
             return {"agent": None, "session_id": None, "service": False, "skip_permissions": None}
     rest = tokens[offset + 1:]
     service = bool(rest and rest[0] in {"app-server", "app-server-daemon", "remote-control", "mic-serve", "mcp"})
-    # `codex sandbox` runs one tool for a parent session on that session's tty.
-    # Counting it as an agent makes the parent's screen look shared and unread.
-    if agent == "codex" and rest and rest[0] == "sandbox":
-        service = True
+    # `codex sandbox` runs one tool for a session. Flat process text cannot tell
+    # it from a prompt starting with that word, so this is only a hint:
+    # logical_agents drops the process when a Codex session is above it on its tty.
+    helper = agent == "codex" and bool(rest) and rest[0] == "sandbox"
     session_id, inheritable = (None, False) if ambiguous else session_id_evidence(agent, rest)
     skip_perm = None if service else skip_permissions_evidence(agent, rest, ambiguous=ambiguous, raw_len=len(text))
-    return {"agent": agent, "session_id": session_id, "service": service,
+    return {"agent": agent, "session_id": session_id, "service": service, "helper": helper,
             "session_id_inheritable": inheritable, "skip_permissions": skip_perm}
 
 
@@ -577,6 +577,20 @@ def logical_agents(processes, identities):
                 "skip_permissions": skip_perm,
                 "errors": list(process.get("errors", [])),
             }
+    def session_helper(pid, seen=()):
+        # A helper shares its session's executable name and tty. Listed as an
+        # agent, it makes that session's screen look shared and leaves it unread.
+        row = candidates[pid]
+        if not identities.get(pid, {}).get("helper") or pid in seen:
+            return False
+        for ancestor in list(ancestors(pid, processes))[1:]:
+            parent = candidates.get(ancestor)
+            if (parent and parent["agent"] == row["agent"] and parent["tty"] == row["tty"]
+                    and not session_helper(ancestor, seen + (pid,))):
+                return True
+        return False
+
+    helpers = {pid for pid in candidates if session_helper(pid)}
     wrappers = set()
     for pid, row in candidates.items():
         if row["executable"] not in AGENTS:
@@ -616,7 +630,7 @@ def logical_agents(processes, identities):
                     row["skip_permissions"] = None
                 else:
                     row["skip_permissions"] = perm_vals[0]
-    return [row for pid, row in sorted(candidates.items()) if pid not in wrappers]
+    return [row for pid, row in sorted(candidates.items()) if pid not in wrappers and pid not in helpers]
 
 
 def parse_cwds(text):
