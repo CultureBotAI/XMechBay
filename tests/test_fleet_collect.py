@@ -212,6 +212,64 @@ class IdentityTests(unittest.TestCase):
         identities = {10: COLLECTOR.argv_identity("codex app-server", "codex")}
         self.assertEqual(COLLECTOR.logical_agents(processes, identities), [])
 
+    def test_codex_sandbox_helpers_of_a_session_are_not_agent_sessions(self):
+        # A session's tool sandbox runs under the same executable name and tty,
+        # directly or below a launcher. The quoted option mirrors the real shape.
+        helper = 'codex sandbox -c example.policy="all" -c example.setting=1'
+        for parents in ({11: 10, 12: 10}, {20: 10, 11: 20, 12: 20}):
+            with self.subTest(parents=parents):
+                processes = {10: process(10, 1, "codex")}
+                processes.update({pid: process(pid, ppid, "node" if pid == 20 else "codex")
+                                  for pid, ppid in parents.items()})
+                identities = {10: COLLECTOR.argv_identity("codex --no-alt-screen", "codex"),
+                              11: COLLECTOR.argv_identity(helper, "codex"),
+                              12: COLLECTOR.argv_identity(helper, "codex")}
+                self.assertTrue(identities[11]["helper"])
+                self.assertFalse(identities[11]["service"])
+                rows = COLLECTOR.logical_agents(processes, identities)
+                self.assertEqual([row["pid"] for row in rows], [10])
+
+    def test_sandbox_word_without_a_session_above_it_stays_visible(self):
+        # Flat process text cannot tell the subcommand from a prompt that starts
+        # with the same word, so a process with no session above it is kept.
+        prompt = COLLECTOR.argv_identity("codex sandbox the flaky example tests", "codex")
+        processes = {10: process(10, 1, "bash"), 11: process(11, 10, "codex")}
+        self.assertEqual([row["pid"] for row in COLLECTOR.logical_agents(processes, {11: prompt})], [11])
+        # A session above it on another tty is not corroboration either.
+        processes = {10: process(10, 1, "codex"), 11: process(11, 10, "codex", "ttys002")}
+        identities = {10: COLLECTOR.argv_identity("codex", "codex"), 11: prompt}
+        self.assertEqual([row["pid"] for row in COLLECTOR.logical_agents(processes, identities)], [10, 11])
+        # Nor is an agent of another kind.
+        processes = {10: process(10, 1, "claude"), 11: process(11, 10, "codex")}
+        identities = {10: COLLECTOR.argv_identity("claude", "claude"), 11: prompt}
+        self.assertEqual([row["pid"] for row in COLLECTOR.logical_agents(processes, identities)], [10, 11])
+
+    def test_helpers_of_a_session_whose_prompt_starts_with_sandbox_are_dropped(self):
+        prompt = COLLECTOR.argv_identity("codex sandbox the flaky example tests", "codex")
+        processes = {10: process(10, 1, "bash"), 11: process(11, 10, "codex"), 12: process(12, 11, "codex")}
+        identities = {11: prompt, 12: COLLECTOR.argv_identity("codex sandbox -c example.setting=1", "codex")}
+        self.assertEqual([row["pid"] for row in COLLECTOR.logical_agents(processes, identities)], [11])
+
+    def test_sandbox_prompt_session_started_through_a_launcher_stays_visible(self):
+        # The launcher carries the same words as its native child; it is that
+        # session's own wrapper, not a session above it.
+        words = "sandbox the flaky example tests"
+        processes = {10: process(10, 1, "bash"), 11: process(11, 10, "node"), 12: process(12, 11, "codex"),
+                     13: process(13, 12, "codex")}
+        identities = {11: COLLECTOR.argv_identity("node /opt/lib/node_modules/@openai/codex/bin/codex.js " + words, "node"),
+                      12: COLLECTOR.argv_identity("codex " + words, "codex"),
+                      13: COLLECTOR.argv_identity("codex sandbox -c example.setting=1", "codex")}
+        self.assertEqual(identities[11]["agent"], "codex")
+        self.assertEqual([row["pid"] for row in COLLECTOR.logical_agents(processes, identities)], [12])
+
+    def test_sandbox_option_and_other_agents_are_not_helpers(self):
+        for text, agent in (("codex --sandbox read-only", "codex"), ("codex -s read-only", "codex"),
+                            ("claude sandbox", "claude"), ("agy sandbox", "agy")):
+            with self.subTest(text=text):
+                identity = COLLECTOR.argv_identity(text, agent)
+                self.assertFalse(identity.get("helper"))
+                self.assertFalse(identity["service"])
+
     def test_only_agent_candidates_and_known_runtime_ancestors_get_argv_read(self):
         processes = {1: process(1, 0, "launchd"), 10: process(10, 1, "bash"),
                      11: process(11, 10, "node"), 12: process(12, 11, "codex"),
@@ -385,6 +443,34 @@ class ObservationTests(unittest.TestCase):
     @patch.object(COLLECTOR, "discover_tmux_sockets", return_value=([], False))
     @patch.object(COLLECTOR.shutil, "which", return_value="/mock/tmux")
     @patch.object(COLLECTOR.Path, "is_file", return_value=False)
+    def test_codex_sandbox_helpers_do_not_hide_their_sessions_pane(self, is_file, which, discover):
+        class FakeRunner:
+            def run(self, command, **kwargs):
+                if command[0] == "/usr/bin/env":
+                    return ("10 1 ttys001 01:00 Mon Jan 5 12:00:00 2026 /bin/bash\n"
+                            "11 10 ttys001 00:59 Mon Jan 5 12:00:01 2026 /opt/bin/codex\n"
+                            "12 11 ttys001 00:30 Mon Jan 5 12:00:30 2026 /opt/example/codex\n"
+                            "13 11 ttys001 00:30 Mon Jan 5 12:00:30 2026 /opt/example/codex\n")
+                if command[1:2] == ["list-panes"]:
+                    return "%1\t10\t/dev/ttys001\tsample\t@1\texample-project\t0\tcodex\t/srv/example-project\n"
+                if command[0] == "/bin/ps":
+                    helper = '/opt/example/codex sandbox -c example.policy="all" -c example.setting=1\n'
+                    return "10 /bin/bash\n11 /opt/bin/codex --no-alt-screen\n12 " + helper + "13 " + helper
+                if command[0] == "/usr/sbin/lsof":
+                    return "p11\nfcwd\nn/srv/example-project\n"
+                if command[1:2] == ["capture-pane"]:
+                    return "synthetic screen\n>\n"
+                raise AssertionError(command)
+        report = COLLECTOR.collect(Path("/example/absent-health.json"), FakeRunner())
+        self.assertEqual([row["pid"] for row in report["sessions"]], [11])
+        row = report["sessions"][0]
+        self.assertEqual(row["target"]["transport"], "tmux")
+        self.assertIn("synthetic screen", row["screen"])
+        self.assertNotIn("screen_shared_between_agents", row["errors"])
+
+    @patch.object(COLLECTOR, "discover_tmux_sockets", return_value=([], False))
+    @patch.object(COLLECTOR.shutil, "which", return_value="/mock/tmux")
+    @patch.object(COLLECTOR.Path, "is_file", return_value=False)
     def test_linked_pane_without_verified_process_has_one_unknown_row(self, is_file, which, discover):
         class FakeRunner:
             def run(self, command, **kwargs):
@@ -440,6 +526,36 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual([json.loads(command[-1]) for command in terminal_calls], [[], ["ttys001"]])
         self.assertEqual(report["coverage"]["agent_discovery"], "partial")
         self.assertIn("agent_discovery_partial", report["errors"])
+
+    @patch.object(COLLECTOR.shutil, "which", return_value=None)
+    @patch.object(COLLECTOR.Path, "is_file", return_value=False)
+    def test_codex_sandbox_helpers_do_not_hide_their_sessions_screen(self, is_file, which):
+        class FakeRunner:
+            def run(self, command, **kwargs):
+                if command[0] == "/usr/bin/env":
+                    return ("1 0 ?? 02:00 Mon Jan 5 12:00:00 2026 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal\n"
+                            "10 1 ttys001 01:00 Mon Jan 5 12:00:00 2026 /bin/zsh\n"
+                            "11 10 ttys001 00:59 Mon Jan 5 12:00:01 2026 /opt/bin/codex\n"
+                            "12 11 ttys001 00:30 Mon Jan 5 12:00:30 2026 /opt/example/codex\n"
+                            "13 11 ttys001 00:30 Mon Jan 5 12:00:30 2026 /opt/example/codex\n")
+                if command[0] == "/usr/bin/osascript":
+                    wanted = json.loads(command[-1])
+                    return json.dumps({"tabs": [{"window_id": 4, "tab": 1, "tty": "ttys001",
+                                      "selected": True, "visible": True, "minimized": False,
+                                      "title": "example-project", "process_names": ["zsh", "codex"],
+                                      "screen": "verified agent screen" if "ttys001" in wanted else "", "errors": []}], "errors": []})
+                if command[0] == "/bin/ps":
+                    helper = '/opt/example/codex sandbox -c example.policy="all" -c example.setting=1\n'
+                    return "10 /bin/zsh\n11 /opt/bin/codex --no-alt-screen\n12 " + helper + "13 " + helper
+                if command[0] == "/usr/sbin/lsof":
+                    return "p11\nfcwd\nn/srv/example-project\n"
+                raise AssertionError(command)
+        report = COLLECTOR.collect(Path("/example/absent-health.json"), FakeRunner())
+        self.assertEqual([row["pid"] for row in report["sessions"]], [11])
+        row = report["sessions"][0]
+        self.assertEqual(row["agent"], "codex")
+        self.assertEqual(row["screen"], "verified agent screen")
+        self.assertNotIn("screen_shared_between_agents", row["errors"])
 
     @patch.object(COLLECTOR.shutil, "which", return_value=None)
     @patch.object(COLLECTOR.Path, "is_file", return_value=False)
