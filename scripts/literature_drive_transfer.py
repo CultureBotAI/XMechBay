@@ -524,20 +524,22 @@ def retrieve(config, module, store, transport, state, identifier, kind, sha256=N
         nodes = ([config["node"]] + config["peers"] if config["role"] == "hub"
                  else [config["hub"]])
         for node in nodes:
-            records, _ = read_manifest(transport, module, node)
+            # No local record matches this lookup, so all matches must come from Drive.
+            records, _ = read_manifest(transport, module, node, cached_records=local)
             discovered.update(records)
         combined = checked_records(module, dict(local, **discovered))
         matches = matching(combined)
     hashes = {record["object_sha256"] for record in matches.values()}
     if len(hashes) != 1:
         raise TransferError("Lookup requires one unambiguous object")
-    if config["role"] == "cache" and discovered:
-        store.install_records(discovered.values())
     record = next(iter(matches.values()))
     downloaded = ensure_object(store, transport, record, state, config)
-    if config["role"] == "hub" and discovered:
-        # Never accept unrelated catalog-only records into the complete hub.
-        store.install_records(matches.values())
+    if discovered:
+        if not downloaded:
+            # A new citation can refer to a payload already held under another record.
+            read_verified_object(transport, record, config)
+        # Hubs require complete objects. Caches may also retain unrelated metadata.
+        store.install_records(discovered.values() if config["role"] == "cache" else matches.values())
     persisted_records = checked_records(module, store.records())
     expected = discovered if config["role"] == "cache" else matches
     if any(persisted_records.get(sha) != value for sha, value in expected.items()):

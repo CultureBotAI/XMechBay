@@ -20,6 +20,11 @@ covers the selected record and its payload on Drive. It does not attest that
 unrelated cached entries are still present remotely. A full sync still reads
 every advertised record. A cold catalog may require substantially more reads.
 
+A lookup for a new publication also reuses unrelated metadata from the local
+catalog. It reads new matching records from Drive, checks for conflicting
+versions and verifies the requested payload before accepting its citation.
+A previously verified local record and payload can still be retrieved offline.
+
 ## Account and folder setup
 
 Choose a dedicated Drive folder with appropriate private permissions. Record
