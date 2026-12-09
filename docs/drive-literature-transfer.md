@@ -13,6 +13,13 @@ hashes and the existing store schema. Updates are additive: no remote deletion,
 local eviction, original-source removal, or scientific evidence approval is
 performed. Each node must have a unique configured name and one writer.
 
+For a single-record sync, the transport verifies each participating head and
+manifest. It resolves unrelated record hashes from matching canonical local
+metadata when available and reads unknown records from Drive. The receipt
+covers the selected record and its payload on Drive. It does not attest that
+unrelated cached entries are still present remotely. A full sync still reads
+every advertised record. A cold catalog may require substantially more reads.
+
 ## Account and folder setup
 
 Choose a dedicated Drive folder with appropriate private permissions. Record

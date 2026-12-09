@@ -476,6 +476,84 @@ class DriveTransferTests(unittest.TestCase):
         manifest = json.loads((self.cloud / "manifests" / "worker" / (head["manifest_sha256"] + ".json")).read_bytes())
         self.assertEqual(set(manifest["records"]), {self.store_module.record_hash(first), self.store_module.record_hash(second)})
 
+    def test_selected_cli_reuses_warm_metadata_and_verifies_selected_remote_bytes(self):
+        first = self.add("central")
+        second = self.add("central", identifier="doi:10.1234/second")
+        self.sync("central")
+        record = self.add("central", identifier="doi:10.1234/third")
+        selected = self.store_module.record_hash(record)
+        object_path = self.transfer.remote_path("object", record["object_sha256"])
+        record_path = self.transfer.remote_path("record", selected)
+        reads = self.base / "reads.jsonl"
+        for _ in range(2):  # New record sharing a payload, then an already advertised record.
+            reads.write_text("")
+            result = self.cli("central", "sync", "--record-sha256", selected)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest_sha = json.loads((self.cloud / "heads/central.json").read_bytes())["manifest_sha256"]
+            manifest_raw = (self.cloud / "manifests/central" / (manifest_sha + ".json")).read_bytes()
+            self.assertEqual(hashlib.sha256(manifest_raw).hexdigest(), manifest_sha)
+            self.assertEqual(set(json.loads(manifest_raw)["records"]),
+                             {self.store_module.record_hash(item) for item in (first, second, record)})
+            self.assertEqual((self.cloud / record_path).read_bytes(), self.store_module.canonical_bytes(record))
+            self.assertEqual((self.cloud / object_path).read_bytes(), self.source.read_bytes())
+            paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+            self.assertEqual([p for p in paths if p.startswith("records/")], [record_path])
+            self.assertEqual(paths.count(object_path), 1)
+
+    def test_selected_sync_rejects_missing_or_corrupt_warm_remote_record_and_object(self):
+        record = self.add("central")
+        sha = self.store_module.record_hash(record)
+        self.sync("central")
+        head = self.cloud / "heads/central.json"
+        original_head = head.read_bytes()
+        for path in (self.cloud / self.transfer.remote_path("record", sha),
+                     self.cloud / self.transfer.remote_path("object", record["object_sha256"])):
+            original = path.read_bytes()
+            for missing in (True, False):
+                with self.subTest(path=path.parent.name, missing=missing):
+                    if missing:
+                        path.unlink()
+                    else:
+                        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                    with self.assertRaises(self.transfer.TransferError):
+                        self.sync("central", sha)
+                    self.assertEqual(head.read_bytes(), original_head)
+                    path.write_bytes(original)
+
+    def test_selected_checks_unknown_unrelated_record_before_publication(self):
+        other = self.add("worker")
+        self.sync("worker")
+        other_path = self.cloud / self.transfer.remote_path("record", self.store_module.record_hash(other))
+        target = self.add("central", identifier="doi:10.1234/target")
+        selected = self.store_module.record_hash(target)
+        other_path.write_bytes(b"invalid remote record")
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    other_path.unlink()
+                with self.assertRaises(self.transfer.TransferError):
+                    self.sync("central", selected)
+                self.assertFalse((self.cloud / "heads/central.json").exists())
+
+    def test_selected_new_record_rejects_missing_previously_advertised_shared_object(self):
+        previous = self.add("central")
+        self.sync("central")
+        selected = self.store_module.record_hash(self.add("central", identifier="doi:10.1234/next"))
+        head = self.cloud / "heads/central.json"
+        before = head.read_bytes()
+        (self.cloud / self.transfer.remote_path("object", previous["object_sha256"])).unlink()
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("central", selected)
+        self.assertEqual(head.read_bytes(), before)
+        self.assertFalse((self.cloud / self.transfer.remote_path("record", selected)).exists())
+
+    def test_selected_local_metadata_only_cannot_advertise_an_unpublished_object(self):
+        record = self.add("central")
+        self.store("worker").install_records([record])
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("worker", self.store_module.record_hash(record))
+        self.assertFalse((self.cloud / "heads/worker.json").exists())
+
     def test_path_injection_and_unknown_config_fields_are_refused(self):
         for path in ("../escape", "objects/sha256/../../escape", "other:root", "heads/a/b.json", "heads/worker.json\n"):
             with self.assertRaises(self.transfer.TransferError):

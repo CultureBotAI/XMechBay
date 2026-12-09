@@ -426,7 +426,7 @@ class RcloneTransport:
             self.upload(path, source, hashlib.sha256(raw).hexdigest(), len(raw), mutable)
 
 
-def read_manifest(transport, module, node):
+def read_manifest(transport, module, node, *, cached_records=None):
     head_raw = transport.read(remote_path("head", node=node), 2048, missing=True)
     if head_raw is None:
         return {}, None
@@ -454,9 +454,12 @@ def read_manifest(transport, module, node):
         raise TransferError("Manifest record hashes must be sorted and unique")
     records, total = {}, 0
     for item in hashes:
-        record_raw = transport.read(remote_path("record", item), MAX_RECORD)
+        if cached_records is not None and item in cached_records:
+            record_raw = module.canonical_bytes(cached_records[item])
+        else:
+            record_raw = transport.read(remote_path("record", item), MAX_RECORD)
         total += len(record_raw) + len(item) + 8
-        if total > MAX_CATALOG or hashlib.sha256(record_raw).hexdigest() != item:
+        if len(record_raw) > MAX_RECORD or total > MAX_CATALOG or hashlib.sha256(record_raw).hexdigest() != item:
             raise TransferError("Catalog exceeds bounds or record checksum differs")
         record = parsed(record_raw)
         if module.record_hash(record) != item or module.canonical_bytes(record) != record_raw:
@@ -475,22 +478,27 @@ def have_object(store, record):
     return True
 
 
-def ensure_object(store, transport, record, state, config):
-    if have_object(store, record):
-        return False
+def read_verified_object(transport, record, config):
     sha, size = record["object_sha256"], record["size_bytes"]
     if size > config["max_object_bytes"]:
         raise TransferError("Requested object exceeds its bound")
-    if shutil.disk_usage(state).free < config["min_free_bytes"] + 2 * size:
-        raise TransferError("Free-space reserve would be exceeded")
     raw = transport.read(remote_path("object", sha), size)
     if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
         raise TransferError("Remote object checksum or size differs")
+    return raw
+
+
+def ensure_object(store, transport, record, state, config):
+    if have_object(store, record):
+        return False
+    if shutil.disk_usage(state).free < config["min_free_bytes"] + 2 * record["size_bytes"]:
+        raise TransferError("Free-space reserve would be exceeded")
+    raw = read_verified_object(transport, record, config)
     with staged(state) as (source, stream):
         stream.write(raw)
         stream.flush()
         os.fsync(stream.fileno())
-        store.install_object(source, sha)
+        store.install_object(source, record["object_sha256"])
     if not have_object(store, record):
         raise TransferError("Imported object did not persist")
     return True
@@ -544,11 +552,16 @@ def exchange(config, module, store, transport, state, selected=None):
     if selected is not None:
         digest(selected)
     local = checked_records(module, store.records())
-    own, old_head = read_manifest(transport, module, config["node"])
+    # Manifest membership plus matching canonical local bytes resolves unrelated
+    # metadata. The selected record itself must always be read from Drive.
+    cached_records = local.copy() if selected is not None else None
+    if cached_records is not None:
+        cached_records.pop(selected, None)
+    own, old_head = read_manifest(transport, module, config["node"], cached_records=cached_records)
     remote = {}
     nodes = config["peers"] if config["role"] == "hub" else [config["hub"]]
     for node in nodes:
-        records, _ = read_manifest(transport, module, node)
+        records, _ = read_manifest(transport, module, node, cached_records=cached_records)
         remote.update(records)
     checked_records(module, dict(local, **remote, **{k: v for k, v in own.items() if k not in remote}))
     # A node's previous publication is also a recoverable source. In particular,
@@ -558,8 +571,12 @@ def exchange(config, module, store, transport, state, selected=None):
     incoming = {sha: r for sha, r in all_sources.items() if selected is None or sha == selected}
     downloaded = 0
     for record in incoming.values():
+        installed = False
         if config["role"] == "hub" or record["kind"] == "abstract":
-            downloaded += ensure_object(store, transport, record, state, config)
+            installed = ensure_object(store, transport, record, state, config)
+            downloaded += installed
+        if selected is not None and not installed:
+            read_verified_object(transport, record, config)
     store.install_records(incoming.values())
     local = checked_records(module, store.records())
     for sha, record in incoming.items():
@@ -576,10 +593,12 @@ def exchange(config, module, store, transport, state, selected=None):
                 eligible[sha] = record
         elif config["role"] == "hub":
             raise TransferError("Hub publication requires complete objects")
-    if selected is not None and selected not in local:
+    if selected is not None and selected not in eligible and selected not in incoming:
         raise TransferError("Selected canary record is unavailable")
     published = checked_records(module, dict(own, **eligible))
     known_objects = {r["object_sha256"] for r in own.values()}
+    if selected in incoming:
+        known_objects.add(incoming[selected]["object_sha256"])
     uploaded = 0
     for sha in sorted(set(published) - set(own)):
         record = published[sha]
@@ -592,6 +611,9 @@ def exchange(config, module, store, transport, state, selected=None):
             transport.upload(remote_path("object", obj), store.object_path(obj), obj, record["size_bytes"])
             known_objects.add(obj)
             uploaded += 1
+        elif selected is not None and selected not in incoming:
+            # Another record advertises this payload. Verify it before publishing a new citation.
+            read_verified_object(transport, record, config)
         transport.upload_bytes(remote_path("record", sha), module.canonical_bytes(record))
     manifest = {"schema_version": 1, "node": config["node"],
                 "record_schema_versions": [1, 2], "records": sorted(published)}
