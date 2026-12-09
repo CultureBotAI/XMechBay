@@ -399,6 +399,68 @@ class RcloneTransport:
             stream.seek(0)
             return stream.read(limit + 1)
 
+    def record_metadata(self, wanted):
+        """Enumerate the fixed records directory once, retaining duplicate evidence.
+
+        Drive supplies SHA-256 for binary files in its normal listing response.
+        No per-file stat, recursive traversal, or payload download is needed.
+        """
+        names = {digest(sha) + ".json" for sha in wanted}
+        if not names:
+            return {}
+        selection = ("\n".join(sorted(names)) + "\n").encode("ascii")
+        if len(selection) > MAX_CATALOG:
+            raise TransferError("Catalog selection exceeds its bound")
+        if shutil.disk_usage(self.state).free < self.config["min_free_bytes"] + len(selection):
+            raise TransferError("Free-space reserve would be exceeded")
+        with staged(self.state) as (selection_path, selected):
+            selected.write(selection)
+            selected.flush()
+            with staged(self.state) as (_, stream):
+                # Ordinary traversal preserves duplicate names. --no-traverse
+                # would instead stat one arbitrary object for each wanted name.
+                code = self.run(["lsjson", self.config["remote"] + ":records",
+                                 "--max-depth", "1", "--disable", "ListR",
+                                 "--files-from-raw", str(selection_path),
+                                 "--hash-type", "SHA-256", "--no-modtime", "--no-mimetype"],
+                                stream, MAX_CATALOG)
+                if code:
+                    raise TransferError("Remote catalog listing failed")
+                stream.seek(0)
+                entries = parsed(stream.read(MAX_CATALOG + 1))
+        if not isinstance(entries, list):
+            raise TransferError("Invalid remote catalog listing")
+        grouped, identities = {}, set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue  # Cannot name an advertised entry.
+            name, identity = entry.get("Name"), entry.get("ID")
+            path = entry.get("Path")
+            if not ((isinstance(name, str) and name in names) or (isinstance(path, str) and path in names)):
+                continue  # Unreferenced objects cannot invalidate this snapshot.
+            size, hashes = entry.get("Size"), entry.get("Hashes", {})
+            if (not isinstance(name, str) or name not in names
+                    or path != name or entry.get("IsDir") is not False
+                    or not isinstance(identity, str) or not DRIVE_ID.fullmatch(identity)
+                    or type(size) is not int or not 0 <= size <= MAX_RECORD
+                    or not isinstance(hashes, dict) or set(hashes) - {"sha256"}):
+                raise TransferError("Invalid remote catalog entry")
+            sha = name[:-5]
+            if identity in identities:
+                raise TransferError("Ambiguous remote catalog entry")
+            checksum = hashes.get("sha256", "")
+            if checksum != "":
+                digest(checksum)
+            grouped.setdefault(sha, []).append((size, checksum))
+            identities.add(identity)
+        records = {}
+        for sha, values in grouped.items():
+            size, checksum = values[0]
+            if len(values) > 1 and (checksum != sha or any(value != (size, sha) for value in values)):
+                raise TransferError("Conflicting or unverifiable duplicate record")
+            records[sha] = (size, checksum)
+        return records
+
     def upload(self, path, source, expected_sha, size, mutable=False):
         digest(expected_sha)
         if size > max(self.config["max_object_bytes"], MAX_CATALOG):
@@ -426,10 +488,10 @@ class RcloneTransport:
             self.upload(path, source, hashlib.sha256(raw).hexdigest(), len(raw), mutable)
 
 
-def read_manifest(transport, module, node, *, cached_records=None):
+def read_manifest_head(transport, node):
     head_raw = transport.read(remote_path("head", node=node), 2048, missing=True)
     if head_raw is None:
-        return {}, None
+        return [], None
     head = parsed(head_raw)
     if (not isinstance(head, dict) or set(head) != {"schema_version", "node", "manifest_sha256"}
             or type(head["schema_version"]) is not int or head["schema_version"] != 1
@@ -452,12 +514,25 @@ def read_manifest(transport, module, node, *, cached_records=None):
         digest(item)
     if hashes != sorted(set(hashes)):
         raise TransferError("Manifest record hashes must be sorted and unique")
+    return hashes, head_raw
+
+
+def read_records(transport, module, hashes, *, cached_records=None, metadata=None):
     records, total = {}, 0
     for item in hashes:
-        if cached_records is not None and item in cached_records:
+        if metadata is not None:
+            if item not in metadata:
+                raise TransferError("Advertised remote record is missing")
+            size, checksum = metadata[item]
+            if checksum and checksum != item:
+                raise TransferError("Remote record checksum differs")
+        if (cached_records is not None and item in cached_records
+                and (metadata is None or checksum == item)):
             record_raw = module.canonical_bytes(cached_records[item])
         else:
             record_raw = transport.read(remote_path("record", item), MAX_RECORD)
+        if metadata is not None and len(record_raw) != size:
+            raise TransferError("Remote record size differs")
         total += len(record_raw) + len(item) + 8
         if len(record_raw) > MAX_RECORD or total > MAX_CATALOG or hashlib.sha256(record_raw).hexdigest() != item:
             raise TransferError("Catalog exceeds bounds or record checksum differs")
@@ -465,7 +540,12 @@ def read_manifest(transport, module, node, *, cached_records=None):
         if module.record_hash(record) != item or module.canonical_bytes(record) != record_raw:
             raise TransferError("Remote record is not canonical")
         records[item] = record
-    return checked_records(module, records), head_raw
+    return checked_records(module, records)
+
+
+def read_manifest(transport, module, node, *, cached_records=None):
+    hashes, head_raw = read_manifest_head(transport, node)
+    return read_records(transport, module, hashes, cached_records=cached_records), head_raw
 
 
 def have_object(store, record):
@@ -554,17 +634,28 @@ def exchange(config, module, store, transport, state, selected=None):
     if selected is not None:
         digest(selected)
     local = checked_records(module, store.records())
-    # Manifest membership plus matching canonical local bytes resolves unrelated
-    # metadata. The selected record itself must always be read from Drive.
-    cached_records = local.copy() if selected is not None else None
-    if cached_records is not None:
-        cached_records.pop(selected, None)
-    own, old_head = read_manifest(transport, module, config["node"], cached_records=cached_records)
-    remote = {}
     nodes = config["peers"] if config["role"] == "hub" else [config["hub"]]
-    for node in nodes:
-        records, _ = read_manifest(transport, module, node, cached_records=cached_records)
-        remote.update(records)
+    remote = {}
+    if selected is None:
+        # Capture advertised membership before listing. A concurrent publisher
+        # may add other records; those do not change these manifest snapshots.
+        snapshots = {node: read_manifest_head(transport, node) for node in [config["node"]] + nodes}
+        wanted = {sha for hashes, _ in snapshots.values() for sha in hashes}
+        metadata = transport.record_metadata(wanted) if wanted else {}
+        own_hashes, old_head = snapshots[config["node"]]
+        own = read_records(transport, module, own_hashes, cached_records=local, metadata=metadata)
+        for node in nodes:
+            records = read_records(transport, module, snapshots[node][0], cached_records=local, metadata=metadata)
+            remote.update(records)
+    else:
+        # The selected record itself must always be read from Drive. Unrelated
+        # manifest entries retain the selected-operation warm-cache semantics.
+        cached_records = dict(local)
+        cached_records.pop(selected, None)
+        own, old_head = read_manifest(transport, module, config["node"], cached_records=cached_records)
+        for node in nodes:
+            records, _ = read_manifest(transport, module, node, cached_records=cached_records)
+            remote.update(records)
     checked_records(module, dict(local, **remote, **{k: v for k, v in own.items() if k not in remote}))
     # A node's previous publication is also a recoverable source. In particular,
     # a hub with a newly initialized local store must restore its own complete

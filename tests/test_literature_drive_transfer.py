@@ -22,7 +22,7 @@ FAKE_RCLONE = r'''#!/usr/bin/python3
 import hashlib, json, os, pathlib, shutil, sys, time
 base = pathlib.Path(__file__).parent
 args = sys.argv[1:]
-operation = next((value for value in args if value in ('cat', 'copyto')), None)
+operation = next((value for value in args if value in ('cat', 'copyto', 'lsjson')), None)
 if operation is None:
     sys.exit(9)
 i = args.index(operation)
@@ -32,7 +32,76 @@ if mode == 'stderr':
     sys.exit(7)
 if mode == 'timeout':
     time.sleep(5)
-if operation == 'cat':
+if operation == 'lsjson':
+    relative = args[i + 1].split(':', 1)[1]
+    source = base / 'cloud' / relative
+    if not source.is_dir():
+        sys.exit(3)
+    entries = []
+    for path in sorted(source.iterdir()):
+        raw = path.read_bytes() if path.is_file() else b''
+        entries.append({'Path': path.name, 'Name': path.name, 'IsDir': path.is_dir(),
+                        'Size': len(raw), 'ID': 'synthetic-' + path.name[:-5],
+                        'Hashes': {'sha256': hashlib.sha256(raw).hexdigest()}})
+    if entries and mode.startswith('listing-'):
+        if mode == 'listing-missing':
+            entries.pop(0)
+        elif mode in ('listing-duplicate', 'listing-duplicate-bad-checksum',
+                      'listing-duplicate-no-checksum', 'listing-duplicate-bad-size'):
+            duplicate = dict(entries[0], ID='synthetic-duplicate-id')
+            if mode == 'listing-duplicate-bad-checksum':
+                duplicate['Hashes'] = {'sha256': '0' * 64}
+            elif mode == 'listing-duplicate-no-checksum':
+                duplicate['Hashes'] = {}
+            elif mode == 'listing-duplicate-bad-size':
+                duplicate['Size'] += 1
+            entries.append(duplicate)
+        elif mode == 'listing-duplicate-id' and len(entries) > 1:
+            entries[1]['ID'] = entries[0]['ID']
+        elif mode == 'listing-no-checksum':
+            for entry in entries:
+                entry.pop('Hashes')
+        elif mode == 'listing-empty-checksum':
+            for entry in entries:
+                entry['Hashes']['sha256'] = ''
+        elif mode == 'listing-bad-checksum':
+            entries[0]['Hashes']['sha256'] = '0' * 64
+        elif mode == 'listing-malformed-checksum':
+            entries[0]['Hashes']['sha256'] = None
+        elif mode == 'listing-bad-size':
+            entries[0]['Size'] += 1
+        elif mode == 'listing-bool-size':
+            entries[0]['Size'] = True
+        elif mode == 'listing-path-escape':
+            entries[0]['Path'] = '../' + entries[0]['Name']
+        elif mode == 'listing-directory':
+            entries[0]['IsDir'] = True
+        elif mode == 'listing-malformed':
+            entries = {'entries': entries}
+    if mode == 'listing-unrelated-huge':
+        entries.extend({'Path': 'unrelated-' + str(n), 'Name': 'unrelated-' + str(n),
+                        'Unused': 'x' * 4096} for n in range(128))
+    unfiltered_bytes = len(json.dumps(entries))
+    wanted = None
+    listing_args = args[i + 2:]
+    if '--files-from-raw' in args:
+        selection_path = pathlib.Path(args[args.index('--files-from-raw') + 1])
+        wanted = selection_path.read_text().splitlines()
+        if isinstance(entries, list):
+            entries = [entry for entry in entries if entry.get('Path') in wanted]
+        listing_args = ['<wanted-list>' if value == str(selection_path) else value for value in listing_args]
+    if mode == 'listing-unrelated-in-output':
+        entries.extend([{'Name': 'unrelated-folder', 'IsDir': True},
+                        {'Name': 'f' * 64 + '.json', 'Size': False},
+                        {'Name': 'f' * 64 + '.json', 'Hashes': None}])
+    with (base / 'listings.jsonl').open('a') as stream:
+        stream.write(json.dumps({'path': relative, 'args': listing_args, 'wanted': wanted,
+                                 'unfiltered_bytes': unfiltered_bytes}) + '\n')
+    if mode == 'listing-oversize':
+        sys.stdout.write(' ' * (32 * 1024 * 1024 + 1))
+    else:
+        sys.stdout.write(json.dumps(entries))
+elif operation == 'cat':
     relative = args[i + 1].split(':', 1)[1]
     source = base / 'cloud' / relative
     if not source.exists():
@@ -185,6 +254,196 @@ class DriveTransferTests(unittest.TestCase):
         self.sync("worker")
         after = {str(path.relative_to(self.cloud)): path.read_bytes() for path in self.cloud.rglob("*") if path.is_file()}
         self.assertEqual(before, after)
+
+    def test_full_catalog_one_record_cli_canary_verifies_remote_metadata_and_persistence(self):
+        record = self.add("central")
+        sha = self.store_module.record_hash(record)
+        raw = self.store_module.canonical_bytes(record)
+        result = self.cli("central", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.cloud / self.transfer.remote_path("record", sha)).read_bytes(), raw)
+        self.assertEqual((self.cloud / self.transfer.remote_path("object", record["object_sha256"])).read_bytes(),
+                         self.source.read_bytes())
+        # Cold import must read the new body, even when listing supplies its hash.
+        reads = self.base / "reads.jsonl"
+        reads.write_text("")
+        cold = self.cli("worker", "sync")
+        self.assertEqual(cold.returncode, 0, cold.stderr)
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertIn(self.transfer.remote_path("record", sha), paths)
+        self.assertEqual(self.store("worker").records(), {sha: record})
+        self.assertFalse(self.transfer.have_object(self.store("worker"), record))
+        before = self.cloud_snapshot()
+        reads.write_text("")
+        (self.base / "listings.jsonl").write_text("")
+        warm = self.cli("worker", "sync")
+        self.assertEqual(warm.returncode, 0, warm.stderr)
+        receipt = json.loads(warm.stdout)
+        status = Path(self.configs["worker"]["root"]) / ".drive-transfer/status.json"
+        self.assertEqual(json.loads(status.read_bytes()), receipt)
+        self.assertEqual((receipt["status"], receipt["scope"], receipt["catalog_records"]),
+                         ("ok", "full-catalog", 1))
+        self.assertEqual(self.store("worker").records(), {sha: record})
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertFalse(any(path.startswith("records/") for path in paths))
+        listings = [json.loads(line) for line in (self.base / "listings.jsonl").read_text().splitlines()]
+        self.assertEqual(len(listings), 1)
+        self.assertEqual(listings[0]["path"], "records")
+        self.assertEqual(listings[0]["wanted"], [sha + ".json"])
+        self.assertEqual(listings[0]["args"], ["--max-depth", "1", "--disable", "ListR",
+                                              "--files-from-raw", "<wanted-list>",
+                                              "--hash-type", "SHA-256", "--no-modtime", "--no-mimetype"])
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_warm_full_catalog_cli_batches_metadata_with_one_new_record(self):
+        records = [self.add("central", identifier="doi:10.1234/catalog-" + str(i)) for i in range(32)]
+        self.assertEqual(self.cli("central", "sync").returncode, 0)
+        self.assertEqual(self.cli("worker", "sync").returncode, 0)
+        new = self.add("central", payload=b"New synthetic payload", identifier="doi:10.1234/new")
+        new_sha = self.store_module.record_hash(new)
+        self.sync("central", new_sha)
+        reads = self.base / "reads.jsonl"
+        reads.write_text("")
+        (self.base / "listings.jsonl").write_text("")
+        before = self.cloud_snapshot()
+        result = self.cli("worker", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["catalog_records"], 33)
+        self.assertEqual(receipt["downloaded_objects"], 0)
+        self.assertEqual(receipt["uploaded_objects"], 0)
+        self.assertEqual(self.store("worker").records(),
+                         {self.store_module.record_hash(r): r for r in records + [new]})
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertEqual([p for p in paths if p.startswith("records/")],
+                         [self.transfer.remote_path("record", new_sha)])
+        self.assertEqual(len((self.base / "listings.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_full_catalog_missing_hash_uses_bounded_record_read(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        sha = self.store_module.record_hash(record)
+        for mode in ("listing-no-checksum", "listing-empty-checksum"):
+            with self.subTest(mode=mode):
+                (self.base / "fault").write_text(mode)
+                (self.base / "reads.jsonl").write_text("")
+                self.sync("worker")
+                paths = [json.loads(line)["path"] for line in (self.base / "reads.jsonl").read_text().splitlines()]
+                self.assertIn(self.transfer.remote_path("record", sha), paths)
+        path = self.cloud / self.transfer.remote_path("record", sha)
+        path.write_bytes(path.read_bytes().replace(b"synthetic", b"damagedxx", 1))
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("worker")
+
+    def test_full_catalog_refuses_missing_ambiguous_or_invalid_listing_before_changes(self):
+        self.add("central")
+        self.add("central", identifier="doi:10.1234/second")
+        self.sync("central")
+        self.sync("worker")
+        before, local = self.cloud_snapshot(), self.store("worker").records()
+        for mode in ("listing-missing", "listing-duplicate-id", "listing-bad-checksum",
+                     "listing-duplicate-bad-checksum", "listing-duplicate-no-checksum", "listing-duplicate-bad-size",
+                     "listing-malformed-checksum", "listing-bad-size", "listing-bool-size",
+                     "listing-path-escape", "listing-directory", "listing-malformed", "listing-oversize"):
+            with self.subTest(mode=mode):
+                (self.base / "fault").write_text(mode)
+                result = self.cli("worker", "sync")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(self.store("worker").records(), local)
+                self.assertEqual(self.cloud_snapshot(), before)
+                status = Path(self.configs["worker"]["root"]) / ".drive-transfer/status.json"
+                self.assertEqual(json.loads(status.read_bytes())["status"], "failed")
+
+    def test_warm_full_catalog_rejects_actual_remote_body_damage_or_removal(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        path = self.cloud / self.transfer.remote_path("record", self.store_module.record_hash(record))
+        original = path.read_bytes()
+        for damaged in (False, True):
+            with self.subTest(damaged=damaged):
+                if damaged:
+                    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                else:
+                    path.unlink()
+                with self.assertRaises(self.transfer.TransferError):
+                    self.sync("worker")
+
+    def test_empty_full_catalog_does_not_require_a_records_directory(self):
+        for node in ("central", "worker", "central"):
+            result = self.cli(node, "sync")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["catalog_records"], 0)
+        self.assertFalse((self.cloud / "records").exists())
+        self.assertFalse((self.base / "listings.jsonl").exists())
+
+    def test_full_catalog_ignores_unreferenced_invalid_and_duplicate_entries(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        (self.cloud / "records/unrelated-folder").mkdir()
+        (self.cloud / "records/unrelated.txt").write_text("Unreferenced synthetic text")
+        (self.cloud / "records" / ("e" * 64 + ".json")).write_text("Not a catalog record")
+        before = self.cloud_snapshot()
+        (self.base / "fault").write_text("listing-unrelated-in-output")
+        result = self.cli("worker", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.store("worker").records(), {self.store_module.record_hash(record): record})
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_full_catalog_filters_unrelated_output_before_run_byte_accounting(self):
+        self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        (self.base / "fault").write_text("listing-unrelated-huge")
+        self.configs["worker"]["max_run_bytes"] = 4096
+        result = self.cli("worker", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(json.loads(result.stdout)["transferred_bytes"], 4096)
+        listing = json.loads((self.base / "listings.jsonl").read_text().splitlines()[-1])
+        self.assertGreater(listing["unfiltered_bytes"], 4096)
+        self.assertEqual(len(listing["wanted"]), 1)
+        self.assertNotIn("--no-traverse", listing["args"])
+
+    def test_full_catalog_equivalent_duplicates_allow_warm_and_cold_records(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        sha = self.store_module.record_hash(record)
+        (self.base / "fault").write_text("listing-duplicate")
+        before = self.cloud_snapshot()
+        for node in ("worker", "other"):
+            with self.subTest(node=node):
+                (self.base / "reads.jsonl").write_text("")
+                result = self.cli(node, "sync")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.store(node).records(), {sha: record})
+                paths = [json.loads(line)["path"] for line in (self.base / "reads.jsonl").read_text().splitlines()]
+                record_reads = [p for p in paths if p.startswith("records/")]
+                self.assertEqual(record_reads, [] if node == "worker" else [self.transfer.remote_path("record", sha)])
+        # Only the new cache's empty publication was added; existing cloud bytes survive.
+        after = self.cloud_snapshot()
+        self.assertTrue(all(after[path] == raw for path, raw in before.items()))
+
+    def test_full_catalog_preserves_peer_publication_after_manifest_snapshot(self):
+        first = self.add("worker")
+        self.sync("worker")
+        second = self.add("worker", identifier="doi:10.1234/concurrent")
+        owner = self
+
+        class ConcurrentPublication(self.transfer.RcloneTransport):
+            def record_metadata(self, wanted):
+                owner.sync("worker", owner.store_module.record_hash(second))
+                return super().record_metadata(wanted)
+
+        self.transfer.run(self.configs["central"], transport_factory=ConcurrentPublication)
+        self.assertEqual(set(self.store("central").records()), {self.store_module.record_hash(first)})
+        self.sync("central")
+        self.assertEqual(set(self.store("central").records()),
+                         {self.store_module.record_hash(r) for r in (first, second)})
+        self.assertEqual(self.store("central").verify()["missing_objects"], [])
 
     def test_duplicate_name_canary_cli_upload_and_get_read_one_exact_object(self):
         record = self.add("worker")

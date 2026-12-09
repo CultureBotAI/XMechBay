@@ -17,8 +17,27 @@ For a single-record sync, the transport verifies each participating head and
 manifest. It resolves unrelated record hashes from matching canonical local
 metadata when available and reads unknown records from Drive. The receipt
 covers the selected record and its payload on Drive. It does not attest that
-unrelated cached entries are still present remotely. A full sync still reads
-every advertised record. A cold catalog may require substantially more reads.
+unrelated cached entries are still present remotely.
+
+A full sync captures each participating head and manifest, then enumerates the
+fixed records directory once, within the existing byte and time bounds. A private
+wanted-name file filters rclone's output before byte accounting; unrelated entries
+are outside the captured catalog. Every advertised record must be present.
+Known canonical local metadata can replace a body download only when its SHA-256
+and size match the server's SHA-256 and size. Unknown records, or records without
+a server SHA-256, still require bounded body reads and canonical validation.
+Distinct file IDs with the same name are accepted only when every duplicate has
+the expected strong SHA-256 and the same valid size. Conflicting or unverifiable
+duplicates, missing records and corrupt or malformed matching entries refuse the
+run. No MD5 fallback or deletion is performed. Records added by concurrent publishers outside the
+captured manifests are left for a later sync. Empty catalogs need no records
+directory. A cold catalog may require substantially more reads.
+
+This optimization only reduces verification reads for already published records.
+Publishing a local backlog still uploads and reads back each new record (and any
+new payload) individually before updating the head. A large unpublished backlog
+can therefore still exceed the run deadline. Failed runs do not claim a complete
+publication; this change does not add publication batching or resume checkpoints.
 
 A lookup for a new publication also reuses unrelated metadata from the local
 catalog. It reads new matching records from Drive, checks for conflicting
