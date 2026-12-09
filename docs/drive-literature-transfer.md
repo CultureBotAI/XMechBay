@@ -20,13 +20,16 @@ covers the selected record and its payload on Drive. It does not attest that
 unrelated cached entries are still present remotely.
 
 A full sync captures each participating head and manifest, then enumerates the
-fixed records directory once, within the existing byte and time bounds. Every
-advertised record must be present with an unambiguous name and file identity.
+fixed records directory once, within the existing byte and time bounds. A private
+wanted-name file filters rclone's output before byte accounting; unrelated entries
+are outside the captured catalog. Every advertised record must be present.
 Known canonical local metadata can replace a body download only when its SHA-256
 and size match the server's SHA-256 and size. Unknown records, or records without
 a server SHA-256, still require bounded body reads and canonical validation.
-Missing, duplicate, corrupt or malformed entries refuse the run. No MD5 fallback
-or deletion is performed. Records added by concurrent publishers outside the
+Distinct file IDs with the same name are accepted only when every duplicate has
+the expected strong SHA-256 and the same valid size. Conflicting or unverifiable
+duplicates, missing records and corrupt or malformed matching entries refuse the
+run. No MD5 fallback or deletion is performed. Records added by concurrent publishers outside the
 captured manifests are left for a later sync. Empty catalogs need no records
 directory. A cold catalog may require substantially more reads.
 

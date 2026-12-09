@@ -399,43 +399,66 @@ class RcloneTransport:
             stream.seek(0)
             return stream.read(limit + 1)
 
-    def record_metadata(self):
+    def record_metadata(self, wanted):
         """Enumerate the fixed records directory once, retaining duplicate evidence.
 
         Drive supplies SHA-256 for binary files in its normal listing response.
         No per-file stat, recursive traversal, or payload download is needed.
         """
-        with staged(self.state) as (_, stream):
-            code = self.run(["lsjson", self.config["remote"] + ":records",
-                             "--max-depth", "1", "--disable", "ListR",
-                             "--hash-type", "SHA-256", "--no-modtime", "--no-mimetype"],
-                            stream, MAX_CATALOG)
-            if code:
-                raise TransferError("Remote catalog listing failed")
-            stream.seek(0)
-            entries = parsed(stream.read(MAX_CATALOG + 1))
+        names = {digest(sha) + ".json" for sha in wanted}
+        if not names:
+            return {}
+        selection = ("\n".join(sorted(names)) + "\n").encode("ascii")
+        if len(selection) > MAX_CATALOG:
+            raise TransferError("Catalog selection exceeds its bound")
+        if shutil.disk_usage(self.state).free < self.config["min_free_bytes"] + len(selection):
+            raise TransferError("Free-space reserve would be exceeded")
+        with staged(self.state) as (selection_path, selected):
+            selected.write(selection)
+            selected.flush()
+            with staged(self.state) as (_, stream):
+                # Ordinary traversal preserves duplicate names. --no-traverse
+                # would instead stat one arbitrary object for each wanted name.
+                code = self.run(["lsjson", self.config["remote"] + ":records",
+                                 "--max-depth", "1", "--disable", "ListR",
+                                 "--files-from-raw", str(selection_path),
+                                 "--hash-type", "SHA-256", "--no-modtime", "--no-mimetype"],
+                                stream, MAX_CATALOG)
+                if code:
+                    raise TransferError("Remote catalog listing failed")
+                stream.seek(0)
+                entries = parsed(stream.read(MAX_CATALOG + 1))
         if not isinstance(entries, list):
             raise TransferError("Invalid remote catalog listing")
-        records, identities = {}, set()
+        grouped, identities = {}, set()
         for entry in entries:
             if not isinstance(entry, dict):
-                raise TransferError("Invalid remote catalog entry")
+                continue  # Cannot name an advertised entry.
             name, identity = entry.get("Name"), entry.get("ID")
+            path = entry.get("Path")
+            if not ((isinstance(name, str) and name in names) or (isinstance(path, str) and path in names)):
+                continue  # Unreferenced objects cannot invalidate this snapshot.
             size, hashes = entry.get("Size"), entry.get("Hashes", {})
-            if (not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}\.json", name)
-                    or entry.get("Path") != name or entry.get("IsDir") is not False
+            if (not isinstance(name, str) or name not in names
+                    or path != name or entry.get("IsDir") is not False
                     or not isinstance(identity, str) or not DRIVE_ID.fullmatch(identity)
                     or type(size) is not int or not 0 <= size <= MAX_RECORD
                     or not isinstance(hashes, dict) or set(hashes) - {"sha256"}):
                 raise TransferError("Invalid remote catalog entry")
             sha = name[:-5]
-            if sha in records or identity in identities:
+            if identity in identities:
                 raise TransferError("Ambiguous remote catalog entry")
             checksum = hashes.get("sha256", "")
             if checksum != "":
                 digest(checksum)
-            records[sha] = (size, checksum)
+            grouped.setdefault(sha, []).append((size, checksum))
             identities.add(identity)
+        records = {}
+        for sha, values in grouped.items():
+            size, checksum = values[0]
+            if len(values) > 1 and (checksum != sha or any(value != (size, sha) for value in values)):
+                raise TransferError("Conflicting or unverifiable duplicate record")
+            records[sha] = (size, checksum)
         return records
 
     def upload(self, path, source, expected_sha, size, mutable=False):
@@ -617,7 +640,8 @@ def exchange(config, module, store, transport, state, selected=None):
         # Capture advertised membership before listing. A concurrent publisher
         # may add other records; those do not change these manifest snapshots.
         snapshots = {node: read_manifest_head(transport, node) for node in [config["node"]] + nodes}
-        metadata = transport.record_metadata() if any(hashes for hashes, _ in snapshots.values()) else {}
+        wanted = {sha for hashes, _ in snapshots.values() for sha in hashes}
+        metadata = transport.record_metadata(wanted) if wanted else {}
         own_hashes, old_head = snapshots[config["node"]]
         own = read_records(transport, module, own_hashes, cached_records=local, metadata=metadata)
         for node in nodes:
