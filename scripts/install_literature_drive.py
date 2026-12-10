@@ -36,6 +36,7 @@ LABEL = "org.xmechbay.literature-drive"
 SOURCES = ("literature_store.py", "literature_drive_transfer.py")
 PYTHON = "/usr/bin/python3"
 DEFAULT_INTERVAL = 900
+DEFAULT_PUBLISH_LIMIT = 1
 
 
 def encoded(value):
@@ -86,9 +87,11 @@ def parse_config(raw):
     return value
 
 
-def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL):
+def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL, publish_limit=DEFAULT_PUBLISH_LIMIT):
     if type(interval) is not int or not 300 <= interval <= 86400:
         raise ValueError("Interval must be between 300 and 86400 seconds")
+    if type(publish_limit) is not int or not 1 <= publish_limit <= runtime.MAX_PUBLISH_LIMIT:
+        raise ValueError(f"Publish limit must be between 1 and {runtime.MAX_PUBLISH_LIMIT} records")
     home, root = absolute(home), absolute(root)
     hashes = {name: hashlib.sha256(bundle[name]).hexdigest() for name in SOURCES}
     digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
@@ -107,7 +110,7 @@ def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL):
     plist_path = home / "Library" / "LaunchAgents" / (LABEL + ".plist")
     disjoint_roots(plist_path.parent, config["root"])
     args = [PYTHON, "-E", "-s", "-B", str(release / SOURCES[1]),
-            "--config", str(config_path), "sync"]
+            "--config", str(config_path), "sync", "--publish-limit", str(publish_limit)]
     plist = {
         "Label": LABEL, "ProgramArguments": args, "RunAtLoad": True,
         "StartInterval": interval, "ProcessType": "Background", "Umask": 0o077,
@@ -119,12 +122,12 @@ def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL):
             "store": config["root"], "role": config["role"], "node": config["node"],
             "config_path": str(config_path), "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
             "release": str(release), "release_sha256": digest, "source_sha256": hashes,
-            "plist_path": str(plist_path), "plist": plist,
+            "publish_limit": publish_limit, "plist_path": str(plist_path), "plist": plist,
             "oauth_configuration_copied": False, "cloud_access_performed": False}
     return plan, config_bytes
 
 
-def build_plan(config_path, root, home=None, interval=DEFAULT_INTERVAL, source_dir=None):
+def build_plan(config_path, root, home=None, interval=DEFAULT_INTERVAL, source_dir=None, *, publish_limit=DEFAULT_PUBLISH_LIMIT):
     config_path = absolute(config_path)
     require_private_directory(config_path.parent)
     private_file(config_path)
@@ -134,7 +137,7 @@ def build_plan(config_path, root, home=None, interval=DEFAULT_INTERVAL, source_d
     bundle = {name: read_file(source_dir / name) for name in SOURCES}
     runtime = runtime_module(bundle, source_dir)
     config = parse_config(read_file(config_path, 1024 * 1024))
-    plan, content = make_plan(home or Path.home(), root, config, bundle, runtime, interval)
+    plan, content = make_plan(home or Path.home(), root, config, bundle, runtime, interval, publish_limit)
     return plan, content, bundle, runtime
 
 
@@ -155,20 +158,25 @@ def verify_release(plan, bundle):
     return True
 
 
-def owned_plist(path, root):
+def owned_plist(path, root, max_publish_limit):
     private_file(path)
     if not path.exists():
         return None
     content = read_file(path)
     value = plistlib.loads(content)
     args = value.get("ProgramArguments", [])
-    if (value.get("Label") != LABEL or len(args) != 8
+    if (value.get("Label") != LABEL or not isinstance(args, list)
+            or args[5:8] != ["--config", str(root / "config.json"), "sync"]
             or args[:4] != [PYTHON, "-E", "-s", "-B"]):
+        raise ValueError("Existing LaunchAgent is not owned by this installer")
+    # Legacy schedules ended at "sync". Bounded schedules use canonical decimal argv.
+    options = args[8:]
+    if options and (len(options) != 2 or options[0] != "--publish-limit"
+                    or options[1] not in map(str, range(1, max_publish_limit + 1))):
         raise ValueError("Existing LaunchAgent is not owned by this installer")
     source = Path(args[4])
     if (source.name != SOURCES[1] or source.parent.parent != root / "releases"
-            or not re.fullmatch(r"[0-9a-f]{64}", source.parent.name)
-            or args[5:] != ["--config", str(root / "config.json"), "sync"]):
+            or not re.fullmatch(r"[0-9a-f]{64}", source.parent.name)):
         raise ValueError("Existing LaunchAgent belongs to another installation")
     return content
 
@@ -226,7 +234,8 @@ def install(plan, config_bytes, bundle, runtime, uid, prepare=False):
         raise ValueError("Installation UID differs from the current user")
     config = parse_config(config_bytes)
     home = Path(plan["plist_path"]).parents[2]
-    checked, content = make_plan(home, plan["root"], config, bundle, runtime, plan["plist"]["StartInterval"])
+    checked, content = make_plan(home, plan["root"], config, bundle, runtime,
+                                 plan["plist"]["StartInterval"], plan["publish_limit"])
     if checked != plan or content != config_bytes:
         raise ValueError("Installation plan differs from its captured inputs")
     root = Path(plan["root"])
@@ -236,7 +245,7 @@ def install(plan, config_bytes, bundle, runtime, uid, prepare=False):
         if directory.exists():
             require_private_directory(directory)
     check_path(plist_path.parent, directory=True)
-    old_plist = owned_plist(plist_path, root)
+    old_plist = owned_plist(plist_path, root, runtime.MAX_PUBLISH_LIMIT)
     private_file(config_path)
     for path in (root / "preparation.json", root / "installation.json",
                  root / "logs" / "stdout.log", root / "logs" / "stderr.log"):
@@ -304,6 +313,8 @@ def main(argv=None):
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
+    parser.add_argument("--publish-limit", type=int, default=DEFAULT_PUBLISH_LIMIT,
+                        help="maximum new records to publish per scheduled run (default: 1)")
     phase = parser.add_mutually_exclusive_group()
     phase.add_argument("--prepare", action="store_true", help="write pinned runtime/config without creating or loading a schedule")
     phase.add_argument("--apply", action="store_true", help="activate the matching prepared runtime/config after the single-record canary")
@@ -313,7 +324,8 @@ def main(argv=None):
     home = Path.home()
     root = args.root or home / ".local/share/xmechbay/literature-drive"
     try:
-        plan, content, bundle, runtime = build_plan(args.config, root, home, args.interval)
+        plan, content, bundle, runtime = build_plan(args.config, root, home, args.interval,
+                                                    publish_limit=args.publish_limit)
         result = (install(plan, content, bundle, runtime, os.getuid(), prepare=args.prepare)
                   if args.prepare or args.apply else plan)
         print(json.dumps(result, indent=2, sort_keys=True))

@@ -103,7 +103,10 @@ class DriveInstallerTests(unittest.TestCase):
         receipt = self.install()
         self.assertEqual(receipt["action"], "installed")
         self.assertEqual(Path(self.plan["config_path"]).read_bytes(), self.content)
-        self.assertEqual(plistlib.loads(Path(self.plan["plist_path"]).read_bytes()), self.plan["plist"])
+        installed_plist = plistlib.loads(Path(self.plan["plist_path"]).read_bytes())
+        self.assertEqual(installed_plist, self.plan["plist"])
+        self.assertEqual(installed_plist["ProgramArguments"][5:],
+                         ["--config", self.plan["config_path"], "sync", "--publish-limit", "1"])
         self.assertEqual(json.loads((self.root / "installation.json").read_bytes()), receipt)
         self.assertEqual(self.oauth.read_bytes(), original_oauth)
         self.assertEqual(before_store, {str(path.relative_to(self.data)): path.stat().st_mtime_ns for path in self.data.rglob("*")})
@@ -173,6 +176,67 @@ class DriveInstallerTests(unittest.TestCase):
         self.assertEqual(Path(updated["config_path"]).read_bytes(), content)
         self.assertFalse(Path(updated["plist_path"]).exists())
         self.assertEqual(self.install(updated, content)["action"], "installed")
+
+    def test_legacy_unbounded_schedule_upgrades_after_explicit_retirement(self):
+        path = Path(self.plan["plist_path"])
+        path.parent.mkdir(parents=True)
+        old_source = self.root / "releases" / ("a" * 64) / installer.SOURCES[1]
+        legacy_args = [installer.PYTHON, "-E", "-s", "-B", str(old_source),
+                       "--config", self.plan["config_path"], "sync"]
+        legacy = plistlib.dumps(dict(self.plan["plist"], ProgramArguments=legacy_args))
+        path.write_bytes(legacy)
+        path.chmod(0o600)
+        self.launchd.loaded = True
+        with self.assertRaisesRegex(RuntimeError, "Loaded job differs"):
+            self.install()
+        self.launchd.loaded = False
+        with self.assertRaisesRegex(RuntimeError, "Retire the existing owned schedule"):
+            self.install(prepare=True)
+        retired = self.home / "retired.plist"
+        path.rename(retired)
+        self.install(prepare=True)
+        self.assertEqual(self.install()["action"], "installed")
+        self.assertEqual(plistlib.loads(path.read_bytes()), self.plan["plist"])
+        self.assertEqual(retired.read_bytes(), legacy)
+
+    def test_unknown_schedule_arguments_are_refused(self):
+        path = Path(self.plan["plist_path"])
+        path.parent.mkdir(parents=True)
+        common = self.plan["plist"]["ProgramArguments"][:8]
+        for suffix in (["--publish-limit"], ["--publish-limit", "0"], ["--publish-limit", "101"],
+                       ["--publish-limit", "05"], ["--publish-limit", "+1"], ["--publish-limit", 1],
+                       ["--publish-limit", "1", "--publish-limit", "1"], ["--other"]):
+            with self.subTest(suffix=suffix):
+                path.write_bytes(plistlib.dumps(dict(self.plan["plist"], ProgramArguments=common + suffix)))
+                path.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, "not owned"):
+                    self.install(prepare=True)
+        self.assertEqual(self.launchd.calls, [])
+
+    def test_custom_scheduled_limit_is_pinned_from_cli_plan_to_activation(self):
+        with mock.patch.object(installer.Path, "home", return_value=self.home), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            code = installer.main(["--config", str(self.input), "--root", str(self.root), "--publish-limit", "100"])
+        self.assertEqual(code, 0)
+        custom = json.loads(output.getvalue())
+        self.assertEqual(custom["publish_limit"], 100)
+        self.assertEqual(custom["plist"]["ProgramArguments"][-2:], ["--publish-limit", "100"])
+        self.launchd = FakeLaunchd(custom)
+        self.install(custom, prepare=True)
+        with self.assertRaisesRegex(RuntimeError, "Prepared installation differs"):
+            self.install()
+        self.assertEqual(self.install(custom)["action"], "installed")
+        self.assertEqual(plistlib.loads(Path(custom["plist_path"]).read_bytes()), custom["plist"])
+        self.assertEqual(self.install(custom)["action"], "unchanged")
+        with self.assertRaisesRegex(RuntimeError, "Loaded job differs"):
+            self.install()
+
+    def test_publish_limit_requires_an_integer_within_the_runtime_bound(self):
+        for value in (0, -1, 101, True, 1.5, "5"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Publish limit"):
+                installer.make_plan(self.home, self.root, self.config, self.bundle,
+                                    self.runtime, publish_limit=value)
+        self.assertFalse(self.root.exists())
 
     def test_failed_launchctl_inspection_does_not_prove_absence(self):
         def unknown(*args, required=True):

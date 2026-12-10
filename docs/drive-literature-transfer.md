@@ -33,11 +33,34 @@ run. No MD5 fallback or deletion is performed. Records added by concurrent publi
 captured manifests are left for a later sync. Empty catalogs need no records
 directory. A cold catalog may require substantially more reads.
 
-This optimization only reduces verification reads for already published records.
-Publishing a local backlog still uploads and reads back each new record (and any
-new payload) individually before updating the head. A large unpublished backlog
-can therefore still exceed the run deadline. Failed runs do not claim a complete
-publication; this change does not add publication batching or resume checkpoints.
+Use `sync --publish-limit N` for recurring updates. Each run takes up to N
+distinct records from the captured backlog. A hub recovers any missing pieces
+of its own prior publication first, imports peer records with their payloads,
+and adds them to its cumulative head. A cache imports the hub's catalog and
+abstracts; PDFs and other source objects stay on demand. Each new head entry
+requires a verified remote payload and canonical record, followed by readback
+of its manifest and head. If a later unit fails, the next invocation discovers
+the earlier committed units from the head. Plain `sync` continues to publish
+the full batch with one final head update.
+
+Queue discovery uses file metadata to identify missing local payloads. Each
+chosen unit verifies the bytes it uses. When one verified payload restores
+several records whose metadata is already installed, their incoming count
+drops together. A cumulative head also requires verification of any inherited
+record lacking a server SHA-256 before the head can advance. To report a
+drained snapshot, the runtime checks the required local payloads by hash,
+reusing checks already performed during that run.
+
+Bounded receipts have scope `bounded-catalog`. A successful unit-limited run
+exits zero and reports `partial` while work from its snapshot remains. Inspect
+`remaining_incoming_records` and `remaining_publication_records`; a forwarded
+record can appear in both queues. `added_to_manifest` counts confirmed head
+additions in this run. `ok` means the node has drained its current snapshot.
+Each peer observes the new head during its own run. An error exits nonzero
+with status `failed`; after a checkpoint the receipt retains the last confirmed
+manifest. An interruption during a head readback requires the next run to read
+the actual head. One record, its required readbacks, and initial catalog
+inspection still have to fit the configured byte, time and disk budgets.
 
 A lookup for a new publication also reuses unrelated metadata from the local
 catalog. It reads new matching records from Drive, checks for conflicting
@@ -116,12 +139,21 @@ catalog before downloading the payload, then its explicit `get`. A synthetic
 canary proves protocol behavior; it cannot establish cloud authentication,
 VPN routing or provider permissions. A real canary must establish those parts.
 
+For the scheduled path, run one pending unit with the same release, folder,
+interpreter and environment using `sync --publish-limit 1`. Verify the
+receipt, persisted records, exact payloads and cumulative head. The installer
+defaults to one unit per interval. To drain a larger queue, choose a measured
+limit from 1 through 100, allowing time for catalog inspection and per-unit
+readbacks. Pass the same `--publish-limit N` to installer plan, prepare and
+apply. A later scheduled run resumes from verified data after a timeout.
+
 After the real canary passes, apply the installer to the same candidate JSON.
 Apply requires the matching prepared source, configuration and schedule pin;
 it does not itself attest that the cloud canary succeeded.
 This loads `org.xmechbay.literature-drive` with a 15-minute schedule and an
-initial run. The existing SSH LaunchAgent is unaffected. Existing loaded changes
-are refused; stop this specific job before a reviewed update. Configuration and
+initial run. For an upgrade from a plain-sync or bounded schedule, unload
+this job and retain its owned plist outside LaunchAgents before preparing.
+The preparation receipt pins the exact new schedule options. Configuration and
 plist replacements made while unloaded receive adjacent backups.
 
 ## Retrieval and health
