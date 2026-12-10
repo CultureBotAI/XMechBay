@@ -666,25 +666,29 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
         if (checksum and checksum != sha) or (sha in local and size != len(module.canonical_bytes(local[sha]))):
             raise TransferError("Advertised remote record metadata differs")
 
-    # Missing records include catalog-only references to objects this role must
-    # retain. Recheck actual bytes once per locally referenced payload.
+    # File presence is a scheduling hint. A selected unit and the eventual
+    # complete receipt require actual content verification.
     available = {}
 
-    def present(record):
+    def file_present(record):
         obj = record["object_sha256"]
         if obj not in available:
-            available[obj] = have_object(store, record)
+            available[obj] = store.has_object_file(obj)
         return available[obj]
 
     incoming = advertised - local.keys()
+    missing_payloads = {}
     for sha in advertised & local.keys():
-        if (hub or local[sha]["kind"] == "abstract") and not present(local[sha]):
+        if (hub or local[sha]["kind"] == "abstract") and not file_present(local[sha]):
             incoming.add(sha)
+            missing_payloads.setdefault(local[sha]["object_sha256"], set()).add(sha)
     if hub:
         outgoing = (local.keys() | peers) - own
     else:
-        outgoing = {sha for sha in local.keys() - advertised if present(local[sha])}
+        outgoing = {sha for sha in local.keys() - advertised if file_present(local[sha])}
     known_objects = {local[sha]["object_sha256"] for sha in advertised & local.keys()}
+    unchecked_records = {sha for sha in advertised if not metadata[sha][1]}
+    verified_local_objects = set()
 
     # Recover the node's prior publication first, especially a restored hub.
     # A forwarded peer record consumes one unit for both import and publication.
@@ -694,11 +698,18 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
                    remaining_incoming_records=len(incoming), remaining_publication_records=len(outgoing),
                    downloaded_objects=0, uploaded_objects=0, added_to_manifest=0,
                    manifest_sha256=parsed(head)["manifest_sha256"] if head else None)
-    for sha in queue[:limit]:
+    processed = 0
+    for sha in queue:
+        if processed == limit:
+            break
+        if sha not in incoming and sha not in outgoing:
+            continue  # Already restored through another record's verified payload.
+        processed += 1
         if sha in advertised:
             # Reopen the canonical record bytes for this unit, including warm
             # peer records the hub is about to advertise under its own head.
             record = read_records(transport, module, [sha], metadata=metadata)[sha]
+            unchecked_records.discard(sha)
         else:
             record = local[sha]
         obj = record["object_sha256"]
@@ -708,17 +719,25 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
                 checked_records(module, {**local, sha: record})
             if hub or record["kind"] == "abstract":
                 downloaded = ensure_object(store, transport, record, state, config)
-                available[obj] = True
+                verified_local_objects.add(obj)
                 receipt["downloaded_objects"] += int(downloaded)
             store.install_records([record])
             if store.records().get(sha) != record:
                 raise TransferError("Imported record did not persist exactly")
             local[sha] = record
-            incoming.remove(sha)
+            incoming.discard(sha)
+            if obj in verified_local_objects:
+                # Only already-installed metadata was included in this index.
+                incoming.difference_update(missing_payloads.get(obj, ()))
             receipt.update(catalog_records=len(local), remaining_incoming_records=len(incoming))
         if sha in outgoing:
+            inherited = unchecked_records & own
+            if inherited:
+                read_records(transport, module, sorted(inherited), metadata=metadata)
+                unchecked_records.difference_update(inherited)
             if record["size_bytes"] > config["max_object_bytes"] or not have_object(store, record):
                 raise TransferError("New publication requires a complete bounded local object")
+            verified_local_objects.add(obj)
             if sha in advertised or obj in known_objects:
                 if not downloaded:
                     read_verified_object(transport, record, config)
@@ -738,9 +757,14 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
         # A settled bounded run must also resolve any advertised record for
         # which the provider supplied no strong hash. Defer this fallback
         # until after progress is durable, even on a cold provider.
-        unchecked = {sha for sha in advertised if not metadata[sha][1]} - set(queue[:limit])
-        if unchecked:
-            read_records(transport, module, sorted(unchecked), metadata=metadata)
+        if unchecked_records:
+            read_records(transport, module, sorted(unchecked_records), metadata=metadata)
+        for sha, record in local.items():
+            obj = record["object_sha256"]
+            if (hub or (sha in advertised and record["kind"] == "abstract")) and obj not in verified_local_objects:
+                if not have_object(store, record):
+                    raise TransferError("Completed snapshot lacks its required local object")
+                verified_local_objects.add(obj)
     if head is None:
         receipt["manifest_sha256"], _ = publish_manifest(transport, node, own, None)
     return "partial" if incoming or outgoing else "ok"

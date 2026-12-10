@@ -43,6 +43,14 @@ of its manifest and head. If a later unit fails, the next invocation discovers
 the earlier committed units from the head. Plain `sync` continues to publish
 the full batch with one final head update.
 
+Queue discovery uses file metadata to identify missing local payloads. Each
+chosen unit verifies the bytes it uses. When one verified payload restores
+several records whose metadata is already installed, their incoming count
+drops together. A cumulative head also requires verification of any inherited
+record lacking a server SHA-256 before the head can advance. To report a
+drained snapshot, the runtime checks the required local payloads by hash,
+reusing checks already performed during that run.
+
 Bounded receipts have scope `bounded-catalog`. A successful unit-limited run
 exits zero and reports `partial` while work from its snapshot remains. Inspect
 `remaining_incoming_records` and `remaining_publication_records`; a forwarded
