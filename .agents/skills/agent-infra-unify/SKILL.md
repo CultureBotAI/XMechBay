@@ -46,10 +46,11 @@ sentence it drops.
 Then open `AGENTS.md`: trim the "Carried from the former ..." section the script
 appended (keep facts that are still true, delete "read CLAUDE.md" prose) and,
 where the text describes where skills live, name the directory that is real
-after convergence: the `skills.canonical` value that
-`python3 scripts/agent_infra_audit.py --json <repo>` reports (`.agents/skills`,
-or `.claude/skills` in the reverse layout). `--skills-canonical` alone does not
-change the direction of an already unified tree; that also takes
+after convergence: `.[0].skills.canonical` in the output of
+`python3 scripts/agent_infra_audit.py --json <repo>` (`.agents/skills`, or
+`.claude/skills` in the reverse layout). If it is `null`, the repository has no
+skills tree: remove any claim that one exists. `--skills-canonical` alone does
+not change the direction of an already unified tree; that also takes
 `--flip-reverse`. Run the repository's own checks. Commit, push, open the pull
 request; merging is the owner's decision.
 
