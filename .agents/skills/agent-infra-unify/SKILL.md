@@ -45,10 +45,13 @@ sentence it drops.
 
 Then open `AGENTS.md`: trim the "Carried from the former ..." section the script
 appended (keep facts that are still true, delete "read CLAUDE.md" prose) and,
-where the text describes where skills live, name the real directory:
-`.agents/skills/` by default, or `.claude/skills/` when you passed
-`--skills-canonical .claude/skills`. Run the repository's own checks. Commit, push,
-open the pull request; merging is the owner's decision.
+where the text describes where skills live, name the directory that is real
+after convergence: the `skills.canonical` value that
+`python3 scripts/agent_infra_audit.py --json <repo>` reports (`.agents/skills`,
+or `.claude/skills` in the reverse layout). `--skills-canonical` alone does not
+change the direction of an already unified tree; that also takes
+`--flip-reverse`. Run the repository's own checks. Commit, push, open the pull
+request; merging is the owner's decision.
 
 ## 4. Verify with the agents themselves (canary)
 

@@ -560,8 +560,11 @@ Read each claw's `report.md`/`summary.json` (named in its brief), act on the
 user decisions, run maintenance with the matching skills (`safe-delete`,
 `fleet-repo-crud-cleanup`, `disk-usage-report`, the tmp-state guard installer),
 and run `observe` again to confirm the findings moved. For every systemic cause
-the run exposes, draft an issue for the right repository and file it only after
-the user's yes, as section 3b requires for `gh issue create`.
+the run exposes, link the open issue that already tracks it (`recommend` marks it
+`tracked`); otherwise draft one for the right repository, checking open issues
+first when the lookup was incomplete (`unverified_offline`, `lookup_failed`).
+File a new issue only after the user's yes, as section 3b requires for
+`gh issue create`.
 
 ## Configuration
 
