@@ -1,6 +1,6 @@
 ---
 name: agy-permissions
-description: Audit an explicitly supplied permissions JSON file and inspect rule-match evidence without changing settings or accessing live accounts.
+description: Audit an explicitly supplied Antigravity (agy) permissions JSON file without changing settings or accessing live accounts. It checks command, unsandboxed, read_file and write_file rules for duplicates, empty payloads and invalid regexes, and shows match evidence for a command against command or unsandboxed rules. Other rule kinds, such as mcp(...), are listed as unrecognized; only the duplicate check applies to them. Use for agy permission prompts and agy rule audits.
 ---
 
 # Permission audit
@@ -23,9 +23,12 @@ Store any live report or input only under ignored `.local/`.
 
 The audit validates `permissions.allow`, `permissions.ask`, and
 `permissions.deny` as lists of strings. It counts command/path/regex rules,
-flags duplicate rules and malformed or unrecognized syntax, and reports the
-size of the serialized rules. This size is **not** the size of a generated
-sandbox profile and cannot establish whether a platform limit will be hit.
+flags duplicate rules and malformed or unrecognized syntax, and reports the size
+of the serialized rules. This size is **not** the size of a generated sandbox
+profile and cannot establish whether a platform limit will be hit. Rule kinds it
+does not parse, such as `mcp(...)`, are listed as unrecognized and get only the
+duplicate check; that does not mean agy rejects them. An entry that is not a
+string stops the whole audit (exit 2).
 
 Command checks inspect `command(...)` rules by default; use `--tool unsandboxed`
 for that separate rule family. Literal payloads receive exact string comparison.
