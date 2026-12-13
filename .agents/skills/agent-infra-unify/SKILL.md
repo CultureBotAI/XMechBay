@@ -44,9 +44,10 @@ changes and lists every untracked or ignored file it will move and every
 sentence it drops.
 
 Then open `AGENTS.md`: trim the "Carried from the former ..." section the script
-appended (keep facts that are still true, delete "read CLAUDE.md" prose) and
-replace references to `.claude/skills/` paths with `.agents/skills/` where the
-text describes where skills live. Run the repository's own checks. Commit, push,
+appended (keep facts that are still true, delete "read CLAUDE.md" prose) and,
+where the text describes where skills live, name the real directory:
+`.agents/skills/` by default, or `.claude/skills/` when you passed
+`--skills-canonical .claude/skills`. Run the repository's own checks. Commit, push,
 open the pull request; merging is the owner's decision.
 
 ## 4. Verify with the agents themselves (canary)
@@ -67,5 +68,6 @@ for the first repository of a batch only; converge the rest after it passes.
 
 It does not merge two divergent instruction files into one text: that is
 editing, done by hand with both files open. It does not touch user-level files
-(`scripts/sync_global_agreements.py` does that, with backups). It never commits
-or merges.
+(`scripts/sync_global_agreements.py` does that, with backups). The convergence
+script never commits or merges: you make the commit and pull request in step 3
+by hand, and merging stays the owner's decision.

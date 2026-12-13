@@ -1,6 +1,6 @@
 ---
 name: agy-permissions
-description: Audit an explicitly supplied permissions JSON file and inspect rule-match evidence without changing settings or accessing live accounts.
+description: Audit an explicitly supplied Antigravity (agy) permissions JSON file (command, unsandboxed, read_file and write_file rules) and inspect rule-match evidence without changing settings or accessing live accounts. Use for agy permission prompts and agy rule checks; rules in any other syntax are reported as unrecognized.
 ---
 
 # Permission audit

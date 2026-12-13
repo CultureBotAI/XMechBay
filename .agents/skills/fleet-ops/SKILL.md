@@ -559,8 +559,9 @@ owns its Mechs. The guarded helpers refuse unreadable or prompting screens.
 Read each claw's `report.md`/`summary.json` (named in its brief), act on the
 user decisions, run maintenance with the matching skills (`safe-delete`,
 `fleet-repo-crud-cleanup`, `disk-usage-report`, the tmp-state guard installer),
-and run `observe` again to confirm the findings moved. File an issue in the
-right repository for every systemic cause the run exposes.
+and run `observe` again to confirm the findings moved. For every systemic cause
+the run exposes, draft an issue for the right repository and file it only after
+the user's yes, as section 3b requires for `gh issue create`.
 
 ## Configuration
 
