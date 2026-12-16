@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import logging
 import os
 import re
 import shutil
@@ -30,6 +31,17 @@ try:
     import requests as _requests
 except ImportError:
     _requests = None  # type: ignore[assignment]
+
+# urllib3 logs full request URLs (at DEBUG, and in some WARNING messages), and the
+# Springer canaries carry api_key in the query string (#185). The level drops urllib3
+# records before any handler on the urllib3 logger, or on a child logger without its
+# own level, sees them; propagate=False keeps them from root handlers a caller or
+# sitecustomize configured. urllib3 adds its own NullHandler on import; this one keeps
+# logging's last-resort stderr handler out regardless of import order.
+_URLLIB3_LOG = logging.getLogger("urllib3")
+_URLLIB3_LOG.setLevel(logging.CRITICAL + 1)
+_URLLIB3_LOG.propagate = False
+_URLLIB3_LOG.addHandler(logging.NullHandler())
 
 HOME = Path.home()
 ENV_FILE = HOME / ".config" / "lbnl-tdm.env"

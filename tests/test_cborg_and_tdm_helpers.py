@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
+import logging
+import re
 import sys
 import tempfile
 import unittest
@@ -114,6 +117,44 @@ class LbnlTdmSetupHelperTests(unittest.TestCase):
             setup_tdm.urllib.request, "urlopen", return_value=opened
         ):
             self.assertEqual(setup_tdm._probe("https://provider.example.invalid/check"), expected)
+
+    def test_urllib3_records_reach_neither_root_handlers_nor_stderr(self):
+        # #185: urllib3 logs full URLs (Springer api_key in the query string).
+        secret = "synthetic-sensitive-value"
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setLevel(logging.DEBUG)
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.removeHandler, handler)
+        self.addCleanup(root.setLevel, old_level)
+        direct = io.StringIO()
+        direct_handler = logging.StreamHandler(direct)
+        urllib3_log = logging.getLogger("urllib3")
+        urllib3_log.addHandler(direct_handler)
+        self.addCleanup(urllib3_log.removeHandler, direct_handler)
+        url = "https://provider.example.invalid/x?api_key=%s" % secret
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            logging.getLogger("urllib3.connection").warning("Failed to parse headers (url=%s)", url)
+            logging.getLogger("urllib3.connectionpool").debug('"GET %s HTTP/1.1" 200 None', url)
+            logging.getLogger("lbnl-tdm-test-control").warning("control-record")
+        # Positive control: logging is live in this process, so the checks below mean something.
+        self.assertIn("control-record", stream.getvalue())
+        self.assertFalse(urllib3_log.propagate)
+        self.assertNotIn(secret, stream.getvalue())
+        self.assertNotIn(secret, direct.getvalue())
+        self.assertNotIn(secret, err.getvalue())
+
+    def test_skill_hash_table_accepts_current_helper(self):
+        # #193: the accepted-hash table must name this repository's current helper.
+        helper = ROOT / "scripts/adhoc/setup_lbnl_tdm_keys.py"
+        digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+        skill = (ROOT / ".agents/skills/setup-lbnl-lib-services/SKILL.md").read_text(encoding="utf-8")
+        rows = [line for line in skill.splitlines() if re.match(r"\|\s*`%s`" % digest, line)]
+        self.assertEqual(len(rows), 1, "expected one accepted-hash row for the current helper, found %d" % len(rows))
+        self.assertRegex(rows[0], r"\|\s*Accept\.\s*\|\s*$")
 
     def test_mask_never_exposes_secret(self):
         self.assertEqual(setup_tdm.mask(""), "(unset)")
