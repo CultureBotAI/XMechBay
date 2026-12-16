@@ -23,6 +23,7 @@ guide](docs/publication-migration.md) and install the local publication guard.
 | `fleet-session-status` | Serve a local `127.0.0.1` HTML symbol dashboard (`scripts/fleet-dashboard.sh`) or render per-host Markdown/Excel session tables (`scripts/fleet-status.sh`) across local and SSH Macs |
 | `fleet-ops` | Observe sessions, host observability/port-watch health, host resources and every Mech's issue/PR backlog in one pass, rank findings, route each to the user, the responsible claw or XMechBay maintenance, prepare per-claw briefs and guarded dispatch commands, and synthesize systemic recommendations with non-duplicate GitHub issue drafts (`recommend`; [playbook](docs/fleet-operations-playbook.md)) |
 | `agy-permissions` | Inspect a supplied permission-policy file without modifying it |
+| `setup-lbnl-lib-services` | Guide one Mac through the LBNL library-services setup (user-entered publisher keys, CBORG key path, Zotero, MCP registration) with read-only checks and canaries |
 | `agent-infra-unify` | Audit and converge a repository's instruction files and skill trees to the layout every agent reads |
 | `scripts/agent_infra_audit.py` | Report, per checkout or user-level file set, whether Claude Code, Codex and Antigravity read the same instructions and skills |
 | `scripts/agent_infra_converge.py` | Move one checkout to that layout on a topic branch, without committing |
