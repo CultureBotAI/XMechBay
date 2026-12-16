@@ -40,8 +40,9 @@ Record per-host status (what's done, backups, canary results) under ignored
 
 | Thing | Path |
 |---|---|
-| Key helper | `scripts/adhoc/setup_lbnl_tdm_keys.py` in a checkout of this repository at the commit the coordinator pins. Below, `H` is its absolute path. |
-| Launcher, canaries, permissions tool | `scripts/adhoc/` in the deployment workspace the coordinator names. Find it with `find <workspace root> -maxdepth 4 -name with_lbnl_access.sh`. Below, `D` is that folder. |
+| Key helper | `scripts/adhoc/setup_lbnl_tdm_keys.py` in a checkout of this repository at the commit the coordinator pins. Below, `R` is that checkout and `H` the helper's absolute path. |
+| Permissions tool | `scripts/adhoc/allow_cborg_mcp_tools.py` in the same checkout |
+| Launcher, canaries, CBORG key provisioning | `with_lbnl_access.sh`, `lbnl_provider_canary.py` and `provision_cborg_key.py` (which imports `deploy_lbnl_access`), in `scripts/adhoc/` of the deployment workspace the coordinator names. This repository doesn't ship them. Find the folder with `find <workspace root> -maxdepth 4 -name with_lbnl_access.sh`. Below, `D` is that folder. |
 | Readiness inventory | `scripts/adhoc/lbnl_readiness_inventory.py` in this repository |
 | Reference doc | [`docs/lbnl-tdm-and-cborg-mcp.md`](../../../docs/lbnl-tdm-and-cborg-mcp.md) |
 | Publisher keys | `~/.config/lbnl-tdm.env` (mode 0600) |
@@ -56,19 +57,21 @@ calling it absent.
 
 | Hash | What it is | Rule |
 |---|---|---|
-| `24ef24c709c7d048a69baff79f607b89452db82c1dd4431061c8364805788de3` | Earlier build that includes the urllib3 logging guard | Accept. |
-| `a4cf6bd06e7c429f8f81fdd63f60262572a1e7e81a510ff1c40f23d3e10c48bf` | Earlier deployed build without that guard | Accept **only with `--no-canary`**. |
-| `3da1444cce1d7aa107fd1aa1c5fba9c33a74420ed77b4378cc800af28a35bcd0` | This repository's `scripts/adhoc/setup_lbnl_tdm_keys.py` as of 2fb5051, without that guard (#185) | Accept **only with `--no-canary`**. |
+| `24ef24c709c7d048a69baff79f607b89452db82c1dd4431061c8364805788de3` | Private-operations build that has the urllib3 logging guard | Accept. |
+| `a4cf6bd06e7c429f8f81fdd63f60262572a1e7e81a510ff1c40f23d3e10c48bf` | Private-operations build without that guard | Accept **only with `--no-canary`**, never with `--verify-elsevier`. |
+| `3da1444cce1d7aa107fd1aa1c5fba9c33a74420ed77b4378cc800af28a35bcd0` | This repository's `scripts/adhoc/setup_lbnl_tdm_keys.py` as of 2fb5051, without that guard (#185) | Accept **only with `--no-canary`**, never with `--verify-elsevier`. |
 | anything else | — | Stop and ask the coordinator. |
 
 Without the guard, urllib3 can pass a full Springer request URL, `api_key` included, to
-any root log handler during the live canaries. `--no-canary` makes no network calls.
+any root log handler during the live canaries. `--no-canary` skips those canaries, but
+`--verify-elsevier` still calls Elsevier live, so never combine it with an unguarded build.
 
 ## Step 0: read-only state check (no OK needed)
 
 ```bash
 echo "$(scutil --get ComputerName) / $(sysctl -n machdep.cpu.brand_string)"   # which Mac?
-H=<checkout>/scripts/adhoc/setup_lbnl_tdm_keys.py
+R='/path/to/pinned/xmechbay-checkout'     # edit first: the checkout the coordinator pinned
+H="$R/scripts/adhoc/setup_lbnl_tdm_keys.py"
 shasum -a 256 "$H"                        # compare with the accepted-hash table above
 ls -l ~/.config/lbnl-tdm.env ~/.config/cborg.env
 python3 -I - <<'EOF'                      # names and lengths only; empty keys show len=0
@@ -101,9 +104,10 @@ Report the results to the user as a short status list before proposing anything.
 
 1. **Publisher keys.** If `~/.config/lbnl-tdm.env` exists, back it up first, as in the
    hard rules. The user then runs this in a **separate Terminal window** (not `!` in
-   Claude Code, because getpass needs a real terminal):
+   Claude Code, because getpass needs a real terminal). That window has no `$H`, so give
+   the user the command with the absolute path you hashed in Step 0 written out:
    ```bash
-   python3 "$H" --no-canary
+   python3 /absolute/path/from/step-0/scripts/adhoc/setup_lbnl_tdm_keys.py --no-canary
    ```
    - `ELSEVIER_API_KEY`: paste the Elsevier key from the user's own secrets file.
    - `SPRINGER_LIFESCIENCE_API_KEY`: press Enter. It is **meant** to be the same as the
@@ -158,8 +162,8 @@ Codex reads `CBORG_API_KEY` from the session's environment. If no shell file loa
   `provision_cborg_key.py` in the deployment workspace creates it, but it must be run
   from that `scripts/adhoc/` folder (it imports `deploy_lbnl_access`), and only with
   their OK.
-- **Preferred fix:** the per-request header helper `mcp_env_headers.py`. Use it only once
-  it's been committed through a reviewed PR. Check first.
+- **Preferred fix:** the per-request header helper `mcp_env_headers.py` (not in this
+  repository). Use it only once it's been committed through a reviewed PR. Check first.
 - **Fallback:** back up each file, then add this block to `~/.zshenv`, and to
   `~/.bashrc` if the user's login shell is bash (`echo $SHELL`; on macOS,
   `~/.bash_profile` normally loads `~/.bashrc`):
@@ -206,8 +210,8 @@ Run one check per **newly entered** key, through the same launcher that later jo
   key is bad.
 
 ```bash
-D=<deployment workspace>/scripts/adhoc            # from the Locations table
-OUT=<deployment workspace>/.temp/lbnl-canaries-$(date +%Y%m%d)
+D='/path/to/deployment-workspace/scripts/adhoc'   # edit first: from the Locations table
+OUT="${D%/scripts/adhoc}/.temp/lbnl-canaries-$(date +%Y%m%d)"
 "$D/with_lbnl_access.sh" python3 -I "$D/lbnl_provider_canary.py" --provider elsevier --output-dir "$OUT" --plan
 "$D/with_lbnl_access.sh" python3 -I "$D/lbnl_provider_canary.py" --provider elsevier --output-dir "$OUT"
 # LifeScience shares the metadata key by design. If it gave a 401 before, check it with --provider springer_lifescience.
@@ -233,35 +237,46 @@ Sessions started before a change don't see it.
 
 ### D. Claude Code and agy
 
-Register the three CBORG servers in one client first, then the others. `D` is the
-deployment workspace's `scripts/adhoc/` folder, as in the Locations table.
+Register the three CBORG servers in one client first, then the others. `R` is the
+pinned checkout, as in the Locations table.
 
 - **Claude Code:**
   `claude mcp add --scope user --transport http <name> https://api.cborg.lbl.gov/mcp/<name> --header 'Authorization: Bearer ${CBORG_API_KEY}'`
   - Use single quotes so the *variable name* is stored and Claude Code expands it at
-    runtime. Double quotes would write the real key into `~/.claude.json`.
+    runtime. Double quotes would write the real key into the user config file.
+  - That file is `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` when the
+    profile sets `CLAUDE_CONFIG_DIR`. Register and check once per profile the operator
+    names.
   - Expansion at user scope is unverified. After adding the first server, check with a
-    count only, which never prints the line:
-    `grep -c 'Bearer \${CBORG_API_KEY}' ~/.claude.json` (expect ≥ 1). Then confirm that
-    `claude mcp list` shows the server connected from a fresh shell.
+    count only, which never prints the line, from the same profile's environment:
+    `grep -c 'Bearer \${CBORG_API_KEY}' "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"`
+    (expect ≥ 1). Then confirm that `claude mcp list` shows the server connected from a
+    fresh shell.
   - If expansion doesn't work, stop and use a header helper. Never type the literal key.
 - **agy:** `~/.gemini/config/mcp_config.json`. Back it up first.
 - **Permissions:**
-  - `python3 -I "$D/allow_cborg_mcp_tools.py"` is a dry run that prints counts and hash
-    prefixes, not a diff. Show the user those counts, then use `--apply` with their OK.
+  - `python3 -I "$R/scripts/adhoc/allow_cborg_mcp_tools.py"` is a dry run that prints
+    counts and hash prefixes, not a diff. Show the user those counts, then use `--apply`
+    with their OK.
   - Back up `~/.gemini/antigravity-cli/settings.json` and `~/.claude/settings.json`
     yourself first. The tool's own backup is created only if it doesn't already exist,
     so `--undo` restores the *first-ever* backup, not the state before the last
     `--apply`.
+  - The tool edits `~/.claude/settings.json` only (#189). A Claude Code profile whose
+    `$CLAUDE_CONFIG_DIR/settings.json` is a separate file, not a symlink to that one,
+    doesn't get the permissions; tell the user which profiles are left out.
 - **Skills:** this skill expects `lbnl-literature-and-db-access` and
   `lbnl-mech-record-review`, which this repository doesn't ship; get them from the
   source the coordinator names.
   - Claude Code reads user skills from `$CLAUDE_CONFIG_DIR/skills` (default
     `~/.claude/skills`). On a Mac with several Claude Code profiles, install them into
     each profile the operator names, not only `~/.claude/skills`.
-  - `scripts/sync_user_skills.py` links one canonical copy into each `--tool` directory
-    you pass and logs the links it creates. Run it without `--apply` first and show the
-    user the table.
+  - `scripts/sync_user_skills.py` can do this, but it syncs **every** skill, not just
+    these two. It links each skill found in `--canonical` (default `~/.agents/skills`)
+    or in any tool directory into all the others, and without `--tool` it targets the
+    Claude Code, Codex and Antigravity folders. So put the two skills in the canonical
+    directory first, pass one `--tool` per profile the operator named, run it without
+    `--apply`, and show the user every new link in the table before applying.
   - For agy and Codex, follow the coordinator's directions.
 
 ## Reporting
