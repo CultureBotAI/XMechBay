@@ -130,11 +130,21 @@ class LbnlTdmSetupHelperTests(unittest.TestCase):
         root.setLevel(logging.DEBUG)
         self.addCleanup(root.removeHandler, handler)
         self.addCleanup(root.setLevel, old_level)
+        direct = io.StringIO()
+        direct_handler = logging.StreamHandler(direct)
+        urllib3_log = logging.getLogger("urllib3")
+        urllib3_log.addHandler(direct_handler)
+        self.addCleanup(urllib3_log.removeHandler, direct_handler)
         url = "https://provider.example.invalid/x?api_key=%s" % secret
         with patch("sys.stderr", new_callable=io.StringIO) as err:
             logging.getLogger("urllib3.connection").warning("Failed to parse headers (url=%s)", url)
             logging.getLogger("urllib3.connectionpool").debug('"GET %s HTTP/1.1" 200 None', url)
+            logging.getLogger("lbnl-tdm-test-control").warning("control-record")
+        # Positive control: logging is live in this process, so the checks below mean something.
+        self.assertIn("control-record", stream.getvalue())
+        self.assertFalse(urllib3_log.propagate)
         self.assertNotIn(secret, stream.getvalue())
+        self.assertNotIn(secret, direct.getvalue())
         self.assertNotIn(secret, err.getvalue())
 
     def test_skill_hash_table_accepts_current_helper(self):
@@ -143,7 +153,7 @@ class LbnlTdmSetupHelperTests(unittest.TestCase):
         digest = hashlib.sha256(helper.read_bytes()).hexdigest()
         skill = (ROOT / ".agents/skills/setup-lbnl-lib-services/SKILL.md").read_text(encoding="utf-8")
         rows = [line for line in skill.splitlines() if re.match(r"\|\s*`%s`" % digest, line)]
-        self.assertEqual(len(rows), 1, "accepted-hash table has no row for the current helper")
+        self.assertEqual(len(rows), 1, "expected one accepted-hash row for the current helper, found %d" % len(rows))
         self.assertRegex(rows[0], r"\|\s*Accept\.\s*\|\s*$")
 
     def test_mask_never_exposes_secret(self):

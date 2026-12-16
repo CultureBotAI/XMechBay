@@ -59,7 +59,7 @@ calling it absent.
 |---|---|---|
 | `24ef24c709c7d048a69baff79f607b89452db82c1dd4431061c8364805788de3` | Private-operations build that has the urllib3 logging guard | Accept. |
 | `a4cf6bd06e7c429f8f81fdd63f60262572a1e7e81a510ff1c40f23d3e10c48bf` | Private-operations build without that guard | Accept **only with `--no-canary`**, never with `--verify-elsevier`. |
-| `dd0109b1303c9e4a2b39414b17ee663c951274cba4f98ff8bf206f90ea3af943` | This repository's `scripts/adhoc/setup_lbnl_tdm_keys.py` with the urllib3 logging guard (#185) | Accept. |
+| `7ff649fb06d696270e15cc31e04a61eea2bca6acbe04a1c3f037e9c4112c0985` | This repository's `scripts/adhoc/setup_lbnl_tdm_keys.py` with the urllib3 logging guard (#185) | Accept. |
 | `3da1444cce1d7aa107fd1aa1c5fba9c33a74420ed77b4378cc800af28a35bcd0` | This repository's earlier helper (2fb5051), without that guard | Accept **only with `--no-canary`**, never with `--verify-elsevier`. |
 | anything else | — | Stop and ask the coordinator. |
 
@@ -122,9 +122,10 @@ Report the results to the user as a short status list before proposing anything.
      works only on the LBL network or VPN.
    - Ctrl-C at a prompt is safe: the helper writes nothing until all prompts are
      answered. Check with the file's modification time.
-   - The helper writes `~/.config/lbnl-tdm.env` and adds loader blocks to `~/.zshenv`,
-     `~/.zshrc`, `~/.bashrc` and `~/.bash_profile`. It prints a masked "Configured
-     Variables Summary" with `set (len=N)` per key.
+   - The helper writes `~/.config/lbnl-tdm.env` and adds a loader block to `~/.zshenv`
+     (creating it if missing) and to whichever of `~/.zshrc`, `~/.bashrc` and
+     `~/.bash_profile` already exist. It prints a masked "Configured Variables Summary"
+     with `set (len=N)` per key.
    - Other flag combinations:
      - `--check-only --no-canary`: lengths only; no prompts, no network, no writes.
      - `--check-only --sync-rc --no-canary`: only adds the loader blocks to the shell

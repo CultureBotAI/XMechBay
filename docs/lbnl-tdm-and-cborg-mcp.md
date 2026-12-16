@@ -29,7 +29,7 @@ CBORG provides streamable HTTP MCP endpoints at `https://api.cborg.lbl.gov/mcp/<
 
 ## 2. LBNL Library Services & Publisher TDM APIs
 
-[`scripts/adhoc/setup_lbnl_tdm_keys.py`](../scripts/adhoc/setup_lbnl_tdm_keys.py) prompts interactively (via `getpass`, with zero terminal echo or shell-history exposure) and writes `~/.config/lbnl-tdm.env` (`mode 0600`), sourced automatically by `~/.zshenv`, `~/.zshrc`, `~/.bashrc` and `~/.bash_profile` (with `.bak-lbnl-tdm-20261108` backups).
+[`scripts/adhoc/setup_lbnl_tdm_keys.py`](../scripts/adhoc/setup_lbnl_tdm_keys.py) prompts interactively (via `getpass`, with zero terminal echo or shell-history exposure) and writes `~/.config/lbnl-tdm.env` (`mode 0600`), sourced automatically by `~/.zshenv` (created if missing) and by `~/.zshrc`, `~/.bashrc` and `~/.bash_profile` where they already exist (with `.bak-lbnl-tdm-20261108` backups).
 
 ### Environment Variables and Endpoint Scoping
 
