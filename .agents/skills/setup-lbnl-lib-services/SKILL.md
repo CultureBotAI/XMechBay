@@ -59,12 +59,16 @@ calling it absent.
 |---|---|---|
 | `24ef24c709c7d048a69baff79f607b89452db82c1dd4431061c8364805788de3` | Private-operations build that has the urllib3 logging guard | Accept. |
 | `a4cf6bd06e7c429f8f81fdd63f60262572a1e7e81a510ff1c40f23d3e10c48bf` | Private-operations build without that guard | Accept **only with `--no-canary`**, never with `--verify-elsevier`. |
-| `3da1444cce1d7aa107fd1aa1c5fba9c33a74420ed77b4378cc800af28a35bcd0` | This repository's `scripts/adhoc/setup_lbnl_tdm_keys.py` as of 2fb5051, without that guard (#185) | Accept **only with `--no-canary`**, never with `--verify-elsevier`. |
+| `dd0109b1303c9e4a2b39414b17ee663c951274cba4f98ff8bf206f90ea3af943` | This repository's `scripts/adhoc/setup_lbnl_tdm_keys.py` with the urllib3 logging guard (#185) | Accept. |
+| `3da1444cce1d7aa107fd1aa1c5fba9c33a74420ed77b4378cc800af28a35bcd0` | This repository's earlier helper (2fb5051), without that guard | Accept **only with `--no-canary`**, never with `--verify-elsevier`. |
 | anything else | — | Stop and ask the coordinator. |
 
 Without the guard, urllib3 can pass a full Springer request URL, `api_key` included, to
 any root log handler during the live canaries. `--no-canary` skips those canaries, but
 `--verify-elsevier` still calls Elsevier live, so never combine it with an unguarded build.
+
+`tests/test_cborg_and_tdm_helpers.py` fails unless this table has an Accept row for the
+current helper's hash, so any change to the helper must update the table in the same PR.
 
 ## Step 0: read-only state check (no OK needed)
 
