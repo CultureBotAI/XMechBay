@@ -42,6 +42,7 @@ MAX_OBJECT = 256 * 1024 * 1024
 MAX_RECORD = 65536
 MAX_PUBLISH_LIMIT = 100
 LIMITS = {"timeout_seconds": (60, 1, 600),
+          "lock_wait_seconds": (330, 0, 600),
           "run_timeout_seconds": (300, 1, 3600),
           "max_object_bytes": (MAX_OBJECT, 1, MAX_OBJECT),
           "max_run_bytes": (1024**3, 1, 1024**5),
@@ -50,6 +51,44 @@ LIMITS = {"timeout_seconds": (60, 1, 600),
 
 class TransferError(RuntimeError):
     """A bounded transfer could not be verified; no provider text is included."""
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def failure_fields(exc):
+    # Only this module's literal errors may reach diagnostics. Never render
+    # provider exceptions, command lines, paths, credentials or identifiers.
+    if isinstance(exc, TransferError):
+        reason = {
+            "A Drive transfer is already running": "lock_busy",
+            "Drive lock wait expired": "lock_wait_timeout",
+            "Run time bound exceeded": "run_timeout",
+            "rclone time bound exceeded": "command_timeout",
+            "Remote read failed or exceeded its bound": "remote_read_failed",
+            "Remote upload failed": "remote_upload_failed",
+            "Remote catalog listing failed": "remote_listing_failed",
+            "Lookup requires one unambiguous object": "missing_or_ambiguous",
+        }.get(str(exc))
+        if not reason:
+            reason = "transfer_check_failed"
+            tb = exc.__traceback__
+            while tb and tb.tb_next:
+                tb = tb.tb_next
+            if (tb and tb.tb_frame.f_code.co_filename == __file__
+                    and str(exc) in tb.tb_frame.f_code.co_consts):
+                reason = str(exc)
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        reason = "process_timeout"
+    elif isinstance(exc, OSError):
+        reason = "os_error"
+    else:
+        reason = "operation_failed"
+    result = {"reason": reason, "error_type": type(exc).__name__}
+    if isinstance(exc, OSError) and isinstance(exc.errno, int):
+        result["errno"] = exc.errno
+    return result
 
 
 def encoded(value):
@@ -312,6 +351,9 @@ class RcloneTransport:
         self.config, self.state = config, state
         self.deadline = time.monotonic() + config["run_timeout_seconds"]
         self.transferred = 0
+        self.calls = {}
+        self.last_call = None
+        self.last_exit = None
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -331,8 +373,15 @@ class RcloneTransport:
         inspect_auth(self.config)
 
     def run(self, args, output, limit):
+        action = {"cat": "read", "lsjson": "list", "copyto": "upload", "copy": "batch"}[args[0]]
+        if action != "list":
+            section = args[1 if action == "read" else 2].partition(":")[2].split("/")[0]
+            if section in {"records", "heads", "manifests", "objects"}:
+                action += "_" + section
+        self.last_call, self.last_exit = action, None
         self.pins()
         timeout = self.remaining()
+        self.calls[action] = self.calls.get(action, 0) + 1
         config = self.config
         command = [config["rclone_binary"], "--config", config["rclone_config"],
                    "--drive-root-folder-id", config["folder_id"],
@@ -354,6 +403,7 @@ class RcloneTransport:
                 while selector.get_map():
                     remaining = min(deadline, self.deadline) - time.monotonic()
                     if remaining <= 0:
+                        self.remaining()  # Identify the run deadline separately.
                         raise TransferError("rclone time bound exceeded")
                     for key, _ in selector.select(min(remaining, 0.25)):
                         chunk = os.read(key.fileobj.fileno(), 65536)
@@ -371,8 +421,10 @@ class RcloneTransport:
                             output.write(chunk)
                 remaining = min(deadline, self.deadline) - time.monotonic()
                 if remaining <= 0:
+                    self.remaining()
                     raise TransferError("rclone time bound exceeded")
                 code = process.wait(timeout=remaining)
+                self.last_exit = code
             output.flush()
             self.pins()
             return code
@@ -695,6 +747,9 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
     restore = incoming & own
     queue = sorted(restore) + sorted((incoming | outgoing) - restore)
     receipt.update(catalog_records=len(local), published_records=len(own),
+                   starting_published_records=len(own),
+                   starting_manifest_sha256=parsed(head)["manifest_sha256"] if head else None,
+                   starting_incoming_records=len(incoming), starting_publication_records=len(outgoing),
                    remaining_incoming_records=len(incoming), remaining_publication_records=len(outgoing),
                    downloaded_objects=0, uploaded_objects=0, added_to_manifest=0,
                    manifest_sha256=parsed(head)["manifest_sha256"] if head else None)
@@ -855,7 +910,9 @@ def exchange(config, module, store, transport, state, selected=None):
 
 
 @contextmanager
-def operation_lock(state):
+def operation_lock(state, wait_seconds=0):
+    if type(wait_seconds) is not int or not 0 <= wait_seconds <= 600:
+        raise TransferError("Invalid lock wait bound")
     lock = state / "lock"
     fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
@@ -863,13 +920,65 @@ def operation_lock(state):
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
             raise TransferError("Unsafe transfer lock")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise TransferError("A Drive transfer is already running") from None
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not wait_seconds:
+                    raise TransferError("A Drive transfer is already running") from None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TransferError("Drive lock wait expired") from None
+                time.sleep(min(0.25, remaining))
+                if time.monotonic() >= deadline:
+                    raise TransferError("Drive lock wait expired") from None
+        if not os.path.samestat(info, lock.lstat()):
+            raise TransferError("Transfer lock changed while waiting")
         yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def logged_attempt(state, receipt, wait_seconds):
+    start = time.monotonic()
+    phase = "lock"
+    try:
+        with operation_lock(state, wait_seconds):
+            receipt["lock_wait_seconds"] = round(time.monotonic() - start, 3)
+            phase = "transfer"
+            try:
+                yield
+            except Exception as exc:
+                receipt.update(failure_fields(exc), status="failed", phase=phase)
+                raise
+            finally:
+                receipt["finished_at"] = utc_now()
+                try:
+                    persisted(state / "status.json", encoded(receipt))
+                except Exception:
+                    phase = "receipt"
+                    raise
+    except Exception as exc:
+        if phase == "lock":
+            receipt["lock_wait_seconds"] = round(time.monotonic() - start, 3)
+        # Only the lock owner may update status.json. A waiting or failed
+        # process has its own durable result, even if a later run succeeds.
+        receipt.update(failure_fields(exc), phase=phase, status="failed")
+        receipt.setdefault("finished_at", utc_now())
+        event = {k: v for k, v in receipt.items() if k not in ("local_path", "object_sha256")}
+        exc.transfer_receipt = event
+        try:
+            folder = state / "failures"
+            folder.mkdir(mode=0o700, exist_ok=True)
+            private_directory(folder)
+            persisted(folder / ("%d-%d.json" % (time.time_ns(), os.getpid())), encoded(event))
+        except Exception:
+            event["failure_log_error"] = True
+            print(json.dumps(event, sort_keys=True), file=sys.stderr)
+        raise
 
 
 def run(config, operation="sync", selected=None, identifier=None, kind=None, sha256=None,
@@ -893,12 +1002,13 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
     state = store.root / ".drive-transfer"
     state.mkdir(mode=0o700, exist_ok=True)
     private_directory(state)
-    with operation_lock(state):
-        started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        receipt = {"schema_version": 1, "node": config["node"], "operation": operation,
-                   "started_at": started, "status": "failed"}
-        if publish_limit is not None:
-            receipt.update(scope="bounded-catalog", publish_limit=publish_limit)
+    wait = config["lock_wait_seconds"] if publish_limit is not None else 0
+    receipt = {"schema_version": 1, "node": config["node"], "operation": operation,
+               "started_at": utc_now(), "status": "failed", "lock_wait_limit": wait}
+    if publish_limit is not None:
+        receipt.update(scope="bounded-catalog", publish_limit=publish_limit)
+    with logged_attempt(state, receipt, wait):
+        transport = None
         try:
             # Issue #54: a verified unique local object remains usable offline.
             # Keep both normal local locks and receipt persistence, but do not
@@ -938,8 +1048,10 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
             receipt.update(result, status="ok", transferred_bytes=transport.transferred)
             return receipt
         finally:
-            receipt["finished_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            persisted(state / "status.json", encoded(receipt))
+            if isinstance(transport, RcloneTransport):
+                receipt.update(transfer_calls=transport.calls, transferred_bytes=transport.transferred)
+                if receipt["status"] == "failed":
+                    receipt.update(last_call=transport.last_call, last_exit=transport.last_exit)
 
 
 def main(argv=None):
@@ -968,8 +1080,12 @@ def main(argv=None):
                          sha256=getattr(args, "sha256", None), publish_limit=getattr(args, "publish_limit", None))
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (TransferError, OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
-        print("literature-drive: operation refused or failed; inspect the sanitized private status", file=sys.stderr)
+    except Exception as exc:
+        event = getattr(exc, "transfer_receipt", None)
+        if event is None:
+            event = dict(failure_fields(exc), status="failed", phase="preflight",
+                         operation=args.command, finished_at=utc_now())
+        print(json.dumps(event, sort_keys=True), file=sys.stderr)
         return 1
 
 

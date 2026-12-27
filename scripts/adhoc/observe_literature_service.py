@@ -1,0 +1,248 @@
+"""2026-12-27. P0–P2 overnight review. Read production launchd logs and
+receipts since activation. Print aggregate JSON. Optional --audit reads
+Drive using the existing pinned verifier and lock. No transfer or job edits.
+"""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import plistlib
+from statistics import median
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rollout_literature_service as rollout
+from trial_drive_checkpoint import check, sha
+from verify_drive_trial import verify_snapshots
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+def end(event):
+    return datetime.fromisoformat(
+        event["finished_at"].replace("Z", "+00:00")
+    ).timestamp()
+
+
+def distribution(values):
+    data = sorted(values)
+    if not data:
+        return {}
+    return dict(
+        min=data[0],
+        median=round(median(data), 3),
+        p95=data[math.ceil(len(data) * 0.95) - 1],
+        max=data[-1],
+    )
+
+
+def count(rows):
+    return dict(
+        runs=len(rows),
+        failed=sum(r["status"] == "failed" for r in rows),
+        no_publication=sum(not r["added_to_manifest"] for r in rows),
+        added=sum(r["added_to_manifest"] for r in rows),
+        imported=sum(r["imported"] for r in rows),
+    )
+
+
+def summarize(rows, start, stop):
+    hours = (stop - start) / 3600
+    totals = count(rows)
+    snapshots = [r for r in rows if "published_records" in r]
+    check(snapshots and hours > 0, "No completed snapshot")
+    first, last = snapshots[0], snapshots[-1]
+    chain = list(zip(snapshots, snapshots[1:]))
+    gaps = sum(
+        a["manifest_sha256"] != b["starting_manifest_sha256"]
+        or a["published_records"] != b["starting_published_records"]
+        for a, b in chain
+    )
+    inconsistent = sum(
+        r["starting_published_records"] + r["added_to_manifest"]
+        != r["published_records"]
+        for r in snapshots
+    )
+    hourly = []
+    for i in range(math.ceil(hours)):
+        left = start + 3600 * i
+        right = min(stop, left + 3600)
+        hourly.append(
+            dict(
+                hour=i + 1,
+                minutes=round((right - left) / 60, 2),
+                **count([r for r in rows if left < end(r) <= right]),
+            )
+        )
+    failures = Counter(
+        (r.get("phase"), r.get("reason"), r.get("detail"))
+        for r in rows
+        if r["status"] == "failed"
+    )
+    times = {}
+    for row in rows:
+        for name, values in row["timings"].items():
+            times.setdefault(name, []).extend(values)
+    return dict(
+        start=iso(start),
+        through=iso(stop),
+        hours=round(hours, 4),
+        totals=totals,
+        per_hour={k: round(totals[k] / hours, 2) for k in ("added", "imported")},
+        intervals=hourly,
+        last_snapshot=last["finished_at"],
+        published=[first["starting_published_records"], last["published_records"]],
+        incoming=[
+            first["starting_incoming_records"],
+            last["remaining_incoming_records"],
+        ],
+        outgoing=[
+            first["starting_publication_records"],
+            last["remaining_publication_records"],
+        ],
+        manifest_discontinuities=gaps,
+        inconsistent_counts=inconsistent,
+        recovered=sum(r.get("recovered", 0) for r in rows),
+        failures=[
+            dict(phase=p, reason=r, detail=d, count=n)
+            for (p, r, d), n in failures.items()
+        ],
+        requested=sum(r["requested"] for r in rows),
+        peak_queue=max(r["queue_depth"] for r in rows),
+        seconds={
+            field: distribution(r[field] for r in rows if field in r)
+            for field in (
+                "local_seconds",
+                "elapsed_seconds",
+                "budget_remaining",
+                "lock_wait_seconds",
+            )
+        },
+        seconds_since_receipt=round(stop - end(rows[-1]), 3),
+        longest_gap_between_runs_seconds=round(
+            max(
+                [rows[0]["start"] - start]
+                + [b["start"] - end(a) for a, b in zip(rows, rows[1:])]
+            ),
+            3,
+        ),
+        calls={k: distribution(v) for k, v in times.items()},
+    )
+
+
+def audit(first, last):
+    cfg = rollout.ROOT / "drive.json"
+    release = Path(rollout.read(cfg)["release"])
+    driver = rollout.installer.runtime_module(
+        {name: rollout.raw(release / name) for name in rollout.installer.SOURCES},
+        release,
+    )
+    event = dict(
+        last,
+        starting_manifest_sha256=first["starting_manifest_sha256"],
+        starting_published_records=first["starting_published_records"],
+    )
+    change = last["published_records"] - first["starting_published_records"]
+    check(change > 0, "No progress to verify")
+    return verify_snapshots(
+        driver, driver.inspect_config(cfg), {"window": event}, {"window": change}
+    )
+
+
+def observe(hours, remote):
+    root = rollout.ROOT
+    active = rollout.read(root / "activation.json")
+    job = rollout.live_job()
+    check(
+        rollout.raw(rollout.CLI) == rollout.launcher()
+        and rollout.raw(rollout.PLIST) == plistlib.dumps(job),
+        "Launcher or job changed",
+    )
+    for path, name in [(rollout.CLI, "cli"), (rollout.PLIST, "plist")]:
+        check(
+            sha(rollout.raw(path)) == active[name]
+            and sha(rollout.raw(path.with_name(path.name + active["backup"])))
+            == rollout.baseline()[name],
+            "Unexpected installed file or backup",
+        )
+    lines = rollout.inspect(job, idle=remote)
+    start = active["time"]
+    now = time.time()
+    stop = min(now, start + hours * 3600)
+    state = (
+        Path(rollout.read(root / "drive.json")["root"])
+        / ".drive-transfer"
+        / "service-v1"
+    )
+    logs = []
+    other = 0
+    for name in ("stdout.log", "stderr.log"):
+        for line in (root / "live" / name).read_bytes().splitlines():
+            try:
+                record = json.loads(line)
+                if start <= record["start"] and end(record) <= now:
+                    logs.append(record)
+            except (ValueError, KeyError, TypeError):
+                other += 1
+
+    def key(r):
+        return r["start"], r["pid"]
+
+    receipts = {}
+    for path in (state / "runs").glob("*.json"):
+        event = rollout.read(path)
+        if event["start"] >= start and end(event) <= now:
+            receipts[key(event)] = event
+    rows = sorted((r for r in logs if end(r) <= stop), key=key)
+    result = summarize(rows, start, stop)
+    snapshot = rollout.read(state / "index.json")
+    result.update(
+        full_window=now >= start + hours * 3600,
+        checked=iso(now),
+        production_logs=len(logs),
+        worker_receipts=len(receipts),
+        unmatched=sum(receipts.get(key(r)) != r for r in logs),
+        duplicate_logs=len(logs) - len({key(r) for r in logs}),
+        other_lines=other,
+        job=[
+            s
+            for s in lines
+            if s.startswith(("runs = ", "last exit code = "))
+            or s in ("state = running", "state = not running")
+        ],
+        index_size=len(snapshot["records"]),
+        advertised=len(set().union(*snapshot["members"].values())),
+        lookup_queue=len(list((state / "requests").glob("*.json"))),
+        priority_queue=len(list((state / "priority").glob("*.json"))),
+        open_intent=bool(rollout.read(state / "publishing.json")),
+    )
+    if remote:
+        check(
+            not result["open_intent"]
+            and not result["unmatched"]
+            and not result["other_lines"]
+            and len(receipts) == len(logs)
+            and not result["duplicate_logs"],
+            "Check transfer receipts first",
+        )
+        snapshots = [r for r in rows if "published_records" in r]
+        result["audit"] = audit(snapshots[0], snapshots[-1])
+    return result
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hours", type=float, default=8)
+    parser.add_argument("--audit", action="store_true")
+    opts = parser.parse_args()
+    if not 0 < opts.hours <= 168:
+        parser.error("Invalid window")
+    print(json.dumps(observe(opts.hours, opts.audit), indent=2))
