@@ -15,7 +15,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from trial_drive_checkpoint import check, installer, installed, save, sha, SCRIPTS
+from trial_drive_checkpoint import check, installer, save, sha, SCRIPTS
 from verify_drive_trial import verify_snapshots
 
 HOME = Path.home()
@@ -65,22 +65,30 @@ def create(path, data, mode=0o600):
     check(raw(path) == data, "Unexpected file contents")
 
 
-def binding(stage_runtime=False):
-    original = ORIGINAL if ORIGINAL.exists() else PLIST
-    launcher = LEGACY if LEGACY.exists() else CLI
+def original_inputs(original, launcher):
+    """Check the prior job's own pins without loading the candidate."""
+    old = raw(original)
     check(
-        sha(raw(original)) == baseline()["plist"]
-        and sha(raw(launcher)) == baseline()["cli"],
+        sha(old) == baseline()["plist"] and sha(raw(launcher)) == baseline()["cli"],
         "Unknown baseline",
     )
-    info = installed(original)
-    check(info["config"] == baseline()["config"], "Config changed")
-    cfg = Path(plistlib.loads(raw(original))["ProgramArguments"][6])
-    release = Path(read(cfg)["release"])
+    args = plistlib.loads(old)["ProgramArguments"]
+    contents = raw(Path(args[6]))
+    check(sha(contents) == baseline()["config"], "Config changed")
+    config = installer.parse_config(contents)
+    release = Path(config["release"])
+    check(release / installer.SOURCES[1] == Path(args[4]), "Driver changed")
     bundle = {name: sha(raw(release / name)) for name in installer.SOURCES}
     check(
         sha(json.dumps(bundle, sort_keys=True).encode()) == release.name,
         "Release changed",
+    )
+    return config, bundle
+
+
+def binding(stage_runtime=False):
+    config, bundle = original_inputs(
+        ORIGINAL if ORIGINAL.exists() else PLIST, LEGACY if LEGACY.exists() else CLI
     )
     sources = {n: raw(SCRIPTS / n) for n in installer.SOURCES}
     check(
@@ -89,7 +97,7 @@ def binding(stage_runtime=False):
     )
     bundle = {name: sha(content) for name, content in sources.items()}
     release = BASE / "releases" / sha(json.dumps(bundle, sort_keys=True).encode())
-    config = installer.encoded(dict(read(cfg), release=str(release)))
+    config = installer.encoded(dict(config, release=str(release)))
     cfg = ROOT / "drive.json"
     if stage_runtime:
         installer.private_directory(BASE / "releases")
@@ -464,6 +472,7 @@ def restore():
         and (current_cli == orig or sha(current_cli) == journal["cli"]),
         "Unknown job",
     )
+    original_inputs(ORIGINAL, LEGACY)
     loaded = show(LABEL)
     if loaded.returncode:
         installer.require_absent(loaded)
@@ -471,6 +480,7 @@ def restore():
         unload(job)
     else:
         inspect(plistlib.loads(old))
+    original_inputs(ORIGINAL, LEGACY)
     check(raw(PLIST) == current_job and raw(CLI) == current_cli, "Concurrent change")
     replace_exact(CLI, current_cli, orig, 0o700)
     replace_exact(PLIST, current_job, old, 0o600)
@@ -478,6 +488,7 @@ def restore():
     if view.returncode:
         installer.require_absent(view)
         check(raw(PLIST) == old and raw(CLI) == orig, "Concurrent change")
+        original_inputs(PLIST, CLI)
         installer.launchctl("bootstrap", DOMAIN, str(PLIST))
     inspect(plistlib.loads(old))
     return {"action": "restored", "release": journal["release"]}

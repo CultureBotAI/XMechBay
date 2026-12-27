@@ -60,12 +60,31 @@ class ServiceTools(unittest.TestCase):
         self.replace(roll, "launcher", lambda: b"new launcher")
         self.replace(roll, "live_job", lambda: self.job("new"))
         self.old = self.job("old")
+        hashes = {name: roll.sha(name.encode()) for name in roll.installer.SOURCES}
+        release = self.base / roll.sha(json.dumps(hashes, sort_keys=True).encode())
+        release.mkdir()
+        for name in hashes:
+            (release / name).write_bytes(name.encode())
+        self.driver = release / roll.installer.SOURCES[1]
+        self.config = self.base / "prior.json"
+        roll.save(self.config, {"release": str(release)})
+        self.old["ProgramArguments"] = [
+            "python3",
+            "-E",
+            "-s",
+            "-B",
+            str(self.driver),
+            "--config",
+            str(self.config),
+        ]
         roll.ORIGINAL.write_bytes(plistlib.dumps(self.old))
         roll.PLIST.write_bytes(roll.ORIGINAL.read_bytes())
         roll.LEGACY.write_bytes(b"original")
         roll.CLI.write_bytes(b"original")
         pins = dict(
-            plist=roll.sha(roll.PLIST.read_bytes()), cli=roll.sha(roll.CLI.read_bytes())
+            plist=roll.sha(roll.PLIST.read_bytes()),
+            cli=roll.sha(roll.CLI.read_bytes()),
+            config=roll.sha(self.config.read_bytes()),
         )
         self.replace(roll, "baseline", lambda: pins)
         self.running = self.old
@@ -171,6 +190,36 @@ class ServiceTools(unittest.TestCase):
             roll.switch("rollback")
         self.assertEqual(roll.CLI.read_bytes(), b"external change")
 
+    def test_original_pin_drift_refuses_rollback_before_unload(self):
+        roll.switch("activate")
+        for path in (self.config, self.driver):
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with (
+                patch.object(roll, "unload") as unload,
+                self.assertRaisesRegex(RuntimeError, "Config changed|Release changed"),
+            ):
+                roll.switch("rollback")
+            unload.assert_not_called()
+            self.assertEqual(self.running, self.job("new"))
+            self.assertEqual(roll.CLI.read_bytes(), b"new launcher")
+            path.write_bytes(original)
+
+    def test_original_pin_drift_before_bootstrap(self):
+        roll.switch("activate")
+
+        def change_config(job):
+            self.unload(job)
+            self.config.write_bytes(b"{}")
+
+        with (
+            patch.object(roll, "unload", change_config),
+            self.assertRaisesRegex(RuntimeError, "Config changed"),
+        ):
+            roll.switch("rollback")
+        self.assertIsNone(self.running)
+        self.assertEqual(len(self.clock), 1)
+
     def test_rollback_without_checkout_or_staged_worker_and_reactivation(self):
         (roll.ROOT / "one").mkdir()
         first = roll.ROOT
@@ -236,6 +285,45 @@ class ServiceTools(unittest.TestCase):
             f.truncate((32 << 20) + 1)
         with self.assertRaises(ValueError):
             roll.read(p)
+
+    def test_audit_refuses_regression_even_with_no_net_growth(self):
+        start = roll.switch("activate")["time"]
+        runs = self.base / ".drive-transfer/service-v1/runs"
+        runs.mkdir(parents=True)
+        added = dict(
+            start=start + 1,
+            pid=1,
+            finished_at=observe.iso(start + 2),
+            status="partial",
+            added_to_manifest=1,
+            imported=0,
+            requested=0,
+            queue_depth=0,
+            timings={},
+            starting_manifest_sha256="a" * 64,
+            manifest_sha256="b" * 64,
+            starting_published_records=1,
+            published_records=2,
+        )
+        lost = dict(
+            added,
+            start=start + 3,
+            pid=2,
+            finished_at=observe.iso(start + 4),
+            manifest_sha256="a" * 64,
+            published_records=1,
+            added_to_manifest=0,
+        )
+        for row in (added, lost):
+            roll.save(runs / (str(row["pid"]) + ".json"), row)
+        (roll.ROOT / "live/stdout.log").write_text(
+            json.dumps(added) + "\n" + json.dumps(lost) + "\n"
+        )
+        with (
+            patch.object(observe.time, "time", return_value=start + 3600),
+            self.assertRaisesRegex(RuntimeError, "discrepancy"),
+        ):
+            observe.observe(1, True)
 
     def test_lookup_nodes(self):
         self.assertEqual(

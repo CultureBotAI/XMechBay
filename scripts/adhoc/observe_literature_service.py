@@ -236,6 +236,24 @@ def observe(hours, remote):
             "Check transfer receipts first",
         )
         snapshots = [r for r in rows if "published_records" in r]
+        added = result["totals"]["added"]
+        change = (
+            snapshots[-1]["published_records"]
+            - snapshots[0]["starting_published_records"]
+            if snapshots
+            else 0
+        )
+        check(
+            not result["manifest_discontinuities"]
+            and not result["inconsistent_counts"]
+            and added == change
+            and all(
+                (r["manifest_sha256"] != r["starting_manifest_sha256"])
+                == (r["added_to_manifest"] > 0)
+                for r in snapshots
+            ),
+            "Manifest or publication count discrepancy",
+        )
         if (
             snapshots
             and snapshots[-1]["published_records"]
