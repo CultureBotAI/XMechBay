@@ -30,7 +30,8 @@ BASELINE = SCRIPTS.parent / ".local/records/service-baseline.json"
 SOURCE = SCRIPTS / "literature_service.py"
 raw = installer.read_file
 CODE = raw(SOURCE)
-ROOT = BASE / sha(CODE)
+ATTEMPT = BASE / "attempts" / "default"
+ROOT = ATTEMPT / sha(CODE)
 WORKER = ROOT / SOURCE.name
 LEGACY = BASE / "original-launcher"
 ORIGINAL = BASE / "original.plist"
@@ -43,7 +44,18 @@ def baseline():
     return json.loads(installer.read_file(BASELINE, 4096))
 
 
+def select_attempt(name):
+    """A fresh attempt isolates all proofs, logs and the rollback journal."""
+    global ATTEMPT, ROOT, WORKER
+    check(name.isascii() and name.isalnum() and len(name) <= 32, "Invalid attempt name")
+    ATTEMPT = BASE / "attempts" / name
+    ROOT = ATTEMPT / sha(CODE)
+    WORKER = ROOT / SOURCE.name
+
+
 def read(path):
+    if path.name == "index.json":
+        return json.loads(raw(path, 32 << 20))
     return json.loads(raw(path))
 
 
@@ -103,9 +115,36 @@ def binding(stage_runtime=False):
     return ROOT / (sha(data) + ".json"), data
 
 
-def command():
+def checked_release():
+    """Capture and check the exact bytes before loading any candidate code."""
     path, data = binding()
     check(raw(path) == data and raw(WORKER) == CODE, "Release drift")
+    pins = json.loads(data)
+    contents = raw(Path(pins["config"]))
+    check(sha(contents) == pins["config_sha256"], "Configuration drift")
+    cfg = installer.parse_config(contents)
+    release = Path(cfg["release"])
+    sources = {name: raw(release / name) for name in installer.SOURCES}
+    check(
+        {n: sha(b) for n, b in sources.items()} == pins["bundle"]
+        and installer.verify_release(cfg, sources),
+        "Runtime drift",
+    )
+    return path, cfg, sources
+
+
+def checked_runtime():
+    _, cfg, sources = checked_release()
+    mod = installer.runtime_module(sources, Path(cfg["release"]))
+    check(
+        mod.inspect_config(ROOT / "drive.json") == mod.validate_config(cfg),
+        "Configuration changed",
+    )
+    return mod, mod.validate_config(cfg)
+
+
+def command():
+    path, _, _ = checked_release()
     return [*PY, str(WORKER), str(path)]
 
 
@@ -131,6 +170,8 @@ def stage(apply):
             "network": False,
         }
     installer.private_directory(BASE)
+    installer.private_directory(BASE / "attempts")
+    installer.private_directory(ATTEMPT)
     create(LEGACY, raw(CLI), 0o500)
     create(ORIGINAL, raw(PLIST))
     installer.private_directory(ROOT)
@@ -242,16 +283,11 @@ def verify(tag):
     job = plistlib.loads(raw(ROOT / tag / "job.plist"))
     check(
         job["ProgramArguments"][:6] == command()
-        and event["status"] in ("partial", "ok")
+        and event["status"] in ("partial", "ok", "catalog_current")
         and event == json.loads(raw(ROOT / tag / "stdout.log")),
         "Invalid launchd trial",
     )
-    cfg_path = Path(read(binding()[0])["config"])
-    release = Path(read(cfg_path)["release"])
-    drive = installer.runtime_module(
-        {n: raw(release / n) for n in installer.SOURCES}, release
-    )
-    config = drive.inspect_config(cfg_path)
+    drive, config = checked_runtime()
     check(
         event["added_to_manifest"] == event["limit"] and event["limit"] > 0,
         "Inspect incomplete checkpoint",
@@ -392,7 +428,7 @@ def validate_proofs():
             and test["runs"][tag]["retained_in_latest"] == count
             and test["canonical_records"] == count
             and event["added_to_manifest"] == count
-            and event["status"] in ("ok", "partial")
+            and event["status"] in ("ok", "partial", "catalog_current")
             and event["imported"] > 0,
             "Missing trial verification",
         )
@@ -409,36 +445,48 @@ def validate_proofs():
     )
 
 
-def restore(job):
+def restore():
+    # Recovery uses the pre-switch journal, independently of the checkout,
+    # candidate execution and the final activation receipt.
+    path = ATTEMPT / "rollback.json"
+    installer.private_file(path)
+    journal = read(path)
+    job = journal["job"]
     old = raw(ORIGINAL)
     orig = raw(LEGACY)
     replacement = plistlib.dumps(job)
+    current_job, current_cli = raw(PLIST), raw(CLI)
     check(
         sha(old) == baseline()["plist"]
         and sha(orig) == baseline()["cli"]
-        and raw(PLIST) in (old, replacement)
-        and raw(CLI) in (orig, launcher()),
+        and job["Label"] == LABEL
+        and current_job in (old, replacement)
+        and (current_cli == orig or sha(current_cli) == journal["cli"]),
         "Unknown job",
     )
     loaded = show(LABEL)
     if loaded.returncode:
         installer.require_absent(loaded)
-    elif raw(PLIST) == replacement:
+    elif current_job == replacement:
         unload(job)
     else:
         inspect(plistlib.loads(old))
-    replace_exact(CLI, raw(CLI), orig, 0o700)
-    replace_exact(PLIST, raw(PLIST), old, 0o600)
-    if show(LABEL).returncode:
+    check(raw(PLIST) == current_job and raw(CLI) == current_cli, "Concurrent change")
+    replace_exact(CLI, current_cli, orig, 0o700)
+    replace_exact(PLIST, current_job, old, 0o600)
+    view = show(LABEL)
+    if view.returncode:
+        installer.require_absent(view)
+        check(raw(PLIST) == old and raw(CLI) == orig, "Concurrent change")
         installer.launchctl("bootstrap", DOMAIN, str(PLIST))
     inspect(plistlib.loads(old))
-    return {"action": "restored", "release": ROOT.name}
+    return {"action": "restored", "release": journal["release"]}
 
 
 def switch(mode):
-    job = live_job()
     if mode == "rollback":
-        return restore(job)
+        return restore()
+    job = live_job()
     validate_proofs()
     check(
         raw(CLI) == raw(LEGACY) and raw(PLIST) == raw(ORIGINAL), "Original pins changed"
@@ -462,35 +510,51 @@ def switch(mode):
     installer.private_directory(logs)
     for stream in ("StandardOutPath", "StandardErrorPath"):
         create(Path(job[stream]), b"")
-    cfg = read(ROOT / "drive.json")
-    release = Path(cfg["release"])
-    mod = installer.runtime_module(
-        {name: raw(release / name) for name in installer.SOURCES}, release
+    mod, cfg = checked_runtime()
+    candidate = launcher()
+    previous_plist, previous_cli = raw(ORIGINAL), raw(LEGACY)
+    check(
+        sha(previous_plist) == baseline()["plist"]
+        and sha(previous_cli) == baseline()["cli"],
+        "Original pins changed",
     )
-    mod.inspect_config(ROOT / "drive.json")
+    journal = ATTEMPT / "rollback.json"
+    check(not journal.exists(), "Select a new attempt and qualify it before retrying")
+    save(journal, {"job": job, "cli": sha(candidate), "release": ROOT.name})
     try:
         with mod.operation_lock(
             Path(cfg["root"]) / ".drive-transfer", wait_seconds=330
         ):
+            checked_release()
             unload(old)
-            replace_exact(PLIST, raw(ORIGINAL), plistlib.dumps(job), 0o600)
-            replace_exact(CLI, raw(LEGACY), launcher(), 0o700)
+            replace_exact(PLIST, previous_plist, plistlib.dumps(job), 0o600)
+            replace_exact(CLI, previous_cli, candidate, 0o700)
+        started = time.time()
         installer.launchctl("bootstrap", DOMAIN, str(PLIST))
         lines = inspect(job)
         check("run interval = 120 seconds" in lines, "Interval mismatch")
+        check(
+            raw(PLIST) == plistlib.dumps(job) and raw(CLI) == candidate,
+            "Live files changed",
+        )
         result = {
             "action": "installed",
             "release": ROOT.name,
             "backup": backup,
             "plist": sha(raw(PLIST)),
             "cli": sha(raw(CLI)),
-            "time": time.time(),
+            "time": started,
         }
         save(ROOT / "activation.json", result)
         return result
     except BaseException:
-        if show(LABEL).returncode:
-            restore(job)
+        try:
+            restore()
+        except Exception as exc:
+            raise RuntimeError(
+                "Activation unconfirmed. Inspect the loaded job and files. "
+                "Retry rollback with the same attempt only when idle."
+            ) from exc
         raise
 
 
@@ -507,17 +571,14 @@ def audit_live():
     check(bool(events), "No live result")
     event = events[-1]
     check(
-        event["status"] in ("ok", "partial") and event["added_to_manifest"] > 0,
+        event["status"] in ("ok", "partial", "catalog_current")
+        and event["added_to_manifest"] > 0,
         "No confirmed progress",
     )
-    cfg_path = ROOT / "drive.json"
-    release = Path(read(cfg_path)["release"])
-    mod = installer.runtime_module(
-        {name: raw(release / name) for name in installer.SOURCES}, release
-    )
+    mod, config = checked_runtime()
     result = verify_snapshots(
         mod,
-        mod.inspect_config(cfg_path),
+        config,
         {"live": event},
         {"live": event["added_to_manifest"]},
     )
@@ -545,7 +606,7 @@ def finish_index():
             trial(tag, 0, 32, 64)
         event = read(receipt)
         check(
-            event["status"] in ("ok", "partial")
+            event["status"] in ("ok", "partial", "catalog_current")
             and event["limit"] == 0
             and event["added_to_manifest"] == 0
             and event["imported"] == 0,
@@ -587,7 +648,11 @@ def main():
     p.add_argument("--limit", type=int, default=1)
     p.add_argument("--pages", type=int, default=1)
     p.add_argument("--size", type=int, default=1)
+    p.add_argument(
+        "--attempt", default="default", help="Alphanumeric qualification attempt"
+    )
     a = p.parse_args()
+    select_attempt(a.attempt)
     if a.mode == "finish-index":
         return finish_index()
     if a.mode in ("preflight", "activate", "rollback"):

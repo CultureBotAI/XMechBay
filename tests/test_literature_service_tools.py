@@ -1,0 +1,286 @@
+"""2026-12-27. Synthetic PR 205 qualification and reporting regressions.
+Use disposable files and a simulated job only. No provider or scheduler calls.
+"""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "adhoc"))
+import measure_drive_fanout as fanout
+import observe_literature_service as observe
+import rollout_literature_service as roll
+
+
+class ServiceTools(unittest.TestCase):
+    def replace(self, module, name, value):
+        mock = patch.object(module, name, value)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.base = Path(tmp.name).resolve()
+        for name in (
+            "CLI",
+            "PLIST",
+            "ORIGINAL",
+            "LEGACY",
+            "BASE",
+            "ATTEMPT",
+            "ROOT",
+            "WORKER",
+        ):
+            self.replace(roll, name, self.base / name.lower())
+        self.replace(roll.installer, "launchctl", self.launch)
+        self.replace(roll, "show", self.show)
+        self.replace(roll, "inspect", self.inspect)
+        self.replace(roll, "unload", self.unload)
+        self.replace(
+            roll,
+            "checked_runtime",
+            lambda: (
+                SimpleNamespace(
+                    operation_lock=lambda *a, **kw: contextlib.nullcontext()
+                ),
+                {"root": str(self.base)},
+            ),
+        )
+        self.replace(roll, "checked_release", lambda: None)
+        self.replace(roll, "validate_proofs", lambda: None)
+        self.replace(roll, "launcher", lambda: b"new launcher")
+        self.replace(roll, "live_job", lambda: self.job("new"))
+        self.old = self.job("old")
+        roll.ORIGINAL.write_bytes(plistlib.dumps(self.old))
+        roll.PLIST.write_bytes(roll.ORIGINAL.read_bytes())
+        roll.LEGACY.write_bytes(b"original")
+        roll.CLI.write_bytes(b"original")
+        pins = dict(
+            plist=roll.sha(roll.PLIST.read_bytes()), cli=roll.sha(roll.CLI.read_bytes())
+        )
+        self.replace(roll, "baseline", lambda: pins)
+        self.running = self.old
+        self.mode = "ok"
+        self.clock = []
+        self.attempt("first")
+
+    def attempt(self, name):
+        roll.select_attempt(name)
+        roll.ROOT.mkdir(mode=0o700, parents=True)
+        roll.save(roll.ROOT / "drive.json", {"root": str(self.base)})
+
+    def job(self, arg):
+        return dict(
+            Label=roll.LABEL,
+            ProgramArguments=[arg],
+            StandardOutPath=str(roll.ROOT / "live/stdout.log"),
+            StandardErrorPath=str(roll.ROOT / "live/stderr.log"),
+        )
+
+    def launch(self, action, domain, path):
+        self.assertEqual(action, "bootstrap")
+        self.clock.append(roll.time.time())
+        self.running = plistlib.loads(Path(path).read_bytes())
+        if self.running != self.old:
+            if self.mode == "absent":
+                self.running = None
+                raise RuntimeError("failed launch")
+            if self.mode == "unexpected":
+                self.running = self.job("other")
+
+    def show(self, label):
+        return SimpleNamespace(
+            returncode=int(self.running is None),
+            stderr="Could not find service " + label,
+            stdout="",
+        )
+
+    def inspect(self, job, idle=False):
+        if self.running != job or (idle and self.mode == "busy" and job != self.old):
+            raise RuntimeError("Not safe to unload")
+        return (
+            [] if self.mode in {"interval", "busy"} else ["run interval = 120 seconds"]
+        )
+
+    def unload(self, job):
+        self.inspect(job, True)
+        self.running = None
+
+    def assert_original(self):
+        self.assertEqual(self.running, self.old)
+        self.assertEqual(roll.CLI.read_bytes(), b"original")
+        self.assertEqual(roll.PLIST.read_bytes(), roll.ORIGINAL.read_bytes())
+
+    def test_restore_known_idle_or_absent_after_switch_error(self):
+        for self.mode in ("interval", "absent"):
+            self.attempt(self.mode)
+            with self.assertRaisesRegex(
+                RuntimeError, "Interval mismatch|failed launch"
+            ):
+                roll.switch("activate")
+            self.assert_original()
+
+    def test_receipt_failure_restores_old_job(self):
+        save = roll.save
+
+        def fail(path, data):
+            if path.name == "activation.json":
+                raise OSError("receipt")
+            save(path, data)
+
+        with (
+            patch.object(roll, "save", fail),
+            self.assertRaisesRegex(OSError, "receipt"),
+        ):
+            roll.switch("activate")
+        self.assert_original()
+
+    def test_refuse_unexpected_or_busy_replacement(self):
+        for self.mode in ("unexpected", "busy"):
+            self.attempt(self.mode)
+            with self.assertRaisesRegex(RuntimeError, "Activation unconfirmed"):
+                roll.switch("activate")
+            self.assertEqual(
+                self.running, self.job("other" if self.mode == "unexpected" else "new")
+            )
+            self.mode = "ok"
+            self.running = self.job("new")
+            roll.switch("rollback")
+            self.assert_original()
+
+    def test_intervening_changes_survive_unload(self):
+        roll.switch("activate")
+
+        def edit(job):
+            self.unload(job)
+            roll.CLI.write_bytes(b"external change")
+
+        with (
+            patch.object(roll, "unload", edit),
+            self.assertRaisesRegex(RuntimeError, "Concurrent change"),
+        ):
+            roll.switch("rollback")
+        self.assertEqual(roll.CLI.read_bytes(), b"external change")
+
+    def test_rollback_without_checkout_or_staged_worker_and_reactivation(self):
+        (roll.ROOT / "one").mkdir()
+        first = roll.ROOT
+        self.attempt("retry")
+        self.assertFalse((roll.ROOT / "one").exists())
+        activation = roll.switch("activate")
+        self.assertLessEqual(activation["time"], self.clock[0])
+        receipt = roll.ROOT / "activation.json"
+        roll.WORKER.write_bytes(b"damaged")
+        with (
+            patch.object(roll, "CODE", b"later checkout"),
+            patch.object(roll, "live_job", side_effect=AssertionError),
+        ):
+            roll.select_attempt("retry")
+            roll.switch("rollback")
+        self.assert_original()
+        self.attempt("again")
+        roll.switch("activate")
+        self.assertEqual(roll.read(receipt), activation)
+        self.assertTrue((first / "one").is_dir())
+        with self.assertRaises(RuntimeError):
+            roll.select_attempt("../invalid")
+
+    def test_observe_failure_only_window_and_exclude_later_receipt(self):
+        start = roll.switch("activate")["time"]
+        runs = self.base / ".drive-transfer/service-v1/runs"
+        runs.mkdir(parents=True)
+        failure = dict(
+            start=start + 1,
+            pid=12,
+            finished_at=observe.iso(start + 2),
+            status="failed",
+            added_to_manifest=0,
+            imported=0,
+            requested=0,
+            queue_depth=1,
+            timings={},
+            phase="heads",
+        )
+        roll.save(runs / "one.json", failure)
+        roll.save(
+            runs / "two.json",
+            dict(
+                failure,
+                pid=13,
+                start=start + 3601,
+                finished_at=observe.iso(start + 3610),
+            ),
+        )
+        (roll.ROOT / "live/stderr.log").write_text(json.dumps(failure) + "\n")
+        with patch.object(observe.time, "time", return_value=start + 7200):
+            result = observe.observe(1, True)
+        self.assertEqual(result["worker_receipts"], 1)
+        self.assertEqual(result["totals"]["failed"], 1)
+        self.assertIsNone(result["last_snapshot"])
+        self.assertEqual(result["audit"]["status"], "no_publication_to_verify")
+
+    def test_index_limit(self):
+        p = self.base / "index.json"
+        p.write_bytes(b" " * (9 << 20) + b"{}")
+        self.assertEqual(roll.read(p), {})
+        with p.open("r+b") as f:
+            f.truncate((32 << 20) + 1)
+        with self.assertRaises(ValueError):
+            roll.read(p)
+
+    def test_lookup_nodes(self):
+        self.assertEqual(
+            fanout.lookup_nodes(
+                dict(role="cache", node="leaf", peers=[], hub="central")
+            ),
+            ["central"],
+        )
+        self.assertEqual(
+            fanout.lookup_nodes(dict(role="hub", node="central", peers=["leaf"])),
+            ["central", "leaf"],
+        )
+
+
+class StagedPins(unittest.TestCase):
+    def test_drift_is_rejected_before_loading(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(roll.installer, "runtime_module") as load,
+        ):
+            root = Path(tmp).resolve()
+            cfg = root / "drive.json"
+            cfg.write_text(json.dumps(dict(release=str(root))))
+            worker = root / "worker"
+            worker.write_bytes(roll.CODE)
+            for name in roll.installer.SOURCES:
+                (root / name).write_bytes(b"candidate")
+            pins = dict(
+                config=str(cfg),
+                config_sha256=roll.sha(cfg.read_bytes()),
+                bundle={n: roll.sha(b"candidate") for n in roll.installer.SOURCES},
+            )
+            path = root / "binding"
+            data = json.dumps(pins).encode()
+            path.write_bytes(data)
+            with (
+                patch.object(roll, "binding", return_value=(path, data)),
+                patch.object(roll, "WORKER", worker),
+            ):
+                original = cfg.read_bytes()
+                cfg.write_bytes(original + b" ")
+                with self.assertRaisesRegex(RuntimeError, "Configuration drift"):
+                    roll.checked_runtime()
+                cfg.write_bytes(original)
+                (root / roll.installer.SOURCES[0]).write_bytes(b"changed")
+                with self.assertRaisesRegex(RuntimeError, "Runtime drift"):
+                    roll.checked_runtime()
+                load.assert_not_called()

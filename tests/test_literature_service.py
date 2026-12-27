@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -161,6 +162,129 @@ class ServiceTest(unittest.TestCase):
             self.h.run(1, 1, 1)
         self.assertEqual(drive.read_manifest_head(self.cloud, "hub")[0], [])
         self.assertFalse(self.h.intent.exists())
+
+    def test_checksumless_peer_outside_page_cannot_be_forwarded(self):
+        other = self.add(self.other, "3", b"more")
+        shutil.copyfile(
+            self.other.object_path(other["object_sha256"]),
+            self.flat.with_name(other["object_sha256"]),
+        )
+        for rec in (self.rec, other):
+            obj = rec["object_sha256"]
+            self.store.install_object(self.other.object_path(obj), obj)
+        self.store.install_records([self.rec, other])
+        keys = sorted(map(store.record_hash, [self.rec, other]))
+        drive.publish_manifest(self.cloud, "peer", keys, None)
+        meta = self.cloud.record_metadata(keys)
+        self.cloud.record_metadata = lambda _: {
+            k: (size, "") for k, (size, _) in meta.items()
+        }
+        path = self.other.root / "records" / (keys[1] + ".json")
+        valid = path.read_bytes()
+        path.write_bytes(b"!" * len(valid))
+        for priority in (False, True):
+            if priority:
+                service.client(self.h, {}, ["sync", "--record-sha256", keys[1]])
+            with patch.object(drive, "inspect_auth"):
+                event, code = self.h.worker(3, 1, 1)
+            self.assertEqual(drive.read_manifest_head(self.cloud, "hub")[0], [])
+            self.assertEqual((code, event.get("reason")), (1, "metadata_page_limit"))
+            with self.assertRaises(ValueError):
+                self.h.run(3, 2, 1)
+            self.assertEqual(drive.read_manifest_head(self.cloud, "hub")[0], [])
+        path.write_bytes(valid)
+        self.h.run(3, 2, 1)
+        self.assertTrue(set(keys) <= self.h.own)
+
+    def test_publication_budget_includes_readback_and_checkpoint(self):
+        self.h.run(2, 1, 2)
+        rows = [self.add(self.store, str(i), bytes([i]) * 12000) for i in (8, 9)]
+        self.h.cfg["max_run_bytes"] = 32000
+        for expected in (3, 4):
+            self.cloud.transferred = 0
+            self.h.run(2, 1, 2)
+            self.assertEqual(len(self.h.own), expected)
+            self.assertLessEqual(self.cloud.transferred, 32000)
+        self.assertTrue(set(map(store.record_hash, rows)) <= self.h.own)
+
+    def test_settled_hub_rehashes_local_payload(self):
+        self.h.run(2, 1, 2)
+        self.store.object_path(self.own["object_sha256"]).write_bytes(b"bad")
+        with patch.object(drive, "inspect_auth"):
+            result, code = self.h.worker(2, 1, 2)
+        self.assertEqual((code, result["phase"]), (1, "verify_local"))
+
+    def test_normalized_request_bound(self):
+        with self.assertRaises(ValueError):
+            self.h.request("10.1234/" + "a" * 2040, "pdf")
+        q = self.h.request("10.1234/" + "a" * 2036, "pdf")
+        self.h.queue(q)
+        self.assertEqual(self.h.pending()[0][2], q)
+        prior = dict(q, identifier="doi:10.1234/" + "b" * 2040)
+        name = service.sha(drive.encoded(prior)) + ".json"
+        self.h.write(self.h.requests / name, prior)
+        self.h.run(1, 1, 1)
+        self.assertEqual(self.h.pending(), [])
+
+    def test_settled_verification_rotates_within_the_limit(self):
+        self.h.run(2, 1, 2)
+        last = None
+        with patch.object(drive, "inspect_auth"):
+            for _ in range(2):
+                event, code = self.h.worker(1, 1, 1)
+                self.assertEqual(
+                    (code, event["status"], event["verified_records"]),
+                    (0, "catalog_current", 1),
+                )
+                cursor = self.h.read(self.h.base / "verified-through.json")["record"]
+                self.assertNotEqual(cursor, last)
+                last = cursor
+
+    def test_concurrent_last_slot_and_overfull_recovery(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        start = threading.Barrier(2)
+
+        def submit(i):
+            start.wait()
+            try:
+                self.h.queue(self.request(i))
+                return True
+            except ValueError:
+                return False
+
+        with (
+            patch.object(service, "MAX_REQUESTS", 1),
+            ThreadPoolExecutor(2) as executor,
+        ):
+            self.assertEqual(sum(executor.map(submit, ["7", "8"])), 1)
+        self.h.queue(self.request("9"))
+        with patch.object(service, "MAX_REQUESTS", 1):
+            self.h.run(1, 1, 2)
+            self.h.run(1, 1, 2)
+            self.assertEqual(self.h.pending(), [])
+
+    def test_index_swap_retries_and_revalidates(self):
+        self.h.run(0, 1, 1)
+        old_read = drive.read_file
+
+        def swap(path, *args, **kwargs):
+            if path == self.h.index:
+                swap.count += 1
+                if swap.count == 1:
+                    tmp = path.with_suffix(".new")
+                    tmp.write_bytes(swap.data)
+                    tmp.replace(path)
+                    raise drive.TransferError("File changed or exceeded its bound")
+            return old_read(path, *args, **kwargs)
+
+        swap.count, swap.data = 0, self.h.index.read_bytes()
+        with patch.object(drive, "read_file", swap):
+            self.assertEqual(self.h.lookup(self.request("2"))[1], 0)
+            self.assertEqual(swap.count, 2)
+            swap.count, swap.data = 0, b'{"bad":true}'
+            with self.assertRaises((ValueError, KeyError)):
+                self.h.lookup(self.request("2"))
 
     def test_lock_event(self):
         with patch.object(drive, "inspect_auth"), drive.operation_lock(self.state):

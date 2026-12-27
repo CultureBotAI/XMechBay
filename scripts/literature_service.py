@@ -6,8 +6,10 @@ No user supplied paths or commands cross from the client into the worker.
 """
 
 import argparse
+import bisect
 import contextlib
 import hashlib
+import heapq
 import io
 import json
 import os
@@ -24,6 +26,10 @@ MAX_REQUESTS = 4096
 MAX_INDEX = 32 << 20
 RESERVE = 45
 BATCH = 64
+
+
+class WindowLimit(RuntimeError):
+    """The configured worker window cannot complete one verified unit."""
 
 
 def sha(raw):
@@ -119,23 +125,45 @@ class Hub:
             self.d.private_directory(path)
 
     def read(self, path, default=None):
-        if not os.path.lexists(path):
-            return default
-        return self.d.parsed(self.d.read_file(path, MAX_INDEX, mode=0o600))
+        # A simultaneous os.replace can invalidate read_file's inode check.
+        # Retry only a replacement, retaining all ownership and content checks.
+        for attempt in range(3):
+            try:
+                before = path.lstat()
+            except FileNotFoundError:
+                return default
+            try:
+                raw = self.d.read_file(path, MAX_INDEX, mode=0o600)
+            except (FileNotFoundError, self.d.TransferError):
+                if attempt == 2 or not stat.S_ISREG(before.st_mode):
+                    raise
+                try:
+                    after = path.lstat()
+                except FileNotFoundError:
+                    return default
+                if os.path.samestat(before, after):
+                    raise
+                continue
+            return self.d.parsed(raw)
 
     def write(self, path, data):
         raw = self.d.encoded(data)
         require(len(raw) <= MAX_INDEX)
         self.d.persisted(path, raw)
 
-    def request(self, identifier, kind, obj=None):
+    def request(self, identifier, kind, obj=None, *, stored=False):
+        # Older clients bounded the raw spelling only. Permit canonical
+        # expansions of those requests to drain, without admitting new ones.
+        bound = 3 * 2048 + 6 if stored else 2048
         require(
             kind in self.module.KINDS
             and isinstance(identifier, str)
-            and len(identifier) <= 2048
+            and len(identifier) <= bound
         )
+        canonical = self.module.normalize_identifier(identifier)
+        require(len(canonical) <= bound)
         return {
-            "identifier": self.module.normalize_identifier(identifier),
+            "identifier": canonical,
             "kind": kind,
             "object": self.d.digest(obj) if obj is not None else None,
         }
@@ -143,24 +171,37 @@ class Hub:
     def queue(self, q):
         key = sha(self.d.encoded(q))
         path = self.requests / (key + ".json")
-        if os.path.lexists(path):
-            require(self.read(path) == q)
-        else:
-            require(sum(1 for _ in self.requests.glob("*.json")) < MAX_REQUESTS)
-            self.write(path, q)
+        # This short critical section never takes the transfer lock.
+        with self.d.operation_lock(self.requests, wait_seconds=2):
+            if os.path.lexists(path):
+                require(self.read(path) == q)
+            else:
+                require(sum(1 for _ in self.requests.glob("*.json")) < MAX_REQUESTS)
+                self.write(path, q)
         return key
 
     def pending(self):
         result = []
-        for path in self.requests.glob("*.json"):
-            require(len(result) < MAX_REQUESTS)
+
+        def entries():
+            for path in self.requests.glob("*.json"):
+                try:
+                    yield path.lstat().st_mtime_ns, path
+                except FileNotFoundError:
+                    continue
+
+        # Drain even a queue left above the cap by a previous client.
+        for modified, path in heapq.nsmallest(MAX_REQUESTS, entries()):
             q = self.read(path)
+            if q is None and not os.path.lexists(path):
+                continue
             require(
                 path.name == sha(self.d.encoded(q)) + ".json"
-                and q == self.request(q["identifier"], q["kind"], q["object"])
+                and q
+                == self.request(q["identifier"], q["kind"], q["object"], stored=True)
             )
-            result.append((path.lstat().st_mtime_ns, path, q))
-        return sorted(result)
+            result.append((modified, path, q))
+        return result
 
     def cached(self):
         # Cache canonical record bytes by hash independently of object presence.
@@ -492,8 +533,62 @@ class Hub:
                 for k, r in matches.items()
             ):
                 continue
-            if self.read(path) == q:
-                path.unlink()
+            with self.d.operation_lock(self.requests, wait_seconds=2):
+                if self.read(path) == q:
+                    path.unlink()
+
+    def fit(self, chosen):
+        """Reserve readbacks and both directions of the cumulative checkpoint."""
+        remaining = self.cfg["max_run_bytes"] - self.cloud.transferred
+        accepted = []
+        manifest = self.d.encoded(
+            {
+                "schema_version": 1,
+                "node": self.cfg["node"],
+                "record_schema_versions": [1, 2],
+                "records": sorted(self.own),
+            }
+        )
+        # Each new digest adds 64 bytes, two quotes and at most one comma.
+        # Read old head once, upload and read back the new one (same width).
+        checkpoint = 2 * len(manifest) + 3 * len(self.head)
+        cost = 0
+        publishing = False
+        for k in chosen:
+            r = self.catalog[k] if k in self.incoming else self.local_records[k]
+            size = r["size_bytes"]
+            additional = size
+            if k in self.outgoing:
+                if k not in self.advertised:
+                    additional = 2 * (size + len(self.module.canonical_bytes(r)))
+                additional += 2 * 67 + (0 if publishing else checkpoint)
+            if size > self.cfg["max_object_bytes"] or cost + additional > remaining:
+                continue
+            accepted.append(k)
+            cost += additional
+            publishing |= k in self.outgoing
+        if chosen and not accepted:
+            raise WindowLimit("publication_byte_limit")
+        self.stats["deferred_for_bytes"] = len(chosen) - len(accepted)
+        return accepted
+
+    def verify_settled(self, limit):
+        """Rotate bounded integrity checks over a settled store."""
+        self.phase("verify_local")
+        cursor = self.base / "verified-through.json"
+        keys = sorted(self.own)
+        offset = bisect.bisect(keys, self.read(cursor, {}).get("record", ""))
+        verified = []
+        for k in (keys[offset:] + keys[:offset])[:limit]:
+            if self.left() < RESERVE:
+                break
+            require(self.d.have_object(self.store, self.local_records[k]))
+            verified.append(k)
+        self.stats.update(
+            verified_records=len(verified), fully_verified=len(verified) == len(keys)
+        )
+        if verified:
+            self.write(cursor, {"record": verified[-1]})
 
     def transfer(self, chosen):
         self.phase("incoming")
@@ -543,7 +638,7 @@ class Hub:
         if self.left() < RESERVE:
             return
         self.phase("publish")
-        require(not (self.unchecked & self.own - self.catalog.keys()))
+        require(((self.own | publish) & self.advertised) <= self.catalog.keys())
         self.write(
             self.intent,
             {"before": sorted(self.own), "added": sorted(publish), "binding": self.key},
@@ -605,6 +700,14 @@ class Hub:
                 self.snapshot_time = time.time()
                 self.snapshot()
                 self.discover()
+                # Hashless entries have to be read afresh in the same run.
+                # Reserve a slot for forward progress on cold hashed entries.
+                needed = len(self.unchecked) + int(
+                    bool(self.advertised - self.catalog.keys() - self.unchecked)
+                )
+                if needed > pages * index_batch:
+                    self.stats["required_metadata_slots"] = needed
+                    raise WindowLimit("metadata_page_limit")
                 for _ in range(pages):
                     if self.left() < RESERVE + 70 or not self.hydrate(index_batch):
                         break
@@ -614,7 +717,13 @@ class Hub:
                     require(self.catalog.keys() == self.advertised)
                     return
                 if limit and self.left() > RESERVE + 70:
-                    self.transfer(self.choose(limit))
+                    self.transfer(self.fit(self.choose(limit)))
+                if (
+                    not self.incoming
+                    and not self.outgoing
+                    and not self.stats.get("unindexed", True)
+                ):
+                    self.verify_settled(limit)
                 self.stats["budget_remaining"] = round(self.left(), 3)
         finally:
             if self.stats["phase"] == "lock":
@@ -628,7 +737,9 @@ class Hub:
             self.d.inspect_auth(self.cfg)
             self.run(limit, pages, index_batch)
             left = s["remaining_incoming_records"] or s["remaining_publication_records"]
-            s["status"] = "partial" if left or s.get("unindexed", True) else "ok"
+            s["status"] = "partial"
+            if not left and not s.get("unindexed", True):
+                s["status"] = "ok" if s.get("fully_verified") else "catalog_current"
             s["phase"] = "complete"
         except Exception as exc:
             s.update(self.d.failure_fields(exc))
@@ -644,7 +755,9 @@ class Hub:
                     Path(tb.tb_frame.f_code.co_filename).name,
                     tb.tb_lineno,
                 ]
-            if s["reason"] in (
+            if isinstance(exc, WindowLimit):
+                s["reason"] = str(exc)
+            elif s["reason"] in (
                 "remote_read_failed",
                 "remote_upload_failed",
                 "remote_listing_failed",
@@ -671,7 +784,7 @@ class Hub:
         return {
             "status": "ok",
             "latest": last,
-            "queue_depth": len(self.pending()),
+            "queue_depth": sum(1 for _ in self.requests.glob("*.json")),
             "last_hour": {
                 "runs": len(hour),
                 "failures": sum(r["status"] == "failed" for r in hour),

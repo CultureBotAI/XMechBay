@@ -13,6 +13,12 @@ from pathlib import Path
 import time
 
 
+def lookup_nodes(cfg):
+    if cfg["role"] == "cache":
+        return [cfg["hub"]]
+    return [cfg["node"], *cfg["peers"]]
+
+
 def measure(path, plan):
     release = Path(json.loads(path.read_bytes())["release"])
     code = release / "literature_drive_transfer.py"
@@ -58,8 +64,7 @@ def measure(path, plan):
         transport = drive.RcloneTransport(cfg, state)
         start = time.monotonic()
         snapshots = [
-            set(drive.read_manifest_head(transport, n)[0])
-            for n in [cfg["node"]] + cfg["peers"]
+            set(drive.read_manifest_head(transport, n)[0]) for n in lookup_nodes(cfg)
         ]
         seconds = time.monotonic() - start
         remote = set.union(*snapshots)

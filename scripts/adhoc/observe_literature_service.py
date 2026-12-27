@@ -57,8 +57,8 @@ def summarize(rows, start, stop):
     hours = (stop - start) / 3600
     totals = count(rows)
     snapshots = [r for r in rows if "published_records" in r]
-    check(snapshots and hours > 0, "No completed snapshot")
-    first, last = snapshots[0], snapshots[-1]
+    check(hours > 0, "Invalid observation window")
+    first, last = (snapshots[0], snapshots[-1]) if snapshots else ({}, {})
     chain = list(zip(snapshots, snapshots[1:]))
     gaps = sum(
         a["manifest_sha256"] != b["starting_manifest_sha256"]
@@ -97,15 +97,18 @@ def summarize(rows, start, stop):
         totals=totals,
         per_hour={k: round(totals[k] / hours, 2) for k in ("added", "imported")},
         intervals=hourly,
-        last_snapshot=last["finished_at"],
-        published=[first["starting_published_records"], last["published_records"]],
+        last_snapshot=last.get("finished_at"),
+        published=[
+            first.get("starting_published_records"),
+            last.get("published_records"),
+        ],
         incoming=[
-            first["starting_incoming_records"],
-            last["remaining_incoming_records"],
+            first.get("starting_incoming_records"),
+            last.get("remaining_incoming_records"),
         ],
         outgoing=[
-            first["starting_publication_records"],
-            last["remaining_publication_records"],
+            first.get("starting_publication_records"),
+            last.get("remaining_publication_records"),
         ],
         manifest_discontinuities=gaps,
         inconsistent_counts=inconsistent,
@@ -115,7 +118,7 @@ def summarize(rows, start, stop):
             for (p, r, d), n in failures.items()
         ],
         requested=sum(r["requested"] for r in rows),
-        peak_queue=max(r["queue_depth"] for r in rows),
+        peak_queue=max((r["queue_depth"] for r in rows), default=None),
         seconds={
             field: distribution(r[field] for r in rows if field in r)
             for field in (
@@ -125,25 +128,22 @@ def summarize(rows, start, stop):
                 "lock_wait_seconds",
             )
         },
-        seconds_since_receipt=round(stop - end(rows[-1]), 3),
+        seconds_since_receipt=round(stop - end(rows[-1]), 3) if rows else None,
         longest_gap_between_runs_seconds=round(
             max(
                 [rows[0]["start"] - start]
                 + [b["start"] - end(a) for a, b in zip(rows, rows[1:])]
             ),
             3,
-        ),
+        )
+        if rows
+        else None,
         calls={k: distribution(v) for k, v in times.items()},
     )
 
 
 def audit(first, last):
-    cfg = rollout.ROOT / "drive.json"
-    release = Path(rollout.read(cfg)["release"])
-    driver = rollout.installer.runtime_module(
-        {name: rollout.raw(release / name) for name in rollout.installer.SOURCES},
-        release,
-    )
+    driver, config = rollout.checked_runtime()
     event = dict(
         last,
         starting_manifest_sha256=first["starting_manifest_sha256"],
@@ -151,9 +151,7 @@ def audit(first, last):
     )
     change = last["published_records"] - first["starting_published_records"]
     check(change > 0, "No progress to verify")
-    return verify_snapshots(
-        driver, driver.inspect_config(cfg), {"window": event}, {"window": change}
-    )
+    return verify_snapshots(driver, config, {"window": event}, {"window": change})
 
 
 def observe(hours, remote):
@@ -187,7 +185,7 @@ def observe(hours, remote):
         for line in (root / "live" / name).read_bytes().splitlines():
             try:
                 record = json.loads(line)
-                if start <= record["start"] and end(record) <= now:
+                if start <= record["start"] and end(record) <= stop:
                     logs.append(record)
             except (ValueError, KeyError, TypeError):
                 other += 1
@@ -198,11 +196,12 @@ def observe(hours, remote):
     receipts = {}
     for path in (state / "runs").glob("*.json"):
         event = rollout.read(path)
-        if event["start"] >= start and end(event) <= now:
+        if event["start"] >= start and end(event) <= stop:
             receipts[key(event)] = event
-    rows = sorted((r for r in logs if end(r) <= stop), key=key)
+    rows = sorted(logs, key=key)
     result = summarize(rows, start, stop)
-    snapshot = rollout.read(state / "index.json")
+    index = state / "index.json"
+    snapshot = rollout.read(index) if index.exists() else None
     result.update(
         full_window=now >= start + hours * 3600,
         checked=iso(now),
@@ -217,11 +216,15 @@ def observe(hours, remote):
             if s.startswith(("runs = ", "last exit code = "))
             or s in ("state = running", "state = not running")
         ],
-        index_size=len(snapshot["records"]),
-        advertised=len(set().union(*snapshot["members"].values())),
+        index_size=len(snapshot["records"]) if snapshot else None,
+        advertised=len(set().union(*snapshot["members"].values()))
+        if snapshot
+        else None,
         lookup_queue=len(list((state / "requests").glob("*.json"))),
         priority_queue=len(list((state / "priority").glob("*.json"))),
-        open_intent=bool(rollout.read(state / "publishing.json")),
+        open_intent=bool(rollout.read(state / "publishing.json"))
+        if (state / "publishing.json").exists()
+        else False,
     )
     if remote:
         check(
@@ -233,7 +236,14 @@ def observe(hours, remote):
             "Check transfer receipts first",
         )
         snapshots = [r for r in rows if "published_records" in r]
-        result["audit"] = audit(snapshots[0], snapshots[-1])
+        if (
+            snapshots
+            and snapshots[-1]["published_records"]
+            > snapshots[0]["starting_published_records"]
+        ):
+            result["audit"] = audit(snapshots[0], snapshots[-1])
+        else:
+            result["audit"] = {"status": "no_publication_to_verify"}
     return result
 
 
@@ -242,7 +252,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hours", type=float, default=8)
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--attempt", default="default")
     opts = parser.parse_args()
     if not 0 < opts.hours <= 168:
         parser.error("Invalid window")
+    rollout.select_attempt(opts.attempt)
     print(json.dumps(observe(opts.hours, opts.audit), indent=2))

@@ -43,6 +43,14 @@ only with a matching canonical SHA-256 and size. Unknown records are fetched
 in bounded pages into private staging. Every page updates the durable index
 under `.drive-transfer/service-v1`. Partial indexes cannot prove absence.
 
+Each record without a provider checksum needs a fresh canonical read
+in this run. If the page budget cannot cover those records and make
+progress on new metadata, the worker reports `metadata_page_limit` with
+the minimum number of slots required. Review the provider listing and
+page budget before retrying. The byte budget also covers remote readback
+and the checkpoint. The worker reduces the batch to fit and reports
+`publication_byte_limit` if no selected record fits.
+
 The worker prioritizes restoring previously advertised hub data, then
 requested objects and selected publications, then alternates incoming and
 outgoing records. Uploads use immutable content paths. A batch must pass
@@ -58,6 +66,9 @@ The worker reserves time for publication and yields before another page
 or batch when the remaining budget is too short. A `partial` receipt may
 include index progress, imports, or a verified publication. Check the
 individual counters. A timeout inside a running command is still an error.
+When the catalog is current, the worker rotates through local payloads
+under the record limit. A `catalog_current` receipt gives the number
+rehashed in this run. Only `ok` confirms a complete check in that run.
 Private runs are retained under `.drive-transfer/service-v1/runs/`.
 Keep index files, request identifiers, real logs, bindings and rollback
 copies outside the public source tree.
@@ -84,7 +95,12 @@ optional offline `lookup` probe needs an additional `lookup` value with
 the identifier for a PDF. Keep this file private and preserve it for
 rollback. The helper checks the pins before staging.
 
-Use `--help` to inspect the modes. Staging creates private files. A trial
+Use `--help` to inspect the modes. Choose a fresh alphanumeric
+`--attempt` name for each qualification campaign and pass the same name
+to every step, including observation and rollback. The default attempt
+is `default`. Requalify under a new name after a failed trial or rollback.
+Each attempt retains its private logs, proofs and recovery journal.
+Staging creates private files. A trial
 can change the real library. Run `trial one` and `verify one` before
 larger trials. The activation checks also require a verified
 `trial ten --limit 10 --size 64`, plus the `cached`, `queue` and
@@ -92,6 +108,12 @@ larger trials. The activation checks also require a verified
 peer object and verify resolution after a worker run. Use `preflight`
 to inspect readiness without switching the job. Activation and rollback
 are separate operator decisions.
+
+Before activation the helper verifies the exact staged bytes and records
+the replacement identity. If activation fails it attempts to restore
+the original job. A busy or unexpected job requires inspection before a
+retry. Use `rollback --attempt NAME` when the matching job is idle. Keep
+the original backups, private baseline and attempt journal available.
 
 After activation, [the observation helper](../scripts/adhoc/observe_literature_service.py)
 compares production logs with private receipts for the first `--hours`
