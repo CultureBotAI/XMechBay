@@ -57,7 +57,7 @@ def verify(base, plan):
     return result
 
 
-def verify_snapshots(drive, config, checks, counts):
+def verify_snapshots(drive, config, checks, counts, *, queued=None):
     module = drive.runtime_store(config)
     store = module.Store(config["root"])
     node = config["node"]
@@ -91,11 +91,17 @@ def verify_snapshots(drive, config, checks, counts):
 
         deltas = {}
         added = set()
+        prior = set()
         for key, expected in counts.items():
             trial = checks[key]
             start = snapshot(trial["starting_manifest_sha256"])
             finish = snapshot(trial["manifest_sha256"])
             change = finish - start
+            if queued is not None:
+                check(prior <= start, "Trial history lost prior membership")
+                if key == "one":
+                    check(change == {queued["record"]}, "Trial did not publish the queued record")
+                prior = finish
             check(
                 start <= finish <= manifests[latest]
                 and len(start) == trial["starting_published_records"]
@@ -125,6 +131,14 @@ def verify_snapshots(drive, config, checks, counts):
             ),
             "Canonical record or local object differs",
         )
+        if queued is not None:
+            rec = verified[queued["record"]]
+            request = {"identifier": module.normalize_identifier(rec["identifiers"][0]),
+                       "kind": rec["kind"], "object": rec["object_sha256"]}
+            check(sha(drive.encoded(request)) == queued["request"], "Trial request differs")
+            objects = {rec["object_sha256"]: rec for rec in verified.values()}
+            for rec in objects.values():
+                drive.read_verified_object(cloud, rec, config)
         result = {
             "status": "verified",
             "runs": deltas,
@@ -137,6 +151,9 @@ def verify_snapshots(drive, config, checks, counts):
             "checks_at": drive.utc_now(),
             "calls": cloud.calls,
         }
+        if queued is not None:
+            result["target"] = queued
+            result["remote_payloads"] = len(objects)
     return result
 
 

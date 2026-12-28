@@ -156,8 +156,8 @@ def summarize(rows, start, stop):
     )
 
 
-def audit(first, last):
-    driver, config = rollout.checked_runtime()
+def audit(first, last, runtime=None):
+    driver, config = runtime or rollout.checked_runtime()
     event = dict(
         last,
         starting_manifest_sha256=first["starting_manifest_sha256"],
@@ -168,12 +168,21 @@ def audit(first, last):
     return verify_snapshots(driver, config, {"window": event}, {"window": change})
 
 
-def observe(hours, remote):
+def observe(hours, remote, upgrade=None):
     root = rollout.ROOT
     active = rollout.read(root / "activation.json")
-    job = rollout.live_job()
+    if upgrade is None:
+        job = rollout.live_job()
+        client = rollout.launcher()
+        baseline = rollout.baseline()
+    else:
+        upgrade.check_journal()
+        upgrade.candidate()
+        check(root == upgrade.root and active["backup"] == upgrade.suffix,
+              "Unexpected upgrade attempt")
+        job, client, baseline = upgrade.job, upgrade.new[0], upgrade.pins
     check(
-        rollout.raw(rollout.CLI) == rollout.launcher()
+        rollout.raw(rollout.CLI) == client
         and rollout.raw(rollout.PLIST) == plistlib.dumps(job),
         "Launcher or job changed",
     )
@@ -181,7 +190,7 @@ def observe(hours, remote):
         check(
             sha(rollout.raw(path)) == active[name]
             and sha(rollout.raw(path.with_name(path.name + active["backup"])))
-            == rollout.baseline()[name],
+            == baseline[name],
             "Unexpected installed file or backup",
         )
     lines = rollout.inspect(job, idle=remote)
@@ -273,7 +282,11 @@ def observe(hours, remote):
             and snapshots[-1]["published_records"]
             > snapshots[0]["starting_published_records"]
         ):
-            result["audit"] = audit(snapshots[0], snapshots[-1])
+            if upgrade is None:
+                result["audit"] = audit(snapshots[0], snapshots[-1])
+            else:
+                result["audit"] = audit(snapshots[0], snapshots[-1],
+                                        (upgrade.driver, upgrade.validated))
         else:
             result["audit"] = {"status": "no_publication_to_verify"}
     return result
@@ -285,8 +298,13 @@ if __name__ == "__main__":
     parser.add_argument("--hours", type=float, default=8)
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--attempt", default="default")
+    parser.add_argument("--upgrade-pins", type=Path)
     opts = parser.parse_args()
     if not 0 < opts.hours <= 168:
         parser.error("Invalid window")
     rollout.select_attempt(opts.attempt)
-    print(json.dumps(observe(opts.hours, opts.audit), indent=2))
+    upgrade = None
+    if opts.upgrade_pins:
+        from upgrade_literature_service import Upgrade
+        upgrade = Upgrade(opts.upgrade_pins.absolute(), opts.attempt, recovery=True)
+    print(json.dumps(observe(opts.hours, opts.audit, upgrade), indent=2))
