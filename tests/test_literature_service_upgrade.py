@@ -214,7 +214,7 @@ class UpgradeTest(unittest.TestCase):
         )
         return rc, result
 
-    def test_qualified_upgrade_and_rollback(self):
+    def queue_peer(self):
         u = self.u
         self.assertFalse(u.plan()["network"])
         self.assertFalse(u.attempt.exists())
@@ -229,6 +229,60 @@ class UpgradeTest(unittest.TestCase):
         self.replace(u.driver, "RcloneTransport", lambda cfg, state: self.cloud)
         u.qualify("cached", None)
         u.qualify("queue", None)
+        return u
+
+    def test_competing_schedule_consumed_request_before_trial(self):
+        u = self.queue_peer()
+        self.hub().run(1, 1, 64)
+        self.assertEqual(self.hub().pending(), [])
+        with self.assertRaisesRegex(RuntimeError, "already handled"):
+            u.qualify("trial", "one")
+        self.assertFalse((u.root / "one").exists())
+
+    def test_trial_requires_remote_payload_and_bound_request(self):
+        u = self.queue_peer()
+        with redirect_stdout(io.StringIO()):
+            u.qualify("trial", "one")
+        target = roll.read(u.root / "target.json")
+        payload = self.store.records()[target["record"]]["object_sha256"]
+        remote = self.peer.root / "objects/sha256" / payload
+        original = remote.read_bytes()
+        remote.write_bytes(b"!" * len(original))
+        with self.assertRaises(u.driver.TransferError):
+            u.qualify("verify", "one")
+        remote.write_bytes(original)
+        target["request"] = sha(b"another request")
+        queue = roll.read(u.root / "queue.json")
+        queue["target"] = target
+        for name, data in (("queue", queue), ("target", target)):
+            (u.root / (name + ".json")).write_bytes(up.installer.encoded(data))
+        with self.assertRaisesRegex(RuntimeError, "request differs"):
+            u.qualify("verify", "one")
+        self.assertFalse((u.root / "one/verified.json").exists())
+
+    def test_competing_schedule_cannot_qualify_the_wrong_peer(self):
+        u = self.queue_peer()
+        trial = roll.trial
+
+        def compete(*args, **kwargs):
+            self.hub().run(1, 1, 64)
+            other = self.record(self.peer, "second")
+            u.driver.publish_manifest(self.cloud, "peer", self.peer.records(), None)
+            self.assertNotIn(other, self.store.records())
+            return trial(*args, **kwargs)
+
+        with patch.object(roll, "trial", compete), redirect_stdout(io.StringIO()):
+            u.qualify("trial", "one")
+        self.assertEqual(u.event("one")["imported"], 1)
+        with self.assertRaisesRegex(RuntimeError, "queued record"):
+            u.qualify("verify", "one")
+        self.assertFalse((u.root / "one/verified.json").exists())
+        with self.assertRaises(FileNotFoundError):
+            u.qualify("trial", "ten")
+        self.assertFalse((u.root / "ten").exists())
+
+    def test_qualified_upgrade_and_rollback(self):
+        u = self.queue_peer()
         with self.assertRaises(FileNotFoundError):
             u.qualify("trial", "ten")
         with redirect_stdout(io.StringIO()):
@@ -283,12 +337,19 @@ class UpgradeTest(unittest.TestCase):
         # The end-to-end case above generates the publication proofs from bytes.
         u = self.u
         u.stage()
+        target = {"request": sha(b"example request"), "record": sha(b"example record")}
+        roll.save(u.root / "target.json", target)
         for name, data in (
             ("cached", {"payload_verified": True}),
-            ("queue", {"deduplicated": True}),
+            ("queue", {"deduplicated": True, "target": target}),
             (
                 "resolved",
-                {"payload_verified": True, "published": True, "network": False},
+                {
+                    "payload_verified": True,
+                    "published": True,
+                    "network": False,
+                    "target": target,
+                },
             ),
         ):
             roll.save(u.root / (name + ".json"), data)
@@ -309,6 +370,7 @@ class UpgradeTest(unittest.TestCase):
             roll.save(folder / "stdout.log", event)
             proof = dict(
                 status="verified",
+                target=target,
                 canonical_records=sum(e["limit"] for e in events.values()),
                 runs={
                     k: dict(unique_added=e["limit"], retained_in_latest=e["limit"])

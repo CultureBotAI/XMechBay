@@ -341,7 +341,7 @@ def probe(mode):
     return probe_store(mode, cfg)
 
 
-def probe_store(mode, cfg):
+def probe_store(mode, cfg, *, bind_target=False):
     store = Path(cfg["root"])
     state = store / ".drive-transfer/service-v1"
     index = read(state / "index.json")
@@ -411,6 +411,8 @@ def probe_store(mode, cfg):
             "published": True,
             "network": False,
         }
+    if bind_target and mode in ("queue", "resolved"):
+        result["target"] = read(ROOT / "target.json")
     save(ROOT / (mode + ".json"), result)
     return result
 

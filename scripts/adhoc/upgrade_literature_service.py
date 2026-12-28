@@ -234,10 +234,20 @@ class Upgrade:
             event == json.loads(roll.raw(folder / "stdout.log"))
             and event["status"] in ("partial", "catalog_current", "ok")
             and event["limit"] == event["added_to_manifest"] == n
+            and (tag != "one" or event["imported"] == 1)
             and event["blocked_local_records"] == 0,
             "Incomplete or blocked trial",
         )
         return event
+
+    def target(self):
+        target = roll.read(self.root / "target.json")
+        check(
+            target == roll.read(self.root / "queue.json")["target"]
+            and set(target) == {"record", "request"},
+            "Queued target changed",
+        )
+        return {k: self.driver.digest(v) for k, v in target.items()}
 
     def proof(self, tag):
         events = {key: self.event(key) for key in (["one"] if tag == "one" else COUNTS)}
@@ -250,6 +260,7 @@ class Upgrade:
         result = receipt["verification"]
         check(
             receipt["events"] == events
+            and result["target"] == self.target()
             and result["status"] == "verified"
             and result["canonical_records"] == sum(counts.values())
             and result["remote_payloads"] == result["verified_local_payloads"] > 0
@@ -269,12 +280,14 @@ class Upgrade:
             "Attempt already used or predecessor changed",
         )
         if action in ("cached", "queue", "resolved"):
-            return roll.probe_store(action, self.validated)
+            if action == "resolved":
+                self.verified("one")
+            return roll.probe_store(action, self.validated, bind_target=True)
         self.check_transport()
         if action == "verify":
             events, counts = self.proof(tag)
             result = verify_snapshots(
-                self.driver, self.validated, events, counts, read_payloads=True
+                self.driver, self.validated, events, counts, queued=self.target()
             )
             save(
                 self.root / tag / "verified.json",
@@ -291,6 +304,16 @@ class Upgrade:
         if tag == "ten":
             self.verified("one")
             self.resolved()
+        else:
+            # The original schedule can satisfy this request at any time.
+            # Verification also checks the exact delta after the trial (#234).
+            target = self.target()
+            request = self.state / "service-v1/requests" / (target["request"] + ".json")
+            check(os.path.lexists(request), "Queued request already handled")
+            data = installer.parse_config(owned(request, 0o600))
+            check(
+                sha(self.driver.encoded(data)) == target["request"], "Request changed"
+            )
         self.no_intent()
         identity(self.old_job, True)
         return roll.trial(tag, COUNTS[tag], 1, 64, job=self.trial_job(tag))
@@ -298,7 +321,10 @@ class Upgrade:
     def resolved(self):
         probe = roll.read(self.root / "resolved.json")
         check(
-            probe["published"] and probe["payload_verified"] and not probe["network"],
+            probe["published"]
+            and probe["payload_verified"]
+            and not probe["network"]
+            and probe["target"] == self.target(),
             "Request resolution required",
         )
 

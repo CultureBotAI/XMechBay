@@ -56,7 +56,10 @@ Activation and rollback require their own decisions.
    intent. Run `trial one` then `verify one`. A trial runs a separate
    one-shot job and writes to the real shared library. Verification reads
    Drive and checks membership, canonical records, local bytes and remote
-   payloads. Run `resolved` and confirm that the queued record is available.
+   payloads. The one new record must match the queued request. If the
+   original schedule served it first, preserve the evidence and start a
+   fresh attempt with another eligible record. Run `resolved` and confirm
+   that the queued record is available.
 4. Run `trial ten` and `verify ten` only after the first trial and probes
    succeed. The second verification checks both batches for preserved
    membership and distinct additions. Wait for sufficient eligible work.
