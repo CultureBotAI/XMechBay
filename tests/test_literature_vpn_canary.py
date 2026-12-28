@@ -250,11 +250,12 @@ class VpnCanaryTests(unittest.TestCase):
 from pathlib import Path
 base = Path(sys.argv[2])
 if sys.argv[1] == "launcher":
-    subprocess.Popen([sys.executable, __file__, "workflow", str(base)])
+    subprocess.Popen([sys.executable, __file__, "workflow", str(base), str(os.getpid())])
 elif sys.argv[1] == "workflow":
     child = subprocess.Popen([sys.executable, __file__, "transfer", str(base)], start_new_session=True)
     try:
-        while not (base / "transfer-ready").exists():
+        # Reparenting proves the launcher exited without reaping its PID.
+        while os.getppid() == int(sys.argv[3]) or not (base / "transfer-ready").exists():
             time.sleep(0.01)
         (base / "workflow-ready").write_text("ready")
         time.sleep(30)
@@ -263,17 +264,37 @@ elif sys.argv[1] == "workflow":
         child.wait(timeout=2)
         (base / "nested-cleaned").write_text("cleaned")
 elif sys.argv[1] == "transfer":
+    time.sleep(1.1)  # Deliberately exceed the cleanup test's command budget.
     (base / "transfer-ready").write_text(str(os.getpid()))
     time.sleep(30)
 ''')
-        started = time.monotonic()
+        # Issue #230: allow bounded fixture setup before the real runner
+        # starts its timeout. Even on a readiness timeout, return the child
+        # so the runner retains ownership of process-group cleanup.
+        spawn = vpn.subprocess.Popen
+        ready = self.base / "workflow-ready"
+        started = None
+
+        def launch_fixture(*args, **kwargs):
+            nonlocal started
+            child = spawn(*args, **kwargs)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if ready.exists():
+                    started = time.monotonic()
+                    break
+                time.sleep(0.01)
+            return child
+
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            with self.assertRaises(vpn.CanaryError):
+            with mock.patch.object(vpn.subprocess, "Popen", launch_fixture), \
+                    self.assertRaisesRegex(vpn.CanaryError, "Command deadline exceeded"):
                 vpn.command([sys.executable, str(script), "launcher", str(self.base)], 1)
         finally:
             signal.signal(signal.SIGINT, previous)
-        self.assertTrue((self.base / "workflow-ready").exists())
+        self.assertIsNotNone(started, "fixture failed to become ready within 15 seconds")
+        self.assertEqual(ready.read_text(), "ready")
         self.assertEqual((self.base / "nested-cleaned").read_text(), "cleaned")
         transfer_pid = int((self.base / "transfer-ready").read_text())
         with self.assertRaises(ProcessLookupError):
