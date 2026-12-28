@@ -4,13 +4,16 @@ aggregate counts and timings. Never print identifiers, provider text or paths.
 """
 
 import argparse
-import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import install_literature_drive as installer
+import literature_drive_transfer as trusted_drive
 
 
 def lookup_nodes(cfg):
@@ -19,30 +22,37 @@ def lookup_nodes(cfg):
     return [cfg["node"], *cfg["peers"]]
 
 
-def measure(path, plan):
-    release = Path(json.loads(path.read_bytes())["release"])
-    code = release / "literature_drive_transfer.py"
-    hashes = {
-        p: hashlib.sha256((release / p).read_bytes()).hexdigest()
-        for p in ("literature_drive_transfer.py", "literature_store.py")
+def validated_runtime(path):
+    """Check the binding and capture immutable bytes before executing either source."""
+    path = trusted_drive.absolute(str(path))
+    trusted_drive.private_directory(path.parent)
+    config = installer.parse_config(trusted_drive.read_file(path, 65536, mode=0o600))
+    release = trusted_drive.absolute(config["release"])
+    installer.require_private_directory(release, 0o500)
+    bundle = {
+        name: trusted_drive.read_file(release / name, 4 << 20, mode=0o444)
+        for name in installer.SOURCES
     }
-    if (
-        hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
-        != release.name
-    ):
+    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in bundle.items()}
+    if hashlib.sha256(
+        json.dumps(hashes, sort_keys=True).encode()
+    ).hexdigest() != release.name or not installer.verify_release(config, bundle):
         raise ValueError("Release mismatch")
-    spec = importlib.util.spec_from_file_location("drive", code)
-    drive = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(drive)
+    trusted_drive.validate_config(config)
+    drive = installer.runtime_module(bundle, release)
+    cfg = drive.inspect_inputs(config, verify_runtime=True)
+    module = drive._captured_store
+    return drive, cfg, module, module.Store(cfg["root"])
+
+
+def measure(path, plan):
     start = time.monotonic()
-    cfg = drive.inspect_config(path)
-    module = drive.runtime_store(cfg)
-    store = module.Store(cfg["root"])
-    state = store.root / ".drive-transfer"
+    drive, cfg, module, store = validated_runtime(path)
+    state = Path(cfg["root"]) / ".drive-transfer"
     result = {
         "config_validation_s": round(time.monotonic() - start, 3),
         "role": cfg["role"],
-        "release": release.name,
+        "release": Path(cfg["release"]).name,
         "budget": cfg["run_timeout_seconds"],
         "plan": plan,
     }
@@ -50,15 +60,11 @@ def measure(path, plan):
         return result
     # Use the normal advisory lock. A diagnostic must not start another writer.
     start = time.monotonic()
-    with (state / "lock").open("rb") as fp:
-        while True:
-            try:
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() - start >= 330:
-                    raise RuntimeError("Busy transfer lock")
-                time.sleep(0.25)
+    state.mkdir(mode=0o700, exist_ok=True)
+    trusted_drive.private_directory(state)
+    with trusted_drive.operation_lock(
+        state, wait_seconds=cfg.get("lock_wait_seconds", 330)
+    ):
         result["wait_s"] = round(time.monotonic() - start, 3)
         local = drive.checked_records(module, store.records())
         transport = drive.RcloneTransport(cfg, state)

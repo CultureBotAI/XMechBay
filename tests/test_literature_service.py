@@ -287,10 +287,125 @@ class ServiceTest(unittest.TestCase):
                 self.h.lookup(self.request("2"))
 
     def test_lock_event(self):
+        latest = self.h.base / "latest.json"
+        old = {"reason": "network_unavailable"}
+        self.h.write(latest, old)
         with patch.object(drive, "inspect_auth"), drive.operation_lock(self.state):
             result, code = self.h.worker(1, 1, 1)
         self.assertEqual((code, result["reason"]), (1, "lock_busy"))
         self.assertEqual(self.h.report()["last_hour"]["failures"], 1)
+        self.assertEqual(self.h.read(latest), old)
+
+    def test_only_lock_owner_updates_latest(self):
+        latest = self.h.base / "latest.json"
+        write = self.h.write
+
+        def observe(path, data):
+            if path == latest:
+                other = service.Hub(drive, store, self.store, self.h.cfg, self.state)
+                event, code = other.worker(1, 1, 1)
+                self.assertEqual((code, event["reason"]), (1, "lock_busy"))
+            write(path, data)
+
+        with (
+            patch.object(drive, "inspect_auth"),
+            patch.object(self.h, "write", observe),
+        ):
+            event, code = self.h.worker(1, 1, 1)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.h.read(latest), event)
+        self.assertEqual(len(list(self.h.events.glob("*.json"))), 2)
+        with patch.object(drive, "inspect_auth", side_effect=OSError()):
+            other = service.Hub(drive, store, self.store, self.h.cfg, self.state)
+            self.assertEqual(other.worker(1, 1, 1)[1], 1)
+        self.assertEqual(self.h.read(latest), event)
+
+    def test_oversized_priority_and_local_link_do_not_block_safe_work(self):
+        large = self.add(self.store, "4", b"larger than limit")
+        self.h.cfg["max_object_bytes"] = 10
+        key = store.record_hash(large)
+        self.assertEqual(
+            service.client(self.h, {}, ["sync", "--record-sha256", key])[0]["status"],
+            "object_too_large",
+        )
+        stale = self.h.base / "priority" / (key + ".json")
+        self.h.write(stale, {"record": key})
+        payload = self.store.object_path(self.own["object_sha256"])
+        alias = self.base / "linked"
+        os.link(payload, alias)
+        self.h.queue(self.request("1"))
+        self.h.run(1, 1, 1)
+        self.assertEqual(self.h.own, {store.record_hash(self.rec)})
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.h.stats["blocked_local_records"], 1)
+        self.assertEqual(self.h.stats["remaining_publication_records"], 2)
+        self.assertEqual(payload.stat().st_nlink, 2)
+        self.assertEqual(self.h.pending(), [])
+        other = self.add(self.store, "5", b"ok")
+        self.h.run(1, 1, 1)
+        self.assertIn(store.record_hash(other), self.h.own)
+        self.assertNotIn(store.record_hash(self.own), self.h.own)
+        self.assertNotIn(key, self.h.own)
+
+    def test_unaffordable_priority_keeps_marker_and_yields_slot(self):
+        large = self.add(self.store, "4", b"x" * 16000)
+        key = store.record_hash(large)
+        self.h.cfg["max_run_bytes"] = 24000
+        self.assertEqual(
+            service.client(self.h, {}, ["sync", "--record-sha256", key])[1], 2
+        )
+        self.h.queue(self.request("1"))
+        self.h.run(1, 1, 1)
+        self.assertEqual(self.h.own, {store.record_hash(self.rec)})
+        self.assertEqual(self.h.pending(), [])
+        self.assertEqual(self.h.stats["deferred_for_bytes"], 1)
+        self.assertTrue((self.h.base / "priority" / (key + ".json")).exists())
+
+    def test_priority_serialization_and_capacity(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        key = store.record_hash(self.own)
+        another = store.record_hash(self.add(self.store, "5", b"more"))
+
+        def admit(k):
+            return service.client(self.h, {}, ["sync", "--record-sha256", k])[0][
+                "status"
+            ]
+
+        with patch.object(service, "MAX_REQUESTS", 1), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(admit, [key, key])), ["pending", "pending"])
+            self.assertEqual(admit(another), "priority_full")
+        marker = self.h.base / "priority" / (key + ".json")
+        unlink = Path.unlink
+
+        def guarded(path, *args, **kwargs):
+            if path == marker:
+                with (
+                    self.assertRaises(drive.TransferError),
+                    drive.operation_lock(self.h.base),
+                ):
+                    pass
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", guarded):
+            self.h.run(1, 1, 1)
+        self.assertFalse(marker.exists())
+        self.assertEqual(admit(key), "ok")
+
+    def test_missing_local_only_payload_restored_by_advertised_match(self):
+        from copy import deepcopy
+
+        local = deepcopy(self.rec)
+        local["rights"] = "unknown"
+        self.assertNotEqual(store.record_hash(local), store.record_hash(self.rec))
+        self.store.install_records([local])
+        self.h.queue(self.request("1"))
+        self.h.run(1, 1, 1)
+        self.assertIn(store.record_hash(self.rec), self.h.own)
+        self.assertEqual(self.h.pending(), [])
+        self.assertEqual(
+            self.store.object_path(local["object_sha256"]).read_bytes(), b"peer"
+        )
 
     def test_deadline_and_recovery(self):
         self.cloud.deadline = time.monotonic() + 5
@@ -309,8 +424,10 @@ class ServiceTest(unittest.TestCase):
             self.assertRaises(TimeoutError),
         ):
             self.h.run(2, 1, 2)
+        intended = self.h.stats["intended_manifest_sha256"]
         self.h.run(2, 1, 2)
         self.assertEqual(self.h.stats["recovered"], 2)
+        self.assertEqual(self.h.stats["starting_manifest_sha256"], intended)
         self.assertEqual(len(self.h.own), 2)
 
     def test_bad_queue(self):

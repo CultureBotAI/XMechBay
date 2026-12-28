@@ -28,10 +28,15 @@ path can be supplied through the queue.
 With this service enabled, imports use the existing verified deferred path
 and return exit 2 for durable local data pending publication. Use
 `literature sync --record-sha256 HASH` to prioritize a local record or
-check its membership in the last verified hub manifest. The existing
+check its membership in the last verified hub manifest. Repeating a pending
+request reuses its slot. A new request above the object limit or beyond
+the 4,096-entry priority cap returns exit 1 with `object_too_large` or
+`priority_full`. The existing
 `literature status` reports historical attempts. Use
-`literature service-status` for the queue, last worker receipt, stage
-timings and rolling one-hour counts. Manual full sync, list and verify
+`literature service-status` for the queue, the last transfer lock owner's
+receipt, stage timings and rolling one-hour counts. Preflight and lock
+failures have individual receipts and count toward the hourly totals.
+Manual full sync, list and verify
 delegate to the preserved launcher.
 
 ### Recovery and verification
@@ -50,6 +55,13 @@ the minimum number of slots required. Review the provider listing and
 page budget before retrying. The byte budget also covers remote readback
 and the checkpoint. The worker reduces the batch to fit and reports
 `publication_byte_limit` if no selected record fits.
+
+A missing or linked local-only payload stays pending. Check
+`blocked_local_records` for the count at discovery. A matching advertised
+record can restore a missing payload. Linked files require local inspection.
+The worker can still publish unrelated verified records. A priority entry
+that exceeds the object limit loses its slot. An entry that exceeds only
+the current run's remaining bytes keeps its priority for a later run.
 
 The worker prioritizes restoring previously advertised hub data, then
 requested objects and selected publications, then alternates incoming and
@@ -119,7 +131,10 @@ After activation, [the observation helper](../scripts/adhoc/observe_literature_s
 compares production logs with private receipts for the first `--hours`
 hours since activation. Only `--audit` contacts Drive. It requires an
 idle worker and checks the window against remote manifests, record
-metadata and local payloads under the transfer lock.
+metadata and local payloads under the transfer lock. The audit credits an
+interrupted publication in `recovered_in_window` only when the next snapshot
+confirms the failed publisher's intended manifest hash and the exact
+increase in membership. Other discontinuities fail the audit.
 
 ## Standalone transport
 

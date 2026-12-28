@@ -337,6 +337,126 @@ class ServiceTools(unittest.TestCase):
             ["central", "leaf"],
         )
 
+    def test_audit_permits_only_bound_recovery(self):
+        start = roll.switch("activate")["time"]
+        runs = self.base / ".drive-transfer/service-v1/runs"
+        runs.mkdir(parents=True)
+        first = dict(
+            start=start + 1,
+            pid=1,
+            finished_at=observe.iso(start + 2),
+            status="failed",
+            phase="publish",
+            added_to_manifest=0,
+            imported=0,
+            requested=0,
+            queue_depth=0,
+            timings={},
+            starting_manifest_sha256="a" * 64,
+            manifest_sha256="a" * 64,
+            intended_manifest_sha256="b" * 64,
+            starting_published_records=1,
+            published_records=1,
+        )
+        next_row = dict(
+            first,
+            start=start + 3,
+            pid=2,
+            finished_at=observe.iso(start + 4),
+            status="ok",
+            phase="complete",
+            starting_manifest_sha256="b" * 64,
+            manifest_sha256="b" * 64,
+            starting_published_records=3,
+            published_records=3,
+            recovered=2,
+        )
+        roll.save(runs / "one.json", first)
+        (roll.ROOT / "live/stderr.log").write_text(json.dumps(first) + "\n")
+
+        def check_row(row):
+            (runs / "two.json").write_text(json.dumps(row))
+            (roll.ROOT / "live/stdout.log").write_text(json.dumps(row) + "\n")
+            return observe.observe(1, True)
+
+        with (
+            patch.object(observe.time, "time", return_value=start + 3600),
+            patch.object(
+                observe, "audit", return_value={"status": "verified"}
+            ) as audit,
+        ):
+            result = check_row(next_row)
+            audit.assert_called_once_with(first, next_row)
+            self.assertEqual(result["recovered_in_window"], 2)
+            for change in (
+                dict(recovered=1),
+                dict(starting_manifest_sha256="c" * 64, manifest_sha256="c" * 64),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "discrepancy"):
+                    check_row(dict(next_row, **change))
+            self.assertEqual(audit.call_count, 1)
+
+    def test_measure_validates_config_and_release_before_loading(self):
+        source = {
+            n: b"raise AssertionError('unexpected execution')"
+            for n in roll.installer.SOURCES
+        }
+        hashes = {n: roll.sha(b) for n, b in source.items()}
+        directory = self.base / roll.sha(json.dumps(hashes, sort_keys=True).encode())
+        directory.mkdir()
+        for name, data in source.items():
+            (directory / name).write_bytes(data)
+            (directory / name).chmod(0o444)
+        cfg = self.base / "binding.json"
+        cfg.write_text(json.dumps({"release": str(directory)}))
+        alias = self.base / "symlink.json"
+        alias.symlink_to(cfg)
+        with patch.object(roll.installer, "runtime_module") as load:
+            with self.assertRaises(ValueError):
+                fanout.measure(cfg, True)
+            directory.chmod(0o500)
+            self.addCleanup(directory.chmod, 0o700)
+            with self.assertRaises(fanout.trusted_drive.TransferError):
+                fanout.measure(alias, True)
+            cfg.chmod(0o644)
+            with self.assertRaises(fanout.trusted_drive.TransferError):
+                fanout.measure(cfg, True)
+            cfg.chmod(0o600)
+            driver = directory / roll.installer.SOURCES[1]
+            driver.chmod(0o644)
+            with self.assertRaises(fanout.trusted_drive.TransferError):
+                fanout.measure(cfg, True)
+            load.assert_not_called()
+
+    def test_measure_fresh_store_uses_normal_operation_lock(self):
+        import literature_drive_transfer as drive
+
+        state = self.base / ".drive-transfer"
+        cfg = dict(
+            role="cache",
+            hub="central",
+            root=str(self.base),
+            release=str(self.base),
+            run_timeout_seconds=60,
+            lock_wait_seconds=0,
+        )
+        fake = SimpleNamespace(
+            checked_records=lambda *a: {},
+            read_manifest_head=lambda *a: ([], None),
+            RcloneTransport=lambda *a: SimpleNamespace(transferred=0),
+        )
+        with patch.object(
+            fanout,
+            "validated_runtime",
+            return_value=(fake, cfg, None, SimpleNamespace(records=lambda: {})),
+        ):
+            fanout.measure(self.config, True)
+            self.assertFalse(state.exists())
+            self.assertEqual(fanout.measure(self.config, False)["missing_unique"], 0)
+            self.assertTrue((state / "lock").is_file())
+            with drive.operation_lock(state), self.assertRaises(drive.TransferError):
+                fanout.measure(self.config, False)
+
 
 class StagedPins(unittest.TestCase):
     def test_drift_is_rejected_before_loading(self):

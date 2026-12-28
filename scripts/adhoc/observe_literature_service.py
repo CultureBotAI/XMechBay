@@ -59,12 +59,25 @@ def summarize(rows, start, stop):
     snapshots = [r for r in rows if "published_records" in r]
     check(hours > 0, "Invalid observation window")
     first, last = (snapshots[0], snapshots[-1]) if snapshots else ({}, {})
-    chain = list(zip(snapshots, snapshots[1:]))
-    gaps = sum(
-        a["manifest_sha256"] != b["starting_manifest_sha256"]
-        or a["published_records"] != b["starting_published_records"]
-        for a, b in chain
-    )
+    # A failed head readback can leave the previous receipt one checkpoint
+    # behind. Count only the exact intended manifest verified on the next run.
+    gaps = recovered = 0
+    for a, b in zip(snapshots, snapshots[1:]):
+        changed = a["manifest_sha256"] != b["starting_manifest_sha256"]
+        delta = b["starting_published_records"] - a["published_records"]
+        if not changed and not delta:
+            continue
+        if (
+            changed
+            and a["status"] == "failed"
+            and a.get("phase") == "publish"
+            and a["added_to_manifest"] == 0
+            and a.get("intended_manifest_sha256") == b["starting_manifest_sha256"]
+            and 0 < delta == b.get("recovered")
+        ):
+            recovered += delta
+        else:
+            gaps += 1
     inconsistent = sum(
         r["starting_published_records"] + r["added_to_manifest"]
         != r["published_records"]
@@ -113,6 +126,7 @@ def summarize(rows, start, stop):
         manifest_discontinuities=gaps,
         inconsistent_counts=inconsistent,
         recovered=sum(r.get("recovered", 0) for r in rows),
+        recovered_in_window=recovered,
         failures=[
             dict(phase=p, reason=r, detail=d, count=n)
             for (p, r, d), n in failures.items()
@@ -246,7 +260,7 @@ def observe(hours, remote):
         check(
             not result["manifest_discontinuities"]
             and not result["inconsistent_counts"]
-            and added == change
+            and added + result["recovered_in_window"] == change
             and all(
                 (r["manifest_sha256"] != r["starting_manifest_sha256"])
                 == (r["added_to_manifest"] > 0)

@@ -385,8 +385,21 @@ class Hub:
         for k in self.advertised & self.local_records.keys():
             if not self.store.has_object_file(self.local_records[k]["object_sha256"]):
                 self.incoming.add(k)
+        # A local-only record is not a remote promise. Leave it pending if
+        # its payload is absent or unsafe, and never open it for upload.
+        self.blocked = set()
+        for k in self.local_records.keys() - self.advertised:
+            try:
+                present = self.store.has_object_file(
+                    self.local_records[k]["object_sha256"]
+                )
+            except self.module.StoreError:
+                present = False
+            if not present:
+                self.blocked.add(k)
         self.outgoing = (self.local_records.keys() | self.advertised) - self.own
         self.stats.update(
+            blocked_local_records=len(self.blocked),
             starting_incoming_records=len(self.incoming),
             starting_publication_records=len(self.outgoing),
         )
@@ -479,19 +492,54 @@ class Hub:
         with self.download(section, sizes):
             pass
 
-    def choose(self, limit):
+    def prioritize(self, k):
+        folder = self.base / "priority"
+        path = folder / (k + ".json")
+        marker = {"record": k}
+        # Never hold the transfer lock on behalf of an offline client.
+        with self.d.operation_lock(self.base, wait_seconds=2):
+            current = self.read(path)
+            if current is not None:
+                require(current == marker)
+            elif sum(1 for _ in folder.glob("*.json")) >= MAX_REQUESTS:
+                return False
+            else:
+                self.write(path, marker)
+        return True
+
+    def priorities(self):
+        keys = []
+        with self.d.operation_lock(self.base, wait_seconds=2):
+            for path in sorted((self.base / "priority").glob("*.json")):
+                k = self.d.digest(path.stem)
+                require(self.read(path) == {"record": k})
+                if k not in self.local_records:
+                    # An import may have completed after this run's snapshot.
+                    continue
+                if (k in self.own and k in self.catalog) or (
+                    self.local_records[k]["size_bytes"] > self.cfg["max_object_bytes"]
+                ):
+                    path.unlink()
+                elif k not in self.own and k not in self.blocked:
+                    keys.append(k)
+        return keys
+
+    def choose(self):
         self.phase("queue")
         self.serviced = []
-        priority = []
-        self.targets = []
-        for path in sorted((self.base / "priority").glob("*.json")):
-            k = self.d.digest(path.stem)
-            require(self.read(path) == {"record": k})
-            if k in self.local_records:
-                self.targets.append((path, k))
-                if k not in self.own and len(priority) < limit:
-                    priority.append(k)
-        if self.catalog.keys() == self.advertised and len(priority) < limit:
+        priority = set()
+        self.stats["requested"] = 0
+        targets = self.priorities()
+        # Do not make new head claims on an unrestored hub.
+        restore = self.incoming & self.own
+        if restore:
+            yield from sorted(restore & self.catalog.keys())
+            return
+        for k in targets:
+            priority.add(k)
+            self.stats["requested"] += 1
+            yield k
+        if self.catalog.keys() == self.advertised:
             records = {**self.catalog, **self.local_records}
             for _, path, q in self.pending():
                 matches = self.matches(records, q)
@@ -500,29 +548,34 @@ class Hub:
                     # The client derives the result from this complete snapshot.
                     self.serviced.append((path, q))
                     continue
-                k = min(matches, key=lambda x: (x not in self.local_records, x))
-                if k not in self.local_records or not self.d.have_object(
-                    self.store, matches[k]
+                available = (matches.keys() & self.local_records.keys()) - self.blocked
+                if available and self.d.have_object(
+                    self.store, matches[min(available)]
                 ):
-                    if k not in priority:
-                        priority.append(k)
+                    self.serviced.append((path, q))
+                    continue
+                peers = matches.keys() & self.catalog.keys()
+                if not peers:
+                    continue
+                k = min(peers)
                 self.serviced.append((path, q))
-                if len(priority) >= limit:
-                    break
-        self.stats["requested"] = len(priority)
-        # Do not make new head claims on an unrestored hub.
-        restore = self.incoming & self.own
-        if restore:
-            return sorted(restore & self.catalog.keys())[:limit]
-        incoming = sorted((self.incoming & self.catalog.keys()) - set(priority))
-        outgoing = sorted(self.outgoing - self.incoming - set(priority))
-        chosen = priority[:limit]
-        while len(chosen) < limit and (incoming or outgoing):
-            if incoming and (not outgoing or len(chosen) % 2 == 0):
-                chosen.append(incoming.pop(0))
+                if k not in priority:
+                    priority.add(k)
+                    self.stats["requested"] += 1
+                    yield k
+        incoming = sorted(
+            (self.incoming & self.catalog.keys()) - priority, reverse=True
+        )
+        outgoing = sorted(
+            self.outgoing - self.incoming - priority - self.blocked, reverse=True
+        )
+        position = len(priority)
+        while incoming or outgoing:
+            if incoming and (not outgoing or position % 2 == 0):
+                yield incoming.pop()
             else:
-                chosen.append(outgoing.pop(0))
-        return chosen
+                yield outgoing.pop()
+            position += 1
 
     def finish_requests(self):
         for path, q in self.serviced:
@@ -537,18 +590,22 @@ class Hub:
                 if self.read(path) == q:
                     path.unlink()
 
-    def fit(self, chosen):
-        """Reserve readbacks and both directions of the cumulative checkpoint."""
-        remaining = self.cfg["max_run_bytes"] - self.cloud.transferred
-        accepted = []
-        manifest = self.d.encoded(
+    def manifest_bytes(self, records):
+        return self.d.encoded(
             {
                 "schema_version": 1,
                 "node": self.cfg["node"],
                 "record_schema_versions": [1, 2],
-                "records": sorted(self.own),
+                "records": sorted(records),
             }
         )
+
+    def fit(self, chosen, limit):
+        """Only charge slots to work that fits, including checkpoint readbacks."""
+        remaining = self.cfg["max_run_bytes"] - self.cloud.transferred
+        accepted = []
+        deferred = 0
+        manifest = self.manifest_bytes(self.own)
         # Each new digest adds 64 bytes, two quotes and at most one comma.
         # Read old head once, upload and read back the new one (same width).
         checkpoint = 2 * len(manifest) + 3 * len(self.head)
@@ -563,13 +620,16 @@ class Hub:
                     additional = 2 * (size + len(self.module.canonical_bytes(r)))
                 additional += 2 * 67 + (0 if publishing else checkpoint)
             if size > self.cfg["max_object_bytes"] or cost + additional > remaining:
+                deferred += 1
                 continue
             accepted.append(k)
             cost += additional
             publishing |= k in self.outgoing
-        if chosen and not accepted:
+            if len(accepted) == limit:
+                break
+        self.stats["deferred_for_bytes"] = deferred
+        if deferred and not accepted:
             raise WindowLimit("publication_byte_limit")
-        self.stats["deferred_for_bytes"] = len(chosen) - len(accepted)
         return accepted
 
     def verify_settled(self, limit):
@@ -611,9 +671,6 @@ class Hub:
             self.stats["imported"] = len(batch)
             self.account()
         self.finish_requests()
-        for path, k in self.targets:
-            if k in self.own and k in self.catalog:
-                path.unlink()
         publish = self.outgoing.intersection(chosen)
         if not publish or self.left() < RESERVE + 30:
             return
@@ -639,6 +696,9 @@ class Hub:
             return
         self.phase("publish")
         require(((self.own | publish) & self.advertised) <= self.catalog.keys())
+        self.stats["intended_manifest_sha256"] = sha(
+            self.manifest_bytes(self.own | publish)
+        )
         self.write(
             self.intent,
             {"before": sorted(self.own), "added": sorted(publish), "binding": self.key},
@@ -660,9 +720,11 @@ class Hub:
         self.account()
         self.write(self.intent, {})
         self.save_index()
-        for path, k in self.targets:
-            if k in publish:
-                path.unlink()
+        with self.d.operation_lock(self.base, wait_seconds=2):
+            for k in publish:
+                path = self.base / "priority" / (k + ".json")
+                if self.read(path) == {"record": k}:
+                    path.unlink()
 
     def transport(self):
         hub = self
@@ -686,7 +748,7 @@ class Hub:
 
         return Timed(self.cfg, self.state)
 
-    def run(self, limit, pages, index_batch, check_only=False):
+    def run(self, limit, pages, index_batch, check_only=False, *, lease=None):
         self.phase("local")
         start = time.monotonic()
         self.local_records = self.store.records()
@@ -694,7 +756,12 @@ class Hub:
         self.phase("lock")
         wait = time.monotonic()
         try:
-            with self.d.operation_lock(self.state, self.cfg["lock_wait_seconds"]):
+            with contextlib.ExitStack() as local:
+                owner = lease if lease is not None else local
+                owner.enter_context(
+                    self.d.operation_lock(self.state, self.cfg["lock_wait_seconds"])
+                )
+                self.stats["lock_acquired"] = True
                 self.stats["lock_wait_seconds"] = round(time.monotonic() - wait, 3)
                 self.cloud = self.transport()
                 self.snapshot_time = time.time()
@@ -717,7 +784,7 @@ class Hub:
                     require(self.catalog.keys() == self.advertised)
                     return
                 if limit and self.left() > RESERVE + 70:
-                    self.transfer(self.fit(self.choose(limit)))
+                    self.transfer(self.fit(self.choose(), limit))
                 if (
                     not self.incoming
                     and not self.outgoing
@@ -731,15 +798,22 @@ class Hub:
             self.stats["calls"] = {k: len(v) for k, v in self.stats["timings"].items()}
 
     def worker(self, limit, pages, index_batch):
+        # Retain ownership through both receipt writes, even on failure.
+        with contextlib.ExitStack() as lease:
+            return self._attempt(lease, limit, pages, index_batch)
+
+    def _attempt(self, lease, limit, pages, index_batch):
         s = self.stats
-        s.update(limit=limit, status="failed", pid=os.getpid())
+        s.update(limit=limit, status="failed", pid=os.getpid(), lock_acquired=False)
         try:
             self.d.inspect_auth(self.cfg)
-            self.run(limit, pages, index_batch)
+            self.run(limit, pages, index_batch, lease=lease)
             left = s["remaining_incoming_records"] or s["remaining_publication_records"]
             s["status"] = "partial"
             if not left and not s.get("unindexed", True):
                 s["status"] = "ok" if s.get("fully_verified") else "catalog_current"
+            elif s.get("blocked_local_records"):
+                s["reason"] = "blocked_local_payload"
             s["phase"] = "complete"
         except Exception as exc:
             s.update(self.d.failure_fields(exc))
@@ -774,7 +848,8 @@ class Hub:
             queue_depth=len(list(self.requests.glob("*.json"))),
         )
         self.write(self.events / ("%d-%d.json" % (time.time_ns(), os.getpid())), s)
-        self.write(self.base / "latest.json", s)
+        if s["lock_acquired"]:
+            self.write(self.base / "latest.json", s)
         return s, int(s["status"] == "failed")
 
     def report(self):
@@ -816,7 +891,14 @@ def client(hub, b, argv):
         p.add_argument("--record-sha256", required=True)
         k = hub.d.digest(p.parse_args(argv[1:]).record_sha256)
         local = hub.store.records()
-        require(k in local and hub.d.have_object(hub.store, local[k]))
+        require(k in local)
+        if local[k]["size_bytes"] > hub.cfg["max_object_bytes"]:
+            return {
+                "status": "object_too_large",
+                "queued": False,
+                "record_sha256": k,
+            }, 1
+        require(hub.d.have_object(hub.store, local[k]))
         cache, heads, _ = hub.cached()
         if k in cache and k in hub.confirmed:
             return {
@@ -825,7 +907,8 @@ def client(hub, b, argv):
                 "record_sha256": k,
                 "verified_manifest": heads[hub.cfg["node"]],
             }, 0
-        hub.write(hub.base / "priority" / (k + ".json"), {"record": k})
+        if not hub.prioritize(k):
+            return {"status": "priority_full", "queued": False, "record_sha256": k}, 1
         return {"status": "pending", "queued": True, "record_sha256": k}, 2
     pinned(b["legacy"], b["legacy_sha256"])
     os.execve(
