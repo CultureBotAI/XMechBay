@@ -388,12 +388,15 @@ class Hub:
         # A local-only record is not a remote promise. Leave it pending if
         # its payload is absent or unsafe, and never open it for upload.
         self.blocked = set()
+        self.unsafe_objects = set()
         for k in self.local_records.keys() - self.advertised:
+            obj = self.local_records[k]["object_sha256"]
             try:
-                present = self.store.has_object_file(
-                    self.local_records[k]["object_sha256"]
-                )
+                present = self.store.has_object_file(obj)
             except self.module.StoreError:
+                # Peer records can share this destination. Only missing
+                # payloads can be restored safely by installing peer bytes.
+                self.unsafe_objects.add(obj)
                 present = False
             if not present:
                 self.blocked.add(k)
@@ -582,7 +585,9 @@ class Hub:
             matches = self.matches({**self.catalog, **self.local_records}, q)
             variants = {r["object_sha256"] for r in matches.values()}
             if len(variants) == 1 and not any(
-                k in self.local_records and self.d.have_object(self.store, r)
+                k in self.local_records
+                and k not in self.blocked
+                and self.d.have_object(self.store, r)
                 for k, r in matches.items()
             ):
                 continue
@@ -613,6 +618,8 @@ class Hub:
         publishing = False
         for k in chosen:
             r = self.catalog[k] if k in self.incoming else self.local_records[k]
+            if r["object_sha256"] in self.unsafe_objects:
+                continue
             size = r["size_bytes"]
             additional = size
             if k in self.outgoing:

@@ -59,6 +59,8 @@ and the checkpoint. The worker reduces the batch to fit and reports
 A missing or linked local-only payload stays pending. Check
 `blocked_local_records` for the count at discovery. A matching advertised
 record can restore a missing payload. Linked files require local inspection.
+Peer records that share the unsafe destination and lookups for that payload
+remain pending until the file passes verification.
 The worker can still publish unrelated verified records. A priority entry
 that exceeds the object limit loses its slot. An entry that exceeds only
 the current run's remaining bytes keeps its priority for a later run.

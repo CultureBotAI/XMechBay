@@ -392,6 +392,37 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(admit(key), "ok")
 
+    def test_linked_local_payload_shared_with_queued_peer(self):
+        local = dict(self.rec, rights="unknown")
+        self.store.install_records([local])
+        payload = self.store.install_object(self.flat, local["object_sha256"])
+        alias = self.base / "linked-peer"
+        os.link(payload, alias)
+        self.h.queue(self.request("1"))
+        for bound in (3, 10):
+            with self.subTest(max_object_bytes=bound):
+                safe = self.own if bound == 3 else self.add(self.store, "4", b"ok")
+                self.h.cfg["max_object_bytes"] = bound
+                before = len(self.store.records())
+                with patch.object(
+                    self.store, "install_object", wraps=self.store.install_object
+                ) as install:
+                    self.h.run(1, 1, 1)
+                    install.assert_not_called()
+                self.assertEqual(len(self.store.records()), before)
+                self.assertIn(store.record_hash(safe), self.h.own)
+                self.assertNotIn(store.record_hash(self.rec), self.h.own)
+                self.assertNotIn(store.record_hash(local), self.h.own)
+                self.assertEqual(len(self.h.pending()), 1)
+                self.assertEqual(payload.stat().st_nlink, 2)
+                self.assertEqual(alias.read_bytes(), b"peer")
+        self.assertEqual(len(self.h.own), 2)
+        alias.unlink()
+        self.h.run(2, 1, 1)
+        self.assertEqual(self.h.pending(), [])
+        self.assertIn(store.record_hash(self.rec), self.h.own)
+        self.assertIn(store.record_hash(local), self.h.own)
+
     def test_missing_local_only_payload_restored_by_advertised_match(self):
         from copy import deepcopy
 
