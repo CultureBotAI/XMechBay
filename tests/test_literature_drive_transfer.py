@@ -22,17 +22,89 @@ FAKE_RCLONE = r'''#!/usr/bin/python3
 import hashlib, json, os, pathlib, shutil, sys, time
 base = pathlib.Path(__file__).parent
 args = sys.argv[1:]
-operation = next((value for value in args if value in ('cat', 'copyto')), None)
+operation = next((value for value in args if value in ('cat', 'copyto', 'lsjson')), None)
 if operation is None:
     sys.exit(9)
 i = args.index(operation)
 mode = (base / 'fault').read_text() if (base / 'fault').exists() else ''
+if mode == 'read-fails':
+    sys.stderr.write('synthetic-secret-placeholder')
+    sys.exit(7)
 if mode == 'stderr':
     sys.stderr.write('synthetic-secret-placeholder' * 1000)
     sys.exit(7)
 if mode == 'timeout':
     time.sleep(5)
-if operation == 'cat':
+if operation == 'lsjson':
+    relative = args[i + 1].split(':', 1)[1]
+    source = base / 'cloud' / relative
+    if not source.is_dir():
+        sys.exit(3)
+    entries = []
+    for path in sorted(source.iterdir()):
+        raw = path.read_bytes() if path.is_file() else b''
+        entries.append({'Path': path.name, 'Name': path.name, 'IsDir': path.is_dir(),
+                        'Size': len(raw), 'ID': 'synthetic-' + path.name[:-5],
+                        'Hashes': {'sha256': hashlib.sha256(raw).hexdigest()}})
+    if entries and mode.startswith('listing-'):
+        if mode == 'listing-missing':
+            entries.pop(0)
+        elif mode in ('listing-duplicate', 'listing-duplicate-bad-checksum',
+                      'listing-duplicate-no-checksum', 'listing-duplicate-bad-size'):
+            duplicate = dict(entries[0], ID='synthetic-duplicate-id')
+            if mode == 'listing-duplicate-bad-checksum':
+                duplicate['Hashes'] = {'sha256': '0' * 64}
+            elif mode == 'listing-duplicate-no-checksum':
+                duplicate['Hashes'] = {}
+            elif mode == 'listing-duplicate-bad-size':
+                duplicate['Size'] += 1
+            entries.append(duplicate)
+        elif mode == 'listing-duplicate-id' and len(entries) > 1:
+            entries[1]['ID'] = entries[0]['ID']
+        elif mode == 'listing-no-checksum':
+            for entry in entries:
+                entry.pop('Hashes')
+        elif mode == 'listing-empty-checksum':
+            for entry in entries:
+                entry['Hashes']['sha256'] = ''
+        elif mode == 'listing-bad-checksum':
+            entries[0]['Hashes']['sha256'] = '0' * 64
+        elif mode == 'listing-malformed-checksum':
+            entries[0]['Hashes']['sha256'] = None
+        elif mode == 'listing-bad-size':
+            entries[0]['Size'] += 1
+        elif mode == 'listing-bool-size':
+            entries[0]['Size'] = True
+        elif mode == 'listing-path-escape':
+            entries[0]['Path'] = '../' + entries[0]['Name']
+        elif mode == 'listing-directory':
+            entries[0]['IsDir'] = True
+        elif mode == 'listing-malformed':
+            entries = {'entries': entries}
+    if mode == 'listing-unrelated-huge':
+        entries.extend({'Path': 'unrelated-' + str(n), 'Name': 'unrelated-' + str(n),
+                        'Unused': 'x' * 4096} for n in range(128))
+    unfiltered_bytes = len(json.dumps(entries))
+    wanted = None
+    listing_args = args[i + 2:]
+    if '--files-from-raw' in args:
+        selection_path = pathlib.Path(args[args.index('--files-from-raw') + 1])
+        wanted = selection_path.read_text().splitlines()
+        if isinstance(entries, list):
+            entries = [entry for entry in entries if entry.get('Path') in wanted]
+        listing_args = ['<wanted-list>' if value == str(selection_path) else value for value in listing_args]
+    if mode == 'listing-unrelated-in-output':
+        entries.extend([{'Name': 'unrelated-folder', 'IsDir': True},
+                        {'Name': 'f' * 64 + '.json', 'Size': False},
+                        {'Name': 'f' * 64 + '.json', 'Hashes': None}])
+    with (base / 'listings.jsonl').open('a') as stream:
+        stream.write(json.dumps({'path': relative, 'args': listing_args, 'wanted': wanted,
+                                 'unfiltered_bytes': unfiltered_bytes}) + '\n')
+    if mode == 'listing-oversize':
+        sys.stdout.write(' ' * (32 * 1024 * 1024 + 1))
+    else:
+        sys.stdout.write(json.dumps(entries))
+elif operation == 'cat':
     relative = args[i + 1].split(':', 1)[1]
     source = base / 'cloud' / relative
     if not source.exists():
@@ -60,6 +132,9 @@ else:
     relative = args[i + 2].split(':', 1)[1]
     destination = base / 'cloud' / relative
     destination.parent.mkdir(parents=True, exist_ok=True)
+    refusal = base / 'refuse-upload'
+    if refusal.exists() and refusal.read_text() == relative:
+        sys.exit(1)
     raw = source.read_bytes()
     if '--immutable' in args and destination.exists() and destination.read_bytes() != raw:
         sys.exit(1)
@@ -149,6 +224,235 @@ class DriveTransferTests(unittest.TestCase):
         return {str(path.relative_to(self.cloud)): path.read_bytes()
                 for path in self.cloud.rglob("*") if path.is_file()}
 
+    def verified_head(self, node):
+        pointer = json.loads((self.cloud / self.transfer.remote_path("head", node=node)).read_bytes())
+        sha = pointer["manifest_sha256"]
+        raw = (self.cloud / self.transfer.remote_path("manifest", sha, node)).read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), sha)
+        return sha, json.loads(raw)["records"]
+
+    def test_periodic_one_record_cli_canary(self):
+        record = self.add("central")
+        sha = self.store_module.record_hash(record)
+        result = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        status = self.store("central").root / ".drive-transfer/status.json"
+        self.assertEqual(receipt, json.loads(status.read_bytes()))
+        self.assertEqual((receipt["status"], receipt["scope"], receipt["added_to_manifest"]),
+                         ("ok", "bounded-catalog", 1))
+        self.assertEqual((receipt["remaining_incoming_records"], receipt["remaining_publication_records"]), (0, 0))
+        self.assertEqual(self.verified_head("central"), (receipt["manifest_sha256"], [sha]))
+        self.assertEqual((self.cloud / self.transfer.remote_path("record", sha)).read_bytes(),
+                         self.store_module.canonical_bytes(record))
+        self.assertEqual((self.cloud / self.transfer.remote_path("object", record["object_sha256"])).read_bytes(),
+                         self.source.read_bytes())
+        reads = [json.loads(line)["path"] for line in (self.base / "reads.jsonl").read_text().splitlines()]
+        self.assertIn(self.transfer.remote_path("object", record["object_sha256"]), reads)
+        self.assertIn(self.transfer.remote_path("record", sha), reads)
+
+    def test_periodic_checkpoints_previous_unit_on_failure_and_continues_via_cli(self):
+        records = [self.add("central", identifier="doi:10.1234/entry-" + str(i)) for i in range(3)]
+        hashes = sorted(map(self.store_module.record_hash, records))
+        refusal = self.base / "refuse-upload"
+        refusal.write_text(self.transfer.remote_path("record", hashes[1]))
+        self.assertEqual(self.cli("central", "sync", "--publish-limit", "3").returncode, 1)
+        status = self.store("central").root / ".drive-transfer/status.json"
+        failed = json.loads(status.read_bytes())
+        self.assertEqual((failed["status"], failed["added_to_manifest"], failed["remaining_publication_records"]),
+                         ("failed", 1, 2))
+        self.assertEqual(self.verified_head("central"), (failed["manifest_sha256"], hashes[:1]))
+        refusal.unlink()
+        for count in (2, 3):
+            result = self.cli("central", "sync", "--publish-limit", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(self.verified_head("central"), (receipt["manifest_sha256"], hashes[:count]))
+            self.assertEqual(receipt["remaining_publication_records"], 3 - count)
+            self.assertEqual(receipt["status"], "ok" if count == 3 else "partial")
+        before = self.cloud_snapshot()
+        replay = self.cli("central", "sync", "--publish-limit", "3")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout)["added_to_manifest"], 0)
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_periodic_cold_peer_records_forwarded_and_discovered_with_on_demand_objects(self):
+        records = [self.add("worker", kind=kind, identifier="doi:10.1234/" + kind, payload=kind.encode())
+                   for kind in ("pdf", "abstract")]
+        hashes = sorted(map(self.store_module.record_hash, records))
+        self.assertEqual(self.cli("worker", "sync", "--publish-limit", "2").returncode, 0)
+        for i in (1, 2):
+            result = self.cli("central", "sync", "--publish-limit", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertEqual((receipt["remaining_incoming_records"], receipt["remaining_publication_records"]),
+                             (2 - i, 2 - i))
+            self.assertEqual(self.verified_head("central"), (receipt["manifest_sha256"], hashes[:i]))
+            self.assertEqual(set(self.store("central").records()), set(hashes[:i]))
+            self.assertEqual((receipt["downloaded_objects"], receipt["uploaded_objects"]), (1, 0))
+        for i in (1, 2):
+            result = self.cli("other", "sync", "--publish-limit", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["remaining_incoming_records"], 2 - i)
+            self.assertEqual(set(self.store("other").records()), set(hashes[:i]))
+        self.assertFalse(self.transfer.have_object(self.store("other"), records[0]))
+        self.assertEqual(self.store("other").object_path(records[1]["object_sha256"]).read_bytes(), b"abstract")
+        self.assertEqual(self.verified_head("other")[1], [])
+
+    def test_periodic_forwarding_rechecks_existing_remote_payload_before_head(self):
+        record = self.add("central")
+        self.add("worker")
+        self.sync("worker")
+        path = self.cloud / self.transfer.remote_path("object", record["object_sha256"])
+        path.write_bytes(b"x" * record["size_bytes"])
+        result = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.cloud / self.transfer.remote_path("head", node="central")).exists())
+
+    def test_periodic_restores_previous_hub_head_before_extending_it(self):
+        original = self.add("central")
+        self.sync("central")
+        old_head = self.verified_head("central")
+        root = self.base / "restored"
+        self.configs["central"]["root"] = str(root)
+        self.store("central").init()
+        new = self.add("central", identifier="doi:10.1234/new", payload=b"Another synthetic publication")
+        first = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        receipt = json.loads(first.stdout)
+        self.assertEqual((receipt["status"], receipt["downloaded_objects"], receipt["added_to_manifest"]),
+                         ("partial", 1, 0))
+        self.assertEqual(self.verified_head("central"), old_head)
+        self.assertTrue(self.transfer.have_object(self.store("central"), original))
+        second = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout)["status"], "ok")
+        self.assertEqual(set(self.verified_head("central")[1]), set(map(self.store_module.record_hash, [original, new])))
+
+    def test_periodic_settled_catalog_without_server_hash_requires_canonical_body(self):
+        record = self.add("central")
+        self.sync("central")
+        path = self.cloud / self.transfer.remote_path("record", self.store_module.record_hash(record))
+        raw = path.read_bytes()
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        (self.base / "fault").write_text("listing-no-checksum")
+        self.assertEqual(self.cli("central", "sync", "--publish-limit", "1").returncode, 1)
+        status = self.store("central").root / ".drive-transfer/status.json"
+        self.assertEqual(json.loads(status.read_bytes())["status"], "failed")
+
+    def test_periodic_head_extension_verifies_inherited_record_before_new_writes(self):
+        old = self.add("central")
+        self.sync("central")
+        old_head = self.verified_head("central")
+        old_sha = self.store_module.record_hash(old)
+        path = self.cloud / self.transfer.remote_path("record", old_sha)
+        raw = path.read_bytes()
+        self.add("central", identifier="doi:10.1234/next", payload=b"Next synthetic publication")
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        (self.base / "fault").write_text("listing-no-checksum")
+        before = self.cloud_snapshot()
+        result = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.verified_head("central"), old_head)
+        self.assertEqual(self.cloud_snapshot(), before)
+        path.write_bytes(raw)
+        (self.base / "fault").unlink()
+        reads = self.base / "reads.jsonl"
+        reads.write_text("")
+        result = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.verified_head("central")[1]), 2)
+        self.assertNotIn(self.transfer.remote_path("record", old_sha),
+                         [json.loads(line)["path"] for line in reads.read_text().splitlines()])
+
+    def test_periodic_one_shared_restore_settles_warm_records_but_keeps_cold_metadata_pending(self):
+        records = [self.add("central", kind="abstract", identifier=f"doi:10.1234/abstract-{i}") for i in range(2)]
+        self.sync("central")
+        cache = self.store("worker")
+        cache.install_records(records)
+        obj = records[0]["object_sha256"]
+        status = cache.root / ".drive-transfer/status.json"
+        cloud_object = self.cloud / self.transfer.remote_path("object", obj)
+        original = cloud_object.read_bytes()
+        cloud_object.write_bytes(b"x" * len(original))
+        self.assertEqual(self.cli("worker", "sync", "--publish-limit", "1").returncode, 1)
+        self.assertEqual(json.loads(status.read_bytes())["status"], "failed")
+        with self.assertRaises(FileNotFoundError):
+            cache.object_path(obj)
+        cloud_object.write_bytes(original)
+        first = self.cli("worker", "sync", "--publish-limit", "1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        receipt = json.loads(status.read_bytes())
+        self.assertEqual(json.loads(first.stdout), receipt)
+        self.assertEqual((receipt["status"], receipt["downloaded_objects"], receipt["remaining_incoming_records"]),
+                         ("ok", 1, 0))
+        self.assertEqual(cache.object_path(obj).read_bytes(), self.source.read_bytes())
+
+        records.extend(self.add("central", kind="abstract", identifier=f"doi:10.1234/abstract-{i}") for i in (2, 3))
+        self.sync("central")
+        cache.object_path(obj).unlink()
+        second = self.cli("worker", "sync", "--publish-limit", "1")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        receipt = json.loads(status.read_bytes())
+        self.assertEqual(json.loads(second.stdout), receipt)
+        missing_metadata = set(map(self.store_module.record_hash, records)) - cache.records().keys()
+        self.assertTrue(missing_metadata)
+        self.assertEqual((receipt["status"], receipt["downloaded_objects"], receipt["remaining_incoming_records"]),
+                         ("partial", 1, len(missing_metadata)))
+        self.assertEqual(cache.object_path(obj).read_bytes(), self.source.read_bytes())
+
+    def test_periodic_pending_hub_publication_precedes_unrelated_payload_audit(self):
+        warm = self.add("central")
+        self.sync("central")
+        hub = self.store("central")
+        warm_path = hub.object_path(warm["object_sha256"])
+        original = warm_path.read_bytes()
+        records = [self.add("central", identifier=f"doi:10.1234/pending-{i}", payload=f"synthetic-{i}".encode())
+                   for i in (1, 2)]
+        warm_path.write_bytes(b"x" * len(original))
+        first = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        receipt = json.loads(first.stdout)
+        self.assertEqual((receipt["status"], receipt["remaining_publication_records"]), ("partial", 1))
+        warm_sha = self.store_module.record_hash(warm)
+        pending = sorted(map(self.store_module.record_hash, records))
+        self.assertEqual(self.verified_head("central"), (receipt["manifest_sha256"], sorted([warm_sha, pending[0]])))
+        warm_path.write_bytes(original)
+        second = self.cli("central", "sync", "--publish-limit", "1")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout)["status"], "ok")
+        previous = self.verified_head("central")
+        warm_path.write_bytes(b"x" * len(original))
+        self.assertEqual(self.cli("central", "sync", "--publish-limit", "1").returncode, 1)
+        self.assertEqual(json.loads((hub.root / ".drive-transfer/status.json").read_bytes())["status"], "failed")
+        self.assertEqual(self.verified_head("central"), previous)
+
+    def test_periodic_cache_hashes_the_selected_publication_before_advertising(self):
+        records = sorted((self.add("worker", identifier=f"doi:10.1234/local-{i}", payload=f"local-{i}".encode())
+                          for i in (1, 2)), key=self.store_module.record_hash)
+        first, corrupt = records
+        cache = self.store("worker")
+        corrupt_path = cache.object_path(corrupt["object_sha256"])
+        corrupt_path.write_bytes(b"x" * corrupt["size_bytes"])
+        result = self.cli("worker", "sync", "--publish-limit", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual((receipt["status"], receipt["remaining_publication_records"]), ("partial", 1))
+        head = self.verified_head("worker")
+        self.assertEqual(head, (receipt["manifest_sha256"], [self.store_module.record_hash(first)]))
+        cloud_object = self.cloud / self.transfer.remote_path("object", first["object_sha256"])
+        self.assertEqual(hashlib.sha256(cloud_object.read_bytes()).hexdigest(), first["object_sha256"])
+        self.assertEqual(self.cli("worker", "sync", "--publish-limit", "1").returncode, 1)
+        self.assertEqual(json.loads((cache.root / ".drive-transfer/status.json").read_bytes())["status"], "failed")
+        self.assertEqual(self.verified_head("worker"), head)
+
+    def test_periodic_selection_and_bounds_rejected_before_transport(self):
+        for args in (("--publish-limit", "0"), ("--publish-limit", "101"),
+                     ("--publish-limit", "1", "--record-sha256", "a" * 64)):
+            with self.subTest(args=args):
+                self.assertNotEqual(self.cli("central", "sync", *args).returncode, 0)
+        self.assertEqual(self.cloud_snapshot(), {})
+
     def test_one_synthetic_canary_runs_cli_and_preserves_on_demand_upload_and_get(self):
         record = self.add("worker")
         sha = self.store_module.record_hash(record)
@@ -185,6 +489,204 @@ class DriveTransferTests(unittest.TestCase):
         self.sync("worker")
         after = {str(path.relative_to(self.cloud)): path.read_bytes() for path in self.cloud.rglob("*") if path.is_file()}
         self.assertEqual(before, after)
+
+    def test_full_catalog_one_record_cli_canary_verifies_remote_metadata_and_persistence(self):
+        record = self.add("central")
+        sha = self.store_module.record_hash(record)
+        raw = self.store_module.canonical_bytes(record)
+        result = self.cli("central", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.cloud / self.transfer.remote_path("record", sha)).read_bytes(), raw)
+        self.assertEqual((self.cloud / self.transfer.remote_path("object", record["object_sha256"])).read_bytes(),
+                         self.source.read_bytes())
+        # Cold import must read the new body, even when listing supplies its hash.
+        reads = self.base / "reads.jsonl"
+        reads.write_text("")
+        cold = self.cli("worker", "sync")
+        self.assertEqual(cold.returncode, 0, cold.stderr)
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertIn(self.transfer.remote_path("record", sha), paths)
+        self.assertEqual(self.store("worker").records(), {sha: record})
+        self.assertFalse(self.transfer.have_object(self.store("worker"), record))
+        before = self.cloud_snapshot()
+        reads.write_text("")
+        (self.base / "listings.jsonl").write_text("")
+        warm = self.cli("worker", "sync")
+        self.assertEqual(warm.returncode, 0, warm.stderr)
+        receipt = json.loads(warm.stdout)
+        status = Path(self.configs["worker"]["root"]) / ".drive-transfer/status.json"
+        self.assertEqual(json.loads(status.read_bytes()), receipt)
+        self.assertEqual((receipt["status"], receipt["scope"], receipt["catalog_records"]),
+                         ("ok", "full-catalog", 1))
+        self.assertEqual(self.store("worker").records(), {sha: record})
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertFalse(any(path.startswith("records/") for path in paths))
+        listings = [json.loads(line) for line in (self.base / "listings.jsonl").read_text().splitlines()]
+        self.assertEqual(len(listings), 1)
+        self.assertEqual(listings[0]["path"], "records")
+        self.assertEqual(listings[0]["wanted"], [sha + ".json"])
+        self.assertEqual(listings[0]["args"], ["--max-depth", "1", "--disable", "ListR",
+                                              "--files-from-raw", "<wanted-list>",
+                                              "--hash-type", "SHA-256", "--no-modtime", "--no-mimetype"])
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_warm_full_catalog_cli_batches_metadata_with_one_new_record(self):
+        # Build the warm fixture incrementally. A single cold 32-record setup
+        # can spend its entire CLI budget starting synthetic rclone processes.
+        # Keep both deadlines and the measured 33-record sync unchanged.
+        records = []
+        for start in range(0, 32, 8):
+            records.extend(self.add("central", identifier="doi:10.1234/catalog-" + str(i))
+                           for i in range(start, start + 8))
+            for node in ("central", "worker"):
+                seed = self.cli(node, "sync")
+                self.assertEqual(seed.returncode, 0, seed.stderr)
+                self.assertEqual(json.loads(seed.stdout)["catalog_records"], len(records))
+        new = self.add("central", payload=b"New synthetic payload", identifier="doi:10.1234/new")
+        new_sha = self.store_module.record_hash(new)
+        self.sync("central", new_sha)
+        reads = self.base / "reads.jsonl"
+        reads.write_text("")
+        (self.base / "listings.jsonl").write_text("")
+        before = self.cloud_snapshot()
+        result = self.cli("worker", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["catalog_records"], 33)
+        self.assertEqual(receipt["downloaded_objects"], 0)
+        self.assertEqual(receipt["uploaded_objects"], 0)
+        self.assertEqual(self.store("worker").records(),
+                         {self.store_module.record_hash(r): r for r in records + [new]})
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertEqual([p for p in paths if p.startswith("records/")],
+                         [self.transfer.remote_path("record", new_sha)])
+        self.assertEqual(len((self.base / "listings.jsonl").read_text().splitlines()), 1)
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_full_catalog_missing_hash_uses_bounded_record_read(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        sha = self.store_module.record_hash(record)
+        for mode in ("listing-no-checksum", "listing-empty-checksum"):
+            with self.subTest(mode=mode):
+                (self.base / "fault").write_text(mode)
+                (self.base / "reads.jsonl").write_text("")
+                self.sync("worker")
+                paths = [json.loads(line)["path"] for line in (self.base / "reads.jsonl").read_text().splitlines()]
+                self.assertIn(self.transfer.remote_path("record", sha), paths)
+        path = self.cloud / self.transfer.remote_path("record", sha)
+        path.write_bytes(path.read_bytes().replace(b"synthetic", b"damagedxx", 1))
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("worker")
+
+    def test_full_catalog_refuses_missing_ambiguous_or_invalid_listing_before_changes(self):
+        self.add("central")
+        self.add("central", identifier="doi:10.1234/second")
+        self.sync("central")
+        self.sync("worker")
+        before, local = self.cloud_snapshot(), self.store("worker").records()
+        for mode in ("listing-missing", "listing-duplicate-id", "listing-bad-checksum",
+                     "listing-duplicate-bad-checksum", "listing-duplicate-no-checksum", "listing-duplicate-bad-size",
+                     "listing-malformed-checksum", "listing-bad-size", "listing-bool-size",
+                     "listing-path-escape", "listing-directory", "listing-malformed", "listing-oversize"):
+            with self.subTest(mode=mode):
+                (self.base / "fault").write_text(mode)
+                result = self.cli("worker", "sync")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(self.store("worker").records(), local)
+                self.assertEqual(self.cloud_snapshot(), before)
+                status = Path(self.configs["worker"]["root"]) / ".drive-transfer/status.json"
+                self.assertEqual(json.loads(status.read_bytes())["status"], "failed")
+
+    def test_warm_full_catalog_rejects_actual_remote_body_damage_or_removal(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        path = self.cloud / self.transfer.remote_path("record", self.store_module.record_hash(record))
+        original = path.read_bytes()
+        for damaged in (False, True):
+            with self.subTest(damaged=damaged):
+                if damaged:
+                    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                else:
+                    path.unlink()
+                with self.assertRaises(self.transfer.TransferError):
+                    self.sync("worker")
+
+    def test_empty_full_catalog_does_not_require_a_records_directory(self):
+        for node in ("central", "worker", "central"):
+            result = self.cli(node, "sync")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["catalog_records"], 0)
+        self.assertFalse((self.cloud / "records").exists())
+        self.assertFalse((self.base / "listings.jsonl").exists())
+
+    def test_full_catalog_ignores_unreferenced_invalid_and_duplicate_entries(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        (self.cloud / "records/unrelated-folder").mkdir()
+        (self.cloud / "records/unrelated.txt").write_text("Unreferenced synthetic text")
+        (self.cloud / "records" / ("e" * 64 + ".json")).write_text("Not a catalog record")
+        before = self.cloud_snapshot()
+        (self.base / "fault").write_text("listing-unrelated-in-output")
+        result = self.cli("worker", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.store("worker").records(), {self.store_module.record_hash(record): record})
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_full_catalog_filters_unrelated_output_before_run_byte_accounting(self):
+        self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        (self.base / "fault").write_text("listing-unrelated-huge")
+        self.configs["worker"]["max_run_bytes"] = 4096
+        result = self.cli("worker", "sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(json.loads(result.stdout)["transferred_bytes"], 4096)
+        listing = json.loads((self.base / "listings.jsonl").read_text().splitlines()[-1])
+        self.assertGreater(listing["unfiltered_bytes"], 4096)
+        self.assertEqual(len(listing["wanted"]), 1)
+        self.assertNotIn("--no-traverse", listing["args"])
+
+    def test_full_catalog_equivalent_duplicates_allow_warm_and_cold_records(self):
+        record = self.add("central")
+        self.sync("central")
+        self.sync("worker")
+        sha = self.store_module.record_hash(record)
+        (self.base / "fault").write_text("listing-duplicate")
+        before = self.cloud_snapshot()
+        for node in ("worker", "other"):
+            with self.subTest(node=node):
+                (self.base / "reads.jsonl").write_text("")
+                result = self.cli(node, "sync")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.store(node).records(), {sha: record})
+                paths = [json.loads(line)["path"] for line in (self.base / "reads.jsonl").read_text().splitlines()]
+                record_reads = [p for p in paths if p.startswith("records/")]
+                self.assertEqual(record_reads, [] if node == "worker" else [self.transfer.remote_path("record", sha)])
+        # Only the new cache's empty publication was added; existing cloud bytes survive.
+        after = self.cloud_snapshot()
+        self.assertTrue(all(after[path] == raw for path, raw in before.items()))
+
+    def test_full_catalog_preserves_peer_publication_after_manifest_snapshot(self):
+        first = self.add("worker")
+        self.sync("worker")
+        second = self.add("worker", identifier="doi:10.1234/concurrent")
+        owner = self
+
+        class ConcurrentPublication(self.transfer.RcloneTransport):
+            def record_metadata(self, wanted):
+                owner.sync("worker", owner.store_module.record_hash(second))
+                return super().record_metadata(wanted)
+
+        self.transfer.run(self.configs["central"], transport_factory=ConcurrentPublication)
+        self.assertEqual(set(self.store("central").records()), {self.store_module.record_hash(first)})
+        self.sync("central")
+        self.assertEqual(set(self.store("central").records()),
+                         {self.store_module.record_hash(r) for r in (first, second)})
+        self.assertEqual(self.store("central").verify()["missing_objects"], [])
 
     def test_duplicate_name_canary_cli_upload_and_get_read_one_exact_object(self):
         record = self.add("worker")
@@ -368,6 +870,88 @@ class DriveTransferTests(unittest.TestCase):
         self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
         self.assertFalse((self.cloud / "heads" / "central.json").exists())
 
+    def test_warm_reader_cli_gets_one_new_paper_without_rereading_known_records(self):
+        self.add("central")
+        self.add("central", identifier="doi:10.1234/previous")
+        self.sync("central")
+        self.sync("worker")
+        requested = self.add("central", payload=b"New synthetic paper", identifier="doi:10.1234/new")
+        sha = self.store_module.record_hash(requested)
+        self.sync("central", sha)
+        reads = self.base / "reads.jsonl"
+        reads.write_text("")
+        before = self.cloud_snapshot()
+        result = self.cli("worker", "get", "--id", "doi:10.1234/new", "--kind", "pdf")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["downloaded_objects"], 1)
+        self.assertEqual(Path(receipt["local_path"]).read_bytes(), b"New synthetic paper")
+        self.assertEqual(self.store("worker").records()[sha], requested)
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertEqual([p for p in paths if p.startswith("records/")],
+                         [self.transfer.remote_path("record", sha)])
+        self.assertEqual([p for p in paths if p.startswith("objects/")],
+                         [self.transfer.remote_path("object", requested["object_sha256"])])
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_reader_rejects_missing_or_corrupt_new_record_or_shared_payload_before_catalog_install(self):
+        self.add("worker", identifier="doi:10.1234/local")
+        initial = self.store("worker").records()
+        record = self.add("central")  # Different citation, same payload as the local one.
+        digest = self.store_module.record_hash(record)
+        self.sync("central")
+        for kind, sha in (("record", digest), ("object", record["object_sha256"])):
+            path = self.cloud / self.transfer.remote_path(kind, sha)
+            original = path.read_bytes()
+            for missing in (True, False):
+                with self.subTest(kind=kind, missing=missing):
+                    if missing:
+                        path.unlink()
+                    else:
+                        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                    with self.assertRaises(self.transfer.TransferError):
+                        self.transfer.run(self.configs["worker"], "get", identifier="doi:10.1234/synthetic",
+                                          kind="pdf")
+                    self.assertEqual(self.store("worker").records(), initial)
+                    path.write_bytes(original)
+
+    def test_reader_discovers_two_remote_versions_with_a_warm_catalog(self):
+        self.add("worker", identifier="doi:10.1234/prior")
+        self.sync("worker")
+        self.sync("central")
+        first = self.add("worker", payload=b"First version")
+        second = self.add("other", payload=b"Second version")
+        self.sync("worker", self.store_module.record_hash(first))
+        self.sync("other", self.store_module.record_hash(second))
+        with self.assertRaisesRegex(self.transfer.TransferError, "unambiguous"):
+            self.transfer.run(self.configs["central"], "get", identifier="doi:10.1234/synthetic", kind="pdf")
+        self.assertNotIn(self.store_module.record_hash(first), self.store("central").records())
+        selected = self.transfer.run(self.configs["central"], "get", identifier="doi:10.1234/synthetic",
+                                     kind="pdf", sha256=second["object_sha256"])
+        self.assertEqual(Path(selected["local_path"]).read_bytes(), b"Second version")
+        self.assertNotIn(self.store_module.record_hash(first), self.store("central").records())
+
+    def test_reader_rejects_new_remote_record_conflicting_with_warm_metadata(self):
+        prior = self.add("worker", identifier="doi:10.1234/prior")
+        self.sync("worker")
+        self.sync("central")
+        # A second peer advertises canonical metadata with a different size for the same bytes.
+        conflict = dict(prior, size_bytes=prior["size_bytes"] + 1, identifiers=["doi:10.1234/new"])
+        digest = self.store_module.record_hash(conflict)
+        (self.cloud / self.transfer.remote_path("record", digest)).write_bytes(
+            self.store_module.canonical_bytes(conflict))
+        manifest = self.transfer.encoded(dict(schema_version=1, node="other",
+                                               record_schema_versions=[1, 2], records=[digest]))
+        manifest_sha = hashlib.sha256(manifest).hexdigest()
+        path = self.cloud / self.transfer.remote_path("manifest", manifest_sha, "other")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(manifest)
+        (self.cloud / self.transfer.remote_path("head", node="other")).write_bytes(
+            self.transfer.encoded(dict(schema_version=1, node="other", manifest_sha256=manifest_sha)))
+        with self.assertRaisesRegex(self.transfer.TransferError, "Conflicting object sizes"):
+            self.transfer.run(self.configs["central"], "get", identifier="doi:10.1234/new", kind="pdf")
+        self.assertNotIn(digest, self.store("central").records())
+
     def test_hub_get_does_not_import_records_when_target_object_fails_verification(self):
         target = self.add("worker")
         self.sync("worker")
@@ -476,6 +1060,84 @@ class DriveTransferTests(unittest.TestCase):
         manifest = json.loads((self.cloud / "manifests" / "worker" / (head["manifest_sha256"] + ".json")).read_bytes())
         self.assertEqual(set(manifest["records"]), {self.store_module.record_hash(first), self.store_module.record_hash(second)})
 
+    def test_selected_cli_reuses_warm_metadata_and_verifies_selected_remote_bytes(self):
+        first = self.add("central")
+        second = self.add("central", identifier="doi:10.1234/second")
+        self.sync("central")
+        record = self.add("central", identifier="doi:10.1234/third")
+        selected = self.store_module.record_hash(record)
+        object_path = self.transfer.remote_path("object", record["object_sha256"])
+        record_path = self.transfer.remote_path("record", selected)
+        reads = self.base / "reads.jsonl"
+        for _ in range(2):  # New record sharing a payload, then an already advertised record.
+            reads.write_text("")
+            result = self.cli("central", "sync", "--record-sha256", selected)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest_sha = json.loads((self.cloud / "heads/central.json").read_bytes())["manifest_sha256"]
+            manifest_raw = (self.cloud / "manifests/central" / (manifest_sha + ".json")).read_bytes()
+            self.assertEqual(hashlib.sha256(manifest_raw).hexdigest(), manifest_sha)
+            self.assertEqual(set(json.loads(manifest_raw)["records"]),
+                             {self.store_module.record_hash(item) for item in (first, second, record)})
+            self.assertEqual((self.cloud / record_path).read_bytes(), self.store_module.canonical_bytes(record))
+            self.assertEqual((self.cloud / object_path).read_bytes(), self.source.read_bytes())
+            paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+            self.assertEqual([p for p in paths if p.startswith("records/")], [record_path])
+            self.assertEqual(paths.count(object_path), 1)
+
+    def test_selected_sync_rejects_missing_or_corrupt_warm_remote_record_and_object(self):
+        record = self.add("central")
+        sha = self.store_module.record_hash(record)
+        self.sync("central")
+        head = self.cloud / "heads/central.json"
+        original_head = head.read_bytes()
+        for path in (self.cloud / self.transfer.remote_path("record", sha),
+                     self.cloud / self.transfer.remote_path("object", record["object_sha256"])):
+            original = path.read_bytes()
+            for missing in (True, False):
+                with self.subTest(path=path.parent.name, missing=missing):
+                    if missing:
+                        path.unlink()
+                    else:
+                        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                    with self.assertRaises(self.transfer.TransferError):
+                        self.sync("central", sha)
+                    self.assertEqual(head.read_bytes(), original_head)
+                    path.write_bytes(original)
+
+    def test_selected_checks_unknown_unrelated_record_before_publication(self):
+        other = self.add("worker")
+        self.sync("worker")
+        other_path = self.cloud / self.transfer.remote_path("record", self.store_module.record_hash(other))
+        target = self.add("central", identifier="doi:10.1234/target")
+        selected = self.store_module.record_hash(target)
+        other_path.write_bytes(b"invalid remote record")
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    other_path.unlink()
+                with self.assertRaises(self.transfer.TransferError):
+                    self.sync("central", selected)
+                self.assertFalse((self.cloud / "heads/central.json").exists())
+
+    def test_selected_new_record_rejects_missing_previously_advertised_shared_object(self):
+        previous = self.add("central")
+        self.sync("central")
+        selected = self.store_module.record_hash(self.add("central", identifier="doi:10.1234/next"))
+        head = self.cloud / "heads/central.json"
+        before = head.read_bytes()
+        (self.cloud / self.transfer.remote_path("object", previous["object_sha256"])).unlink()
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("central", selected)
+        self.assertEqual(head.read_bytes(), before)
+        self.assertFalse((self.cloud / self.transfer.remote_path("record", selected)).exists())
+
+    def test_selected_local_metadata_only_cannot_advertise_an_unpublished_object(self):
+        record = self.add("central")
+        self.store("worker").install_records([record])
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("worker", self.store_module.record_hash(record))
+        self.assertFalse((self.cloud / "heads/worker.json").exists())
+
     def test_path_injection_and_unknown_config_fields_are_refused(self):
         for path in ("../escape", "objects/sha256/../../escape", "other:root", "heads/a/b.json", "heads/worker.json\n"):
             with self.assertRaises(self.transfer.TransferError):
@@ -542,6 +1204,120 @@ class DriveTransferTests(unittest.TestCase):
         with self.transfer.operation_lock(state):
             with self.assertRaises(self.transfer.TransferError):
                 self.sync("worker")
+
+    def test_periodic_lock_timeout_is_logged_without_replacing_owner_status(self):
+        cfg = dict(self.configs["worker"], lock_wait_seconds=1)
+        state = Path(cfg["root"]) / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        owner = state / "status.json"
+        owner.write_bytes(b"unchanged")
+        owner.chmod(0o600)
+        with self.transfer.operation_lock(state):
+            with self.assertRaisesRegex(self.transfer.TransferError, "wait expired"):
+                self.transfer.run(cfg, publish_limit=1)
+        self.assertEqual(owner.read_bytes(), b"unchanged")
+        event, = (state / "failures").glob("*.json")
+        error = json.loads(event.read_bytes())
+        self.assertEqual((error["reason"], error["phase"]), ("lock_wait_timeout", "lock"))
+        self.assertGreaterEqual(error["lock_wait_seconds"], 1)
+        self.assertEqual(event.stat().st_mode & 0o777, 0o600)
+
+    def test_periodic_wait_then_publish_once(self):
+        import threading
+        cfg = dict(self.configs["worker"], lock_wait_seconds=3)
+        self.add("worker")
+        state = Path(cfg["root"]) / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        ready, release = threading.Event(), threading.Event()
+        def holder():
+            with self.transfer.operation_lock(state):
+                ready.set()
+                release.wait(3)
+        thread = threading.Thread(target=holder)
+        thread.start()
+        self.assertTrue(ready.wait(3))
+        threading.Timer(0.4, release.set).start()
+        receipt = self.transfer.run(cfg, publish_limit=1)
+        thread.join()
+        self.assertGreater(receipt["lock_wait_seconds"], 0)
+        self.assertEqual(receipt["added_to_manifest"], 1)
+        self.assertEqual(json.loads((state / "status.json").read_bytes()), receipt)
+
+    def test_periodic_wait_limits_and_safe_error_details(self):
+        for value in (-1, 601, True, 1.5):
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.validate_config(dict(self.configs["worker"], lock_wait_seconds=value))
+        for exc in [OSError(5, "sensitive"), RuntimeError("sensitive"),
+                    self.transfer.TransferError("sensitive")]:
+            self.assertNotIn("sensitive", json.dumps(self.transfer.failure_fields(exc)))
+        (self.base / "fault").write_text("read-fails")
+        result = self.cli("worker", "sync", "--publish-limit", "1")
+        self.assertEqual(result.returncode, 1)
+        # A platform launcher may print a warning before the CLI diagnostic.
+        failure = json.loads(result.stderr.splitlines()[-1])
+        self.assertEqual(failure["phase"], "transfer")
+        self.assertEqual(failure["reason"], "remote_read_failed")
+        self.assertNotIn(b"synthetic-secret-placeholder", result.stderr)
+        self.assertEqual(json.loads((self.store("worker").root /
+                       ".drive-transfer/status.json").read_bytes()), failure)
+
+    def test_periodic_ten_checkpoints_and_idempotent_replay(self):
+        for i in range(11):
+            self.add("central", identifier="doi:10.1234/example-%d" % i)
+        first = self.transfer.run(self.configs["central"], publish_limit=1)
+        self.assertEqual(first["added_to_manifest"], 1)
+        result = self.transfer.run(self.configs["central"], publish_limit=10)
+        self.assertEqual(result["added_to_manifest"], 10)
+        self.assertEqual(result["published_records"], 11)
+        self.assertEqual(result["transfer_calls"]["upload_heads"], 10)
+        self.assertEqual(result["transfer_calls"]["upload_manifests"], 10)
+        replay = self.transfer.run(self.configs["central"], publish_limit=10)
+        self.assertEqual(replay["added_to_manifest"], 0)
+        self.assertEqual(replay["manifest_sha256"], result["manifest_sha256"])
+
+    def test_preflight_and_busy_diagnostics_do_not_leak_or_replace_status(self):
+        cfg = self.configs["worker"]
+        state = Path(cfg["root"]) / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        with self.transfer.operation_lock(state):
+            busy = self.cli("worker", "sync")
+        self.assertEqual(busy.returncode, 1)
+        event = json.loads(busy.stderr.splitlines()[-1])
+        self.assertEqual((event["phase"], event["reason"]), ("lock", "lock_busy"))
+        self.assertEqual(event["lock_wait_limit"], 0)
+        self.assertFalse((state / "status.json").exists())
+        self.assertEqual(json.loads(next((state/"failures").glob("*.json")).read_bytes()), event)
+        cfg["rclone_sha256"] = "0" * 64
+        failed = self.cli("worker", "sync", "--publish-limit", "1")
+        self.assertEqual(failed.returncode, 1)
+        event = json.loads(failed.stderr.splitlines()[-1])
+        self.assertEqual(event["phase"], "preflight")
+        self.assertEqual(event["reason"], "rclone executable hash differs")
+        self.assertNotIn(str(self.base), json.dumps(event))
+
+    def test_mid_batch_fault_logs_committed_checkpoint_and_can_resume(self):
+        for i in range(2):
+            self.add("central", identifier="doi:10.1234/checkpoint-%d" % i)
+        original = self.transfer.publish_manifest
+        count = 0
+        def fail_later(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise self.transfer.TransferError("Run time bound exceeded")
+            return original(*args)
+        with mock.patch.object(self.transfer, "publish_manifest", side_effect=fail_later):
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.run(self.configs["central"], publish_limit=2)
+        state = self.store("central").root / ".drive-transfer"
+        log, = (state/"failures").glob("*.json")
+        failure = json.loads(log.read_bytes())
+        self.assertEqual((failure["reason"], failure["added_to_manifest"]), ("run_timeout",1))
+        self.assertEqual(failure["remaining_publication_records"],1)
+        later = self.transfer.run(self.configs["central"], publish_limit=2)
+        self.assertEqual(later["starting_manifest_sha256"],failure["manifest_sha256"])
+        self.assertEqual(later["added_to_manifest"],1)
+        self.assertEqual(json.loads(log.read_bytes()),failure)
 
 
 if __name__ == "__main__":
