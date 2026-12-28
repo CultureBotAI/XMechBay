@@ -40,7 +40,9 @@ DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,200}\Z")
 MAX_CATALOG = 32 * 1024 * 1024
 MAX_OBJECT = 256 * 1024 * 1024
 MAX_RECORD = 65536
+MAX_PUBLISH_LIMIT = 100
 LIMITS = {"timeout_seconds": (60, 1, 600),
+          "lock_wait_seconds": (330, 0, 600),
           "run_timeout_seconds": (300, 1, 3600),
           "max_object_bytes": (MAX_OBJECT, 1, MAX_OBJECT),
           "max_run_bytes": (1024**3, 1, 1024**5),
@@ -49,6 +51,44 @@ LIMITS = {"timeout_seconds": (60, 1, 600),
 
 class TransferError(RuntimeError):
     """A bounded transfer could not be verified; no provider text is included."""
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def failure_fields(exc):
+    # Only this module's literal errors may reach diagnostics. Never render
+    # provider exceptions, command lines, paths, credentials or identifiers.
+    if isinstance(exc, TransferError):
+        reason = {
+            "A Drive transfer is already running": "lock_busy",
+            "Drive lock wait expired": "lock_wait_timeout",
+            "Run time bound exceeded": "run_timeout",
+            "rclone time bound exceeded": "command_timeout",
+            "Remote read failed or exceeded its bound": "remote_read_failed",
+            "Remote upload failed": "remote_upload_failed",
+            "Remote catalog listing failed": "remote_listing_failed",
+            "Lookup requires one unambiguous object": "missing_or_ambiguous",
+        }.get(str(exc))
+        if not reason:
+            reason = "transfer_check_failed"
+            tb = exc.__traceback__
+            while tb and tb.tb_next:
+                tb = tb.tb_next
+            if (tb and tb.tb_frame.f_code.co_filename == __file__
+                    and str(exc) in tb.tb_frame.f_code.co_consts):
+                reason = str(exc)
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        reason = "process_timeout"
+    elif isinstance(exc, OSError):
+        reason = "os_error"
+    else:
+        reason = "operation_failed"
+    result = {"reason": reason, "error_type": type(exc).__name__}
+    if isinstance(exc, OSError) and isinstance(exc.errno, int):
+        result["errno"] = exc.errno
+    return result
 
 
 def encoded(value):
@@ -311,6 +351,9 @@ class RcloneTransport:
         self.config, self.state = config, state
         self.deadline = time.monotonic() + config["run_timeout_seconds"]
         self.transferred = 0
+        self.calls = {}
+        self.last_call = None
+        self.last_exit = None
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -330,8 +373,15 @@ class RcloneTransport:
         inspect_auth(self.config)
 
     def run(self, args, output, limit):
+        action = {"cat": "read", "lsjson": "list", "copyto": "upload", "copy": "batch"}[args[0]]
+        if action != "list":
+            section = args[1 if action == "read" else 2].partition(":")[2].split("/")[0]
+            if section in {"records", "heads", "manifests", "objects"}:
+                action += "_" + section
+        self.last_call, self.last_exit = action, None
         self.pins()
         timeout = self.remaining()
+        self.calls[action] = self.calls.get(action, 0) + 1
         config = self.config
         command = [config["rclone_binary"], "--config", config["rclone_config"],
                    "--drive-root-folder-id", config["folder_id"],
@@ -353,6 +403,7 @@ class RcloneTransport:
                 while selector.get_map():
                     remaining = min(deadline, self.deadline) - time.monotonic()
                     if remaining <= 0:
+                        self.remaining()  # Identify the run deadline separately.
                         raise TransferError("rclone time bound exceeded")
                     for key, _ in selector.select(min(remaining, 0.25)):
                         chunk = os.read(key.fileobj.fileno(), 65536)
@@ -370,8 +421,10 @@ class RcloneTransport:
                             output.write(chunk)
                 remaining = min(deadline, self.deadline) - time.monotonic()
                 if remaining <= 0:
+                    self.remaining()
                     raise TransferError("rclone time bound exceeded")
                 code = process.wait(timeout=remaining)
+                self.last_exit = code
             output.flush()
             self.pins()
             return code
@@ -630,6 +683,148 @@ def retrieve(config, module, store, transport, state, identifier, kind, sha256=N
             "object_sha256": next(iter(hashes)), "local_path": str(path)}
 
 
+def publish_manifest(transport, node, records, old_head):
+    manifest = {"schema_version": 1, "node": node,
+                "record_schema_versions": [1, 2], "records": sorted(records)}
+    raw = encoded(manifest)
+    if len(raw) > MAX_CATALOG:
+        raise TransferError("Manifest exceeds its bound")
+    sha = hashlib.sha256(raw).hexdigest()
+    head = encoded({"schema_version": 1, "node": node, "manifest_sha256": sha})
+    if head != old_head:
+        transport.upload_bytes(remote_path("manifest", sha, node), raw)
+        transport.upload_bytes(remote_path("head", node=node), head, mutable=True)
+    return sha, head
+
+
+def bounded_exchange(config, module, store, transport, state, limit, receipt):
+    """Advance at most limit distinct records from this snapshot. Each published
+    unit has its own read-back head, so later failure cannot roll it back."""
+    hub = config["role"] == "hub"
+    node = config["node"]
+    local = checked_records(module, store.records())
+    own_hashes, head = read_manifest_head(transport, node)
+    own, peers = set(own_hashes), set()
+    peers_to_read = config["peers"] if hub else [config["hub"]]
+    for peer in peers_to_read:
+        hashes, _ = read_manifest_head(transport, peer)
+        peers.update(hashes)
+    advertised = own | peers
+    metadata = transport.record_metadata(advertised) if advertised else {}
+    for sha in advertised:
+        if sha not in metadata:
+            raise TransferError("Advertised remote record is missing")
+        size, checksum = metadata[sha]
+        if (checksum and checksum != sha) or (sha in local and size != len(module.canonical_bytes(local[sha]))):
+            raise TransferError("Advertised remote record metadata differs")
+
+    # File presence is a scheduling hint. A selected unit and the eventual
+    # complete receipt require actual content verification.
+    available = {}
+
+    def file_present(record):
+        obj = record["object_sha256"]
+        if obj not in available:
+            available[obj] = store.has_object_file(obj)
+        return available[obj]
+
+    incoming = advertised - local.keys()
+    missing_payloads = {}
+    for sha in advertised & local.keys():
+        if (hub or local[sha]["kind"] == "abstract") and not file_present(local[sha]):
+            incoming.add(sha)
+            missing_payloads.setdefault(local[sha]["object_sha256"], set()).add(sha)
+    if hub:
+        outgoing = (local.keys() | peers) - own
+    else:
+        outgoing = {sha for sha in local.keys() - advertised if file_present(local[sha])}
+    known_objects = {local[sha]["object_sha256"] for sha in advertised & local.keys()}
+    unchecked_records = {sha for sha in advertised if not metadata[sha][1]}
+    verified_local_objects = set()
+
+    # Recover the node's prior publication first, especially a restored hub.
+    # A forwarded peer record consumes one unit for both import and publication.
+    restore = incoming & own
+    queue = sorted(restore) + sorted((incoming | outgoing) - restore)
+    receipt.update(catalog_records=len(local), published_records=len(own),
+                   starting_published_records=len(own),
+                   starting_manifest_sha256=parsed(head)["manifest_sha256"] if head else None,
+                   starting_incoming_records=len(incoming), starting_publication_records=len(outgoing),
+                   remaining_incoming_records=len(incoming), remaining_publication_records=len(outgoing),
+                   downloaded_objects=0, uploaded_objects=0, added_to_manifest=0,
+                   manifest_sha256=parsed(head)["manifest_sha256"] if head else None)
+    processed = 0
+    for sha in queue:
+        if processed == limit:
+            break
+        if sha not in incoming and sha not in outgoing:
+            continue  # Already restored through another record's verified payload.
+        processed += 1
+        if sha in advertised:
+            # Reopen the canonical record bytes for this unit, including warm
+            # peer records the hub is about to advertise under its own head.
+            record = read_records(transport, module, [sha], metadata=metadata)[sha]
+            unchecked_records.discard(sha)
+        else:
+            record = local[sha]
+        obj = record["object_sha256"]
+        downloaded = False
+        if sha in incoming:
+            if sha not in local:
+                checked_records(module, {**local, sha: record})
+            if hub or record["kind"] == "abstract":
+                downloaded = ensure_object(store, transport, record, state, config)
+                verified_local_objects.add(obj)
+                receipt["downloaded_objects"] += int(downloaded)
+            store.install_records([record])
+            if store.records().get(sha) != record:
+                raise TransferError("Imported record did not persist exactly")
+            local[sha] = record
+            incoming.discard(sha)
+            if obj in verified_local_objects:
+                # Only already-installed metadata was included in this index.
+                incoming.difference_update(missing_payloads.get(obj, ()))
+            receipt.update(catalog_records=len(local), remaining_incoming_records=len(incoming))
+        if sha in outgoing:
+            inherited = unchecked_records & own
+            if inherited:
+                read_records(transport, module, sorted(inherited), metadata=metadata)
+                unchecked_records.difference_update(inherited)
+            if record["size_bytes"] > config["max_object_bytes"] or not have_object(store, record):
+                raise TransferError("New publication requires a complete bounded local object")
+            verified_local_objects.add(obj)
+            if sha in advertised or obj in known_objects:
+                if not downloaded:
+                    read_verified_object(transport, record, config)
+            else:
+                transport.upload(remote_path("object", obj), store.object_path(obj), obj, record["size_bytes"])
+                receipt["uploaded_objects"] += 1
+            if sha not in advertised:
+                transport.upload_bytes(remote_path("record", sha), module.canonical_bytes(record))
+            manifest_sha, head = publish_manifest(transport, node, own | {sha}, head)
+            own.add(sha)
+            known_objects.add(obj)
+            outgoing.remove(sha)
+            receipt.update(manifest_sha256=manifest_sha, published_records=len(own),
+                           remaining_publication_records=len(outgoing))
+            receipt["added_to_manifest"] += 1
+    if not incoming and not outgoing:
+        # A settled bounded run must also resolve any advertised record for
+        # which the provider supplied no strong hash. Defer this fallback
+        # until after progress is durable, even on a cold provider.
+        if unchecked_records:
+            read_records(transport, module, sorted(unchecked_records), metadata=metadata)
+        for sha, record in local.items():
+            obj = record["object_sha256"]
+            if (hub or (sha in advertised and record["kind"] == "abstract")) and obj not in verified_local_objects:
+                if not have_object(store, record):
+                    raise TransferError("Completed snapshot lacks its required local object")
+                verified_local_objects.add(obj)
+    if head is None:
+        receipt["manifest_sha256"], _ = publish_manifest(transport, node, own, None)
+    return "partial" if incoming or outgoing else "ok"
+
+
 def exchange(config, module, store, transport, state, selected=None):
     if selected is not None:
         digest(selected)
@@ -708,23 +903,16 @@ def exchange(config, module, store, transport, state, selected=None):
             # Another record advertises this payload. Verify it before publishing a new citation.
             read_verified_object(transport, record, config)
         transport.upload_bytes(remote_path("record", sha), module.canonical_bytes(record))
-    manifest = {"schema_version": 1, "node": config["node"],
-                "record_schema_versions": [1, 2], "records": sorted(published)}
-    raw = encoded(manifest)
-    if len(raw) > MAX_CATALOG:
-        raise TransferError("Manifest exceeds its bound")
-    sha = hashlib.sha256(raw).hexdigest()
-    head = encoded({"schema_version": 1, "node": config["node"], "manifest_sha256": sha})
-    if head != old_head:
-        transport.upload_bytes(remote_path("manifest", sha, config["node"]), raw)
-        transport.upload_bytes(remote_path("head", node=config["node"]), head, mutable=True)
+    sha, _ = publish_manifest(transport, config["node"], published, old_head)
     return {"catalog_records": len(local), "published_records": len(published),
             "downloaded_objects": downloaded, "uploaded_objects": uploaded,
             "manifest_sha256": sha, "scope": "single-record" if selected else "full-catalog"}
 
 
 @contextmanager
-def operation_lock(state):
+def operation_lock(state, wait_seconds=0):
+    if type(wait_seconds) is not int or not 0 <= wait_seconds <= 600:
+        raise TransferError("Invalid lock wait bound")
     lock = state / "lock"
     fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
@@ -732,22 +920,78 @@ def operation_lock(state):
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
             raise TransferError("Unsafe transfer lock")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise TransferError("A Drive transfer is already running") from None
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not wait_seconds:
+                    raise TransferError("A Drive transfer is already running") from None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TransferError("Drive lock wait expired") from None
+                time.sleep(min(0.25, remaining))
+                if time.monotonic() >= deadline:
+                    raise TransferError("Drive lock wait expired") from None
+        if not os.path.samestat(info, lock.lstat()):
+            raise TransferError("Transfer lock changed while waiting")
         yield
     finally:
         os.close(fd)
 
 
-def run(config, operation="sync", selected=None, identifier=None, kind=None, sha256=None, transport_factory=RcloneTransport):
+@contextmanager
+def logged_attempt(state, receipt, wait_seconds):
+    start = time.monotonic()
+    phase = "lock"
+    try:
+        with operation_lock(state, wait_seconds):
+            receipt["lock_wait_seconds"] = round(time.monotonic() - start, 3)
+            phase = "transfer"
+            try:
+                yield
+            except Exception as exc:
+                receipt.update(failure_fields(exc), status="failed", phase=phase)
+                raise
+            finally:
+                receipt["finished_at"] = utc_now()
+                try:
+                    persisted(state / "status.json", encoded(receipt))
+                except Exception:
+                    phase = "receipt"
+                    raise
+    except Exception as exc:
+        if phase == "lock":
+            receipt["lock_wait_seconds"] = round(time.monotonic() - start, 3)
+        # Only the lock owner may update status.json. A waiting or failed
+        # process has its own durable result, even if a later run succeeds.
+        receipt.update(failure_fields(exc), phase=phase, status="failed")
+        receipt.setdefault("finished_at", utc_now())
+        event = {k: v for k, v in receipt.items() if k not in ("local_path", "object_sha256")}
+        exc.transfer_receipt = event
+        try:
+            folder = state / "failures"
+            folder.mkdir(mode=0o700, exist_ok=True)
+            private_directory(folder)
+            persisted(folder / ("%d-%d.json" % (time.time_ns(), os.getpid())), encoded(event))
+        except Exception:
+            event["failure_log_error"] = True
+            print(json.dumps(event, sort_keys=True), file=sys.stderr)
+        raise
+
+
+def run(config, operation="sync", selected=None, identifier=None, kind=None, sha256=None,
+        transport_factory=RcloneTransport, *, publish_limit=None):
     config = inspect_inputs(config, verify_runtime=True)
     if Path(__file__).absolute() != Path(config["release"]) / FILES[0]:
         raise TransferError("Mutations must execute the pinned runtime")
     module = runtime_store(config)
     if operation not in ("sync", "get"):
         raise TransferError("Invalid operation")
+    if publish_limit is not None and (operation != "sync" or selected is not None
+                                      or type(publish_limit) is not int or not 1 <= publish_limit <= MAX_PUBLISH_LIMIT):
+        raise TransferError("Invalid periodic publication limit")
     if operation == "get":
         identifier = module.normalize_identifier(identifier)
         if kind not in module.KINDS or selected is not None:
@@ -758,10 +1002,13 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
     state = store.root / ".drive-transfer"
     state.mkdir(mode=0o700, exist_ok=True)
     private_directory(state)
-    with operation_lock(state):
-        started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        receipt = {"schema_version": 1, "node": config["node"], "operation": operation,
-                   "started_at": started, "status": "failed"}
+    wait = config["lock_wait_seconds"] if publish_limit is not None else 0
+    receipt = {"schema_version": 1, "node": config["node"], "operation": operation,
+               "started_at": utc_now(), "status": "failed", "lock_wait_limit": wait}
+    if publish_limit is not None:
+        receipt.update(scope="bounded-catalog", publish_limit=publish_limit)
+    with logged_attempt(state, receipt, wait):
+        transport = None
         try:
             # Issue #54: a verified unique local object remains usable offline.
             # Keep both normal local locks and receipt persistence, but do not
@@ -789,13 +1036,22 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
             transport = transport_factory(config, state)
             if operation == "get":
                 result = retrieve(config, module, store, transport, state, identifier, kind, sha256)
+            elif publish_limit is not None:
+                try:
+                    status = bounded_exchange(config, module, store, transport, state, publish_limit, receipt)
+                finally:
+                    receipt["transferred_bytes"] = transport.transferred
+                receipt["status"] = status
+                return receipt
             else:
                 result = exchange(config, module, store, transport, state, selected)
             receipt.update(result, status="ok", transferred_bytes=transport.transferred)
             return receipt
         finally:
-            receipt["finished_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            persisted(state / "status.json", encoded(receipt))
+            if isinstance(transport, RcloneTransport):
+                receipt.update(transfer_calls=transport.calls, transferred_bytes=transport.transferred)
+                if receipt["status"] == "failed":
+                    receipt.update(last_call=transport.last_call, last_exit=transport.last_exit)
 
 
 def main(argv=None):
@@ -804,7 +1060,9 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")
     sync = commands.add_parser("sync")
-    sync.add_argument("--record-sha256")
+    selection = sync.add_mutually_exclusive_group()
+    selection.add_argument("--record-sha256")
+    selection.add_argument("--publish-limit", type=int, help="checkpoint up to this many periodic record updates")
     get = commands.add_parser("get")
     get.add_argument("--id", required=True)
     get.add_argument("--kind", required=True)
@@ -819,11 +1077,15 @@ def main(argv=None):
         else:
             result = run(config, args.command, selected=getattr(args, "record_sha256", None),
                          identifier=getattr(args, "id", None), kind=getattr(args, "kind", None),
-                         sha256=getattr(args, "sha256", None))
+                         sha256=getattr(args, "sha256", None), publish_limit=getattr(args, "publish_limit", None))
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (TransferError, OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
-        print("literature-drive: operation refused or failed; inspect the sanitized private status", file=sys.stderr)
+    except Exception as exc:
+        event = getattr(exc, "transfer_receipt", None)
+        if event is None:
+            event = dict(failure_fields(exc), status="failed", phase="preflight",
+                         operation=args.command, finished_at=utc_now())
+        print(json.dumps(event, sort_keys=True), file=sys.stderr)
         return 1
 
 
