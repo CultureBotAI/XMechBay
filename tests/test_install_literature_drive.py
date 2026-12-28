@@ -88,6 +88,18 @@ class DriveInstallerTests(unittest.TestCase):
         with mock.patch.object(installer, "launchctl", side_effect=self.launchd):
             return installer.install(plan or self.plan, content or self.content, self.bundle, self.runtime, os.getuid(), prepare)
 
+    def test_fanout_plan_accepts_prepared_release_without_transfer_state(self):
+        self.install(prepare=True)
+        spec = importlib.util.spec_from_file_location(
+            "diagnostic_under_test", SCRIPTS / "adhoc" / "measure_drive_fanout.py"
+        )
+        diagnostic = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(diagnostic)
+        result = diagnostic.measure(Path(self.plan["config_path"]), True)
+        self.assertEqual(result["role"], "hub")
+        self.assertEqual(result["release"], Path(self.plan["release"]).name)
+        self.assertFalse((self.data / ".drive-transfer").exists())
+
     def test_one_synthetic_canary_persists_exact_private_installation_without_oauth(self):
         original_oauth = self.oauth.read_bytes()
         before_store = {str(path.relative_to(self.data)): path.stat().st_mtime_ns for path in self.data.rglob("*")}

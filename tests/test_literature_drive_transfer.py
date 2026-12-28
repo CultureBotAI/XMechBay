@@ -27,6 +27,9 @@ if operation is None:
     sys.exit(9)
 i = args.index(operation)
 mode = (base / 'fault').read_text() if (base / 'fault').exists() else ''
+if mode == 'read-fails':
+    sys.stderr.write('synthetic-secret-placeholder')
+    sys.exit(7)
 if mode == 'stderr':
     sys.stderr.write('synthetic-secret-placeholder' * 1000)
     sys.exit(7)
@@ -528,9 +531,17 @@ class DriveTransferTests(unittest.TestCase):
         self.assertEqual(self.cloud_snapshot(), before)
 
     def test_warm_full_catalog_cli_batches_metadata_with_one_new_record(self):
-        records = [self.add("central", identifier="doi:10.1234/catalog-" + str(i)) for i in range(32)]
-        self.assertEqual(self.cli("central", "sync").returncode, 0)
-        self.assertEqual(self.cli("worker", "sync").returncode, 0)
+        # Build the warm fixture incrementally. A single cold 32-record setup
+        # can spend its entire CLI budget starting synthetic rclone processes.
+        # Keep both deadlines and the measured 33-record sync unchanged.
+        records = []
+        for start in range(0, 32, 8):
+            records.extend(self.add("central", identifier="doi:10.1234/catalog-" + str(i))
+                           for i in range(start, start + 8))
+            for node in ("central", "worker"):
+                seed = self.cli(node, "sync")
+                self.assertEqual(seed.returncode, 0, seed.stderr)
+                self.assertEqual(json.loads(seed.stdout)["catalog_records"], len(records))
         new = self.add("central", payload=b"New synthetic payload", identifier="doi:10.1234/new")
         new_sha = self.store_module.record_hash(new)
         self.sync("central", new_sha)
@@ -1193,6 +1204,120 @@ class DriveTransferTests(unittest.TestCase):
         with self.transfer.operation_lock(state):
             with self.assertRaises(self.transfer.TransferError):
                 self.sync("worker")
+
+    def test_periodic_lock_timeout_is_logged_without_replacing_owner_status(self):
+        cfg = dict(self.configs["worker"], lock_wait_seconds=1)
+        state = Path(cfg["root"]) / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        owner = state / "status.json"
+        owner.write_bytes(b"unchanged")
+        owner.chmod(0o600)
+        with self.transfer.operation_lock(state):
+            with self.assertRaisesRegex(self.transfer.TransferError, "wait expired"):
+                self.transfer.run(cfg, publish_limit=1)
+        self.assertEqual(owner.read_bytes(), b"unchanged")
+        event, = (state / "failures").glob("*.json")
+        error = json.loads(event.read_bytes())
+        self.assertEqual((error["reason"], error["phase"]), ("lock_wait_timeout", "lock"))
+        self.assertGreaterEqual(error["lock_wait_seconds"], 1)
+        self.assertEqual(event.stat().st_mode & 0o777, 0o600)
+
+    def test_periodic_wait_then_publish_once(self):
+        import threading
+        cfg = dict(self.configs["worker"], lock_wait_seconds=3)
+        self.add("worker")
+        state = Path(cfg["root"]) / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        ready, release = threading.Event(), threading.Event()
+        def holder():
+            with self.transfer.operation_lock(state):
+                ready.set()
+                release.wait(3)
+        thread = threading.Thread(target=holder)
+        thread.start()
+        self.assertTrue(ready.wait(3))
+        threading.Timer(0.4, release.set).start()
+        receipt = self.transfer.run(cfg, publish_limit=1)
+        thread.join()
+        self.assertGreater(receipt["lock_wait_seconds"], 0)
+        self.assertEqual(receipt["added_to_manifest"], 1)
+        self.assertEqual(json.loads((state / "status.json").read_bytes()), receipt)
+
+    def test_periodic_wait_limits_and_safe_error_details(self):
+        for value in (-1, 601, True, 1.5):
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.validate_config(dict(self.configs["worker"], lock_wait_seconds=value))
+        for exc in [OSError(5, "sensitive"), RuntimeError("sensitive"),
+                    self.transfer.TransferError("sensitive")]:
+            self.assertNotIn("sensitive", json.dumps(self.transfer.failure_fields(exc)))
+        (self.base / "fault").write_text("read-fails")
+        result = self.cli("worker", "sync", "--publish-limit", "1")
+        self.assertEqual(result.returncode, 1)
+        # A platform launcher may print a warning before the CLI diagnostic.
+        failure = json.loads(result.stderr.splitlines()[-1])
+        self.assertEqual(failure["phase"], "transfer")
+        self.assertEqual(failure["reason"], "remote_read_failed")
+        self.assertNotIn(b"synthetic-secret-placeholder", result.stderr)
+        self.assertEqual(json.loads((self.store("worker").root /
+                       ".drive-transfer/status.json").read_bytes()), failure)
+
+    def test_periodic_ten_checkpoints_and_idempotent_replay(self):
+        for i in range(11):
+            self.add("central", identifier="doi:10.1234/example-%d" % i)
+        first = self.transfer.run(self.configs["central"], publish_limit=1)
+        self.assertEqual(first["added_to_manifest"], 1)
+        result = self.transfer.run(self.configs["central"], publish_limit=10)
+        self.assertEqual(result["added_to_manifest"], 10)
+        self.assertEqual(result["published_records"], 11)
+        self.assertEqual(result["transfer_calls"]["upload_heads"], 10)
+        self.assertEqual(result["transfer_calls"]["upload_manifests"], 10)
+        replay = self.transfer.run(self.configs["central"], publish_limit=10)
+        self.assertEqual(replay["added_to_manifest"], 0)
+        self.assertEqual(replay["manifest_sha256"], result["manifest_sha256"])
+
+    def test_preflight_and_busy_diagnostics_do_not_leak_or_replace_status(self):
+        cfg = self.configs["worker"]
+        state = Path(cfg["root"]) / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        with self.transfer.operation_lock(state):
+            busy = self.cli("worker", "sync")
+        self.assertEqual(busy.returncode, 1)
+        event = json.loads(busy.stderr.splitlines()[-1])
+        self.assertEqual((event["phase"], event["reason"]), ("lock", "lock_busy"))
+        self.assertEqual(event["lock_wait_limit"], 0)
+        self.assertFalse((state / "status.json").exists())
+        self.assertEqual(json.loads(next((state/"failures").glob("*.json")).read_bytes()), event)
+        cfg["rclone_sha256"] = "0" * 64
+        failed = self.cli("worker", "sync", "--publish-limit", "1")
+        self.assertEqual(failed.returncode, 1)
+        event = json.loads(failed.stderr.splitlines()[-1])
+        self.assertEqual(event["phase"], "preflight")
+        self.assertEqual(event["reason"], "rclone executable hash differs")
+        self.assertNotIn(str(self.base), json.dumps(event))
+
+    def test_mid_batch_fault_logs_committed_checkpoint_and_can_resume(self):
+        for i in range(2):
+            self.add("central", identifier="doi:10.1234/checkpoint-%d" % i)
+        original = self.transfer.publish_manifest
+        count = 0
+        def fail_later(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                raise self.transfer.TransferError("Run time bound exceeded")
+            return original(*args)
+        with mock.patch.object(self.transfer, "publish_manifest", side_effect=fail_later):
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.run(self.configs["central"], publish_limit=2)
+        state = self.store("central").root / ".drive-transfer"
+        log, = (state/"failures").glob("*.json")
+        failure = json.loads(log.read_bytes())
+        self.assertEqual((failure["reason"], failure["added_to_manifest"]), ("run_timeout",1))
+        self.assertEqual(failure["remaining_publication_records"],1)
+        later = self.transfer.run(self.configs["central"], publish_limit=2)
+        self.assertEqual(later["starting_manifest_sha256"],failure["manifest_sha256"])
+        self.assertEqual(later["added_to_manifest"],1)
+        self.assertEqual(json.loads(log.read_bytes()),failure)
 
 
 if __name__ == "__main__":

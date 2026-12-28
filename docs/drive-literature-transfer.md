@@ -1,5 +1,145 @@
 # Literature transfer through Google Drive
 
+## Optional hub service
+
+The staged [hub service](../scripts/literature_service.py) separates local
+lookups from network work. It is an optional entry point for a hub. The
+standalone transport and other nodes retain their existing entry points.
+The client needs private store access. It does not require Drive networking
+or token access for a lookup. Only the scheduled worker reads the provider
+binding for these requests.
+
+| Client result | Exit | What the caller should do |
+|---|---:|---|
+| `ok` | 0 | Use the rehashed local payload and returned path. |
+| `missing` | 1 | The complete verified snapshot has no matching identifier, kind and optional digest. Check rights before any external acquisition. |
+| `pending` or `network_unavailable` | 3 | Keep the request key. Recheck after a worker run. Avoid a second download. |
+| `uncached` | 3 | A `get --local-only` call did not enqueue a request. |
+| `ambiguous` | 4 | Select the intended object with `--sha256`. |
+| `integrity_failure` | 5 | Inspect the binding, local store and worker diagnostics before continuing. |
+
+Check both the JSON status and the exit code. An old client can report exit
+1 for an operational error. The new client places lookup errors and pending
+results on standard error. A complete negative answer expires after 15 minutes.
+Requests contain a normalized identifier, a kind and an optional object digest.
+Their canonical hash is the queue key. No code, URL, provider or destination
+path can be supplied through the queue.
+
+With this service enabled, imports use the existing verified deferred path
+and return exit 2 for durable local data pending publication. Use
+`literature sync --record-sha256 HASH` to prioritize a local record or
+check its membership in the last verified hub manifest. Repeating a pending
+request reuses its slot. A new request above the object limit or beyond
+the 4,096-entry priority cap returns exit 1 with `object_too_large` or
+`priority_full`. The existing
+`literature status` reports historical attempts. Use
+`literature service-status` for the queue, the last transfer lock owner's
+receipt, stage timings and rolling one-hour counts. Preflight and lock
+failures have individual receipts and count toward the hourly totals.
+Manual full sync, list and verify
+delegate to the preserved launcher.
+
+### Recovery and verification
+
+The worker holds the same exclusive transfer lock. It reads the three
+configured node heads on a three-node deployment and validates membership
+and duplicate evidence against a fresh Drive listing. Records are reused
+only with a matching canonical SHA-256 and size. Unknown records are fetched
+in bounded pages into private staging. Every page updates the durable index
+under `.drive-transfer/service-v1`. Partial indexes cannot prove absence.
+
+Each record without a provider checksum needs a fresh canonical read
+in this run. If the page budget cannot cover those records and make
+progress on new metadata, the worker reports `metadata_page_limit` with
+the minimum number of slots required. Review the provider listing and
+page budget before retrying. The byte budget also covers remote readback
+and the checkpoint. The worker reduces the batch to fit and reports
+`publication_byte_limit` if no selected record fits.
+
+A missing or linked local-only payload stays pending. Check
+`blocked_local_records` for the count at discovery. A matching advertised
+record can restore a missing payload. Linked files require local inspection.
+Peer records that share the unsafe destination and lookups for that payload
+remain pending until the file passes verification.
+The worker can still publish unrelated verified records. A priority entry
+that exceeds the object limit loses its slot. An entry that exceeds only
+the current run's remaining bytes keeps its priority for a later run.
+
+The worker prioritizes restoring previously advertised hub data, then
+requested objects and selected publications, then alternates incoming and
+outgoing records. Uploads use immutable content paths. A batch must pass
+per-file size, SHA-256 and remote readback checks before a single cumulative
+manifest and head can advance. The worker rechecks the prior head before
+updating it. The publication intent remains on disk until the verified
+checkpoint is complete. After an interrupted update, the next run reopens
+the head and requires prior membership and either all or none of the batch.
+Never infer success from staged objects, a process exit or a pending import
+receipt. Never remove someone else's lock or edit a head by hand.
+
+The worker reserves time for publication and yields before another page
+or batch when the remaining budget is too short. A `partial` receipt may
+include index progress, imports, or a verified publication. Check the
+individual counters. A timeout inside a running command is still an error.
+When the catalog is current, the worker rotates through local payloads
+under the record limit. A `catalog_current` receipt gives the number
+rehashed in this run. Only `ok` confirms a complete check in that run.
+Private runs are retained under `.drive-transfer/service-v1/runs/`.
+Keep index files, request identifiers, real logs, bindings and rollback
+copies outside the public source tree.
+
+Use the [synthetic tests](../tests/test_literature_service.py) before
+qualification. Test a network-disabled cache hit, a deduplicated request,
+an actual peer download, single-record publication, a ten-record batch,
+and independent membership and payload checks. Retain the original
+configuration, runtime, launcher and plist for rollback.
+
+### Optional macOS qualification tools
+
+[The rollout helper](../scripts/adhoc/rollout_literature_service.py)
+expects an existing bounded Drive LaunchAgent, initialized hub and peer
+manifests, and a separately installed literature launcher that supports
+`ingest --defer` and `ingest-artifact --defer`. The underlying workflow
+remains responsible for manual full sync and the local import receipts.
+
+Before running `plan`, prepare an owner-only JSON file at
+`.local/records/service-baseline.json` in this checkout. Use the reviewed
+SHA-256 hashes of the installed launcher, LaunchAgent plist and Drive
+configuration as the values for `cli`, `plist` and `config`. Only the
+optional offline `lookup` probe needs an additional `lookup` value with
+the identifier for a PDF. Keep this file private and preserve it for
+rollback. The helper checks the pins before staging.
+
+Use `--help` to inspect the modes. Choose a fresh alphanumeric
+`--attempt` name for each qualification campaign and pass the same name
+to every step, including observation and rollback. The default attempt
+is `default`. Requalify under a new name after a failed trial or rollback.
+Each attempt retains its private logs, proofs and recovery journal.
+Staging creates private files. A trial
+can change the real library. Run `trial one` and `verify one` before
+larger trials. The activation checks also require a verified
+`trial ten --limit 10 --size 64`, plus the `cached`, `queue` and
+`resolved` probes. Run the queue probe while there is an outstanding
+peer object and verify resolution after a worker run. Use `preflight`
+to inspect readiness without switching the job. Activation and rollback
+are separate operator decisions.
+
+Before activation the helper verifies the exact staged bytes and records
+the replacement identity. If activation fails it attempts to restore
+the original job. A busy or unexpected job requires inspection before a
+retry. Use `rollback --attempt NAME` when the matching job is idle. Keep
+the original backups, private baseline and attempt journal available.
+
+After activation, [the observation helper](../scripts/adhoc/observe_literature_service.py)
+compares production logs with private receipts for the first `--hours`
+hours since activation. Only `--audit` contacts Drive. It requires an
+idle worker and checks the window against remote manifests, record
+metadata and local payloads under the transfer lock. The audit credits an
+interrupted publication in `recovered_in_window` only when the next snapshot
+confirms the failed publisher's intended manifest hash and the exact
+increase in membership. Other discontinuities fail the audit.
+
+## Standalone transport
+
 This optional transport connects existing private literature stores through one
 Google Drive folder. Each machine makes outbound HTTPS requests; the machines do
 not need to reach each other over SSH. The hub retains complete objects. Workers
@@ -147,6 +287,31 @@ limit from 1 through 100, allowing time for catalog inspection and per-unit
 readbacks. Pass the same `--publish-limit N` to installer plan, prepare and
 apply. A later scheduled run resumes from verified data after a timeout.
 
+Periodic sync waits for the existing exclusive lock for up to
+`lock_wait_seconds` (default 330, allowed range 0 to 600). A value of
+zero keeps immediate refusal. A waiting process neither removes the lock
+nor interrupts the owner. The transfer clock starts only after acquisition.
+Allow time for local validation, the lock wait and the transfer itself
+when choosing a schedule. Direct lookups, selected records and plain sync
+still refuse a busy lock immediately.
+
+To test an isolated candidate before changing a schedule, run
+`scripts/adhoc/trial_drive_checkpoint.py` with `--trial` pointing to a
+new private directory. Run `plan`, `stage` and `check` first. The helper
+uses the current schedule's configuration and the same store and authentication
+paths. It creates an immutable trial release and a private configuration.
+It never loads or unloads an agent. Select the overall transfer budget
+with `--budget` during planning and staging (default 900 seconds for this
+trial). The production default remains 300 seconds.
+
+With authorization for live publication, run `one` and verify its receipt,
+then run `ten` with the same directory. Each run advances the actual
+library. A first checkpoint may restore a prior publication without adding
+a record. Inspect partial progress before any retry. The helper refuses to
+overwrite captured output. Use `scripts/adhoc/verify_drive_trial.py --trial`
+with the same directory for a separate check of the manifest changes and
+local objects. Activation remains a separate decision.
+
 After the real canary passes, apply the installer to the same candidate JSON.
 Apply requires the matching prepared source, configuration and schedule pin;
 it does not itself attest that the cloud canary succeeded.
@@ -169,6 +334,24 @@ verified Drive transfer path. Each store keeps a private
 `.drive-transfer/status.json` receipt; inspect its completion status and scope
 before claiming synchronization succeeded. A loaded job or a successful process
 launch is not proof that bytes were transferred.
+
+On failure the CLI writes a JSON event to standard error with a timestamp,
+operation, phase and reason. Once the state directory has passed validation,
+failed attempts also have private files under `.drive-transfer/failures/`.
+Only the current owner writes `status.json`. A lock timeout has its own
+file and leaves that owner's receipt untouched. Configuration failures
+before a trusted directory is available are reported on standard error.
+Receipts include the measured wait, transfer call counts and verified
+checkpoint totals when available. Provider stderr and command arguments
+stay out of these diagnostics.
+
+For a slow single lookup or selected publication, run
+`scripts/adhoc/measure_drive_fanout.py --config` with the installed
+binding. Use `--plan` first. Its read-only probe counts the missing
+manifest entries once per node, then measures one record read. A record
+present in multiple peer manifests can cost multiple reads. These checks
+occur before the requested publication. The run budget covers all of
+them, even when every individual command finishes within its timeout.
 
 To stop scheduled Drive transfers, boot out only its dedicated LaunchAgent.
 Keep source objects, catalogs, OAuth profiles and prior immutable releases;
