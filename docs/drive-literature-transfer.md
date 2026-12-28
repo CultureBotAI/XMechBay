@@ -95,6 +95,10 @@ configuration, runtime, launcher and plist for rollback.
 
 ### Optional macOS qualification tools
 
+For a hub already running the service, follow the
+[service upgrade and recovery procedure](literature-service-upgrade.md).
+The initial rollout described below starts from the standalone transport.
+
 [The rollout helper](../scripts/adhoc/rollout_literature_service.py)
 expects an existing bounded Drive LaunchAgent, initialized hub and peer
 manifests, and a separately installed literature launcher that supports

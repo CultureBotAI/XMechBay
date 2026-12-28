@@ -156,8 +156,8 @@ def command():
     return [*PY, str(WORKER), str(path)]
 
 
-def launcher():
-    args = shlex.join([*command(), "client"])
+def launcher(program=None):
+    args = shlex.join([*(command() if program is None else program), "client"])
     return (
         "#!/bin/sh\n# Private literature client, using the prepared service release.\numask 077\n"
         "exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin " + args + ' "$@"\n'
@@ -195,12 +195,12 @@ def stage(apply):
     return dict(receipt, release=ROOT.name)
 
 
-def plist(tag, limit, pages, size, interval=None):
-    log = ROOT / tag
+def plist(tag, limit, pages, size, interval=None, *, program=None, root=None):
+    log = (root or ROOT) / tag
     job = {
         "Label": LABEL if interval else LABEL + ".trial-" + tag,
         "ProgramArguments": [
-            *command(),
+            *(command() if program is None else program),
             "worker",
             "--limit",
             str(limit),
@@ -254,9 +254,10 @@ def unload(job):
     raise RuntimeError("launchd did not unload")
 
 
-def trial(tag, limit, pages, size):
+def trial(tag, limit, pages, size, *, job=None):
     check(tag.isalnum() and len(tag) < 24 and tag != "live", "Invalid test name")
-    job = plist(tag, limit, pages, size)
+    if job is None:
+        job = plist(tag, limit, pages, size)
     installer.require_absent(show(job["Label"]))
     inspect(plistlib.loads(raw(PLIST)), True)
     folder = ROOT / tag
@@ -337,6 +338,10 @@ def sandbox_get(record, cli=None):
 def probe(mode):
     check(raw(ROOT / "literature") == launcher(), "Staged client changed")
     cfg = read(Path(read(binding()[0])["config"]))
+    return probe_store(mode, cfg)
+
+
+def probe_store(mode, cfg):
     store = Path(cfg["root"])
     state = store / ".drive-transfer/service-v1"
     index = read(state / "index.json")

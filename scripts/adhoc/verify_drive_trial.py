@@ -57,7 +57,7 @@ def verify(base, plan):
     return result
 
 
-def verify_snapshots(drive, config, checks, counts):
+def verify_snapshots(drive, config, checks, counts, *, read_payloads=False):
     module = drive.runtime_store(config)
     store = module.Store(config["root"])
     node = config["node"]
@@ -125,6 +125,10 @@ def verify_snapshots(drive, config, checks, counts):
             ),
             "Canonical record or local object differs",
         )
+        if read_payloads:
+            objects = {rec["object_sha256"]: rec for rec in verified.values()}
+            for rec in objects.values():
+                drive.read_verified_object(cloud, rec, config)
         result = {
             "status": "verified",
             "runs": deltas,
@@ -137,6 +141,8 @@ def verify_snapshots(drive, config, checks, counts):
             "checks_at": drive.utc_now(),
             "calls": cloud.calls,
         }
+        if read_payloads:
+            result["remote_payloads"] = len(objects)
     return result
 
 
