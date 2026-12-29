@@ -46,7 +46,7 @@ order written, so list the first choice for a workload first.
 | `hosts.<key>.takes_slack` | accept any workload it does not refuse when no preferring host has room | false |
 | `hosts.<key>.refuses` | workloads never sent here: not as slack, not by a Mech's pin and not for local state. Only an item's own `host`, or `protect_work` on its `state_host`, goes there anyway, with a warning. A workload cannot also be in `prefers` | none |
 | `hosts.<key>.max_sessions` | ceiling on agent sessions of every kind on the host | no ceiling |
-| `hosts.<key>.steward_sessions` | sessions reserved for the steward queue; 0 when an existing supervisor works it | 1 |
+| `hosts.<key>.steward_sessions` | sessions reserved for the steward queue; 0 when an existing supervisor works it. On a host with a ceiling the session count must still be known, or steward work waits | 1 |
 | `hosts.<key>.min_free_gib` | disk floor for any work | none |
 | `hosts.<key>.min_free_gib_by_workload` | a floor per workload; wins over `min_free_gib` | none |
 | `hosts.<key>.max_load_per_cpu` | one-minute load divided by CPUs above which nothing new starts | none |
@@ -224,7 +224,9 @@ list it:
 - `PRIORITY.md`: the plan to read.
 - `priority.json`: the same plan as data (`items` with `id`, `route.action`,
   `route.host`, `route.why`; `hosts`; `mechs`; `coverage`; `warnings`).
-- `items.json`: the inventory before routing, which `rank --items` accepts.
+- `items.json`: the inventory before routing, which `rank --items` accepts. Its shape is
+  checked when it is read back: a key that is absent or null is "not known", a key of the
+  wrong type is an input error that names it, and a `priority.json` is refused by name.
   Use it to re-rank the same observation under a different config. Each item
   records whether its workload was written on the item or filled from a
   default (`workload_from`); a defaulted workload is resolved again under the

@@ -832,11 +832,15 @@ class Router:
     def room(self, host, needed):
         """None when the host can take `needed` more sessions, else the reason it cannot."""
         ceiling = self.hosts_config[host].get("max_sessions")
-        if ceiling is None or needed <= 0:
+        if ceiling is None:
             return None
+        # Unknown is not zero: without a count, a ceiling cannot be shown to hold,
+        # not even for work that needs no new session.
         now = (self.facts.get(host) or {}).get("sessions")
         if now is None:
             return "session count unknown"
+        if needed <= 0:
+            return None
         used = now + self.new_sessions[host]
         if used + needed > ceiling:
             return "%d of %d sessions in use" % (used, ceiling)
@@ -873,7 +877,7 @@ class Router:
             wanted = 1 if wanted is None else wanted
             closed = self.room(host, wanted)
             if closed:
-                return closed + ", no room for a steward session", ""
+                return closed + (", no room for a steward session" if wanted else ", so the steward session there cannot be confirmed"), ""
             self.steward_reserved[host] = wanted
             self.new_sessions[host] += wanted
         self.steward_items[host] += 1
@@ -1266,6 +1270,49 @@ def private_dir(path):
     return path, bool(stat.S_IMODE(path.stat().st_mode) & 0o077)
 
 
+HOST_FACT_NUMBERS = ("sessions", "disk_free_gib", "cpus", "load_1m")
+MECH_FACT_NUMBERS = ("open_prs", "open_issues")
+
+
+def check_items_file(inventory, path):
+    """An items file is read back from disk and may have been edited: check its shape like any input.
+
+    A key that is absent or null is "not known". A key of the wrong type is an error that names it.
+    """
+    if isinstance(inventory.get("mechs"), list) and "warnings" in inventory:
+        raise InputError("%s is a plan (priority.json), not an items file: pass the items.json written beside it" % path)
+    for key in ("hosts", "mechs", "sources", "coverage"):
+        if inventory.get(key) is not None and not isinstance(inventory[key], dict):
+            raise InputError("items file %s must be an object: %s" % (key, path))
+    notes = inventory.get("notes")
+    if notes is not None and (not isinstance(notes, list) or any(not isinstance(note, str) for note in notes)):
+        raise InputError("items file notes must be a list of strings: %s" % path)
+    for host, facts in (inventory.get("hosts") or {}).items():
+        if facts is None:
+            continue
+        if not isinstance(facts, dict):
+            raise InputError("items file hosts.%s must be an object: %s" % (host, path))
+        if facts.get("reachable") is not None and not isinstance(facts["reachable"], bool):
+            raise InputError("items file hosts.%s.reachable must be true, false or null: %s" % (host, path))
+        for field in HOST_FACT_NUMBERS:
+            if facts.get(field) is not None and number(facts[field]) is None:
+                raise InputError("items file hosts.%s.%s must be a number or null: %s" % (host, field, path))
+    for mech, facts in (inventory.get("mechs") or {}).items():
+        if facts is None:
+            continue
+        if not isinstance(facts, dict):
+            raise InputError("items file mechs.%s must be an object: %s" % (mech, path))
+        for field in MECH_FACT_NUMBERS:
+            if facts.get(field) is not None and number(facts[field]) is None:
+                raise InputError("items file mechs.%s.%s must be a number or null: %s" % (mech, field, path))
+        sessions = facts.get("sessions")
+        if sessions is not None and not (
+            isinstance(sessions, dict)
+            and all(isinstance(counts, dict) and all(number(count) is not None for count in counts.values()) for counts in sessions.values())
+        ):
+            raise InputError("items file mechs.%s.sessions must map each host to a count per state: %s" % (mech, path))
+
+
 def load_inventory(args, config):
     if args.items:
         if args.overlay:
@@ -1275,13 +1322,14 @@ def load_inventory(args, config):
         inventory = read_json(args.items, "items file")
         if not isinstance(inventory, dict) or not isinstance(inventory.get("items"), list):
             raise InputError("items file has no items list: %s" % args.items)
+        check_items_file(inventory, args.items)
         profiles = config.get("mech_profiles") or {}
         kind_workload = check_kind_workload(config.get("kind_workload") or {})
         inventory["items"] = [
             normalize_item(item, (item.get("source") if isinstance(item, dict) else None) or "items", profiles, kind_workload)
             for item in inventory["items"]
         ]
-        inventory.setdefault("sources", {})["items"] = str(args.items)
+        inventory["sources"] = dict(inventory.get("sources") or {}, items=str(args.items))
         return inventory
     overlay = read_json(args.overlay, "overlay") if args.overlay else None
     inventory = derive(args.run, overlay, config, replay=args.replay)
