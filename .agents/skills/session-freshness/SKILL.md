@@ -38,10 +38,10 @@ python3 "$S" --snapshot examples/session-freshness-snapshot.json \
 ```
 
 Exit status: `0` every host was read and every folder determined; `2` the
-report is incomplete (a host was not reached, its list of sessions could not
-be read, or a folder could not be read or compared), so read the "not
-reached", "unknown" and "Not determined" lines before using it; `1` bad
-input. The offline preview exits `2` on purpose: one of its hosts
+report is incomplete (a host was not reached or ran out of time, its list of
+sessions could not be read, or a folder could not be read or compared), so
+read the "not reached", "ran out of time", "unknown" and "Not determined"
+lines before using it; `1` bad input. The offline preview exits `2` on purpose: one of its hosts
 is unreachable.
 
 Keep a real report private. It names real folders, branches and commit
@@ -64,7 +64,7 @@ One table per host, one row per folder a session uses.
 | Column | Meaning |
 |---|---|
 | Session | Agent, terminal and the first characters of its session identifier. `(recent command)` marks a folder the session is not standing in but named in a command in its own log during the last two hours (`--log-hours`); sessions often work in a worktree somewhere else. A row labelled `(named folder)` is one you asked for with `--folder` that no session uses. |
-| Behind main | Commits on GitHub's main that the folder's commit does not have. This is the number that matters. When the folder's commit was never pushed, the count starts at the pushed commit its unpushed work begins from. `at most N` marks a count that can be too high: there are several such commits, or GitHub has none of them and the count starts at the merge base with the folder's old copy of main. |
+| Behind main | Commits on GitHub's main that the folder's commit does not have. This is the number that matters. When the folder's commit was never pushed, the count starts at the pushed commit its unpushed work begins from. `at most N` marks a count that can be too high: there are several such commits, or GitHub has none of them and the count starts at the merge base with the folder's old copy of main, or GitHub has some of the work the folder calls unpushed (a push to an address leaves no remote-tracking branch) or could not say. |
 | Ahead of main | Commits the folder has that main does not, as GitHub sees it. `not on GitHub` means the commit was never pushed, so GitHub cannot say; look at Unpushed. |
 | Unpushed | Commits in the folder that none of its remote-tracking branches contain, by the folder's own records. |
 | Uncommitted | Changed tracked files and untracked files. Ignored files and changes inside a submodule are not counted. |

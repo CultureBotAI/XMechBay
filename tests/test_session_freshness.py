@@ -88,6 +88,11 @@ class LocalGitHub:
             return {"default_branch": "main"}
         if path == prefix + "/commits/main":
             return {"sha": git(self.bare, "rev-parse", "main"), "date": git(self.bare, "log", "-1", "--format=%cI", "main")}
+        if path.startswith(prefix + "/commits/"):
+            known = subprocess.run(["git", "-C", str(self.bare), "cat-file", "-e", path.rsplit("/", 1)[1] + "^{commit}"], capture_output=True)
+            if known.returncode:
+                raise SF.NotFound()
+            return {"sha": path.rsplit("/", 1)[1]}
         if path.startswith(prefix + "/compare/"):
             spec, _, query = path[len(prefix) + 9:].partition("?")
             base, head = spec.split("...")
@@ -419,6 +424,29 @@ class FolderFactsTests(unittest.TestCase):
         gone = str(Path(self.tmp.name).resolve() / "removed-worktree")
         self.assertEqual(SF.folder_facts(gone)["problem"], "folder_missing")
 
+    def test_a_worktree_whose_repository_is_gone_is_unreadable_not_a_plain_folder(self):
+        base = Path(self.tmp.name).resolve()
+        git(self.seed, "worktree", "add", "-q", "--detach", str(base / "linked"))
+        self.seed.rename(base / "renamed")
+        self.assertEqual(SF.folder_facts(str(base / "linked"))["problem"], "folder_unreadable")
+
+    def test_a_plain_folder_below_a_mount_point_is_a_plain_folder(self):
+        said = "fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary."
+        with mock.patch.object(SF, "run_full", lambda argv, **kwargs: (128, "", said)):
+            self.assertIsNone(SF.folder_facts(self.tmp.name))
+
+    def test_a_bare_repository_and_a_git_directory_have_no_work_tree_to_check(self):
+        self.assertIsNone(SF.folder_facts(str(self.origin)))
+        self.assertIsNone(SF.folder_facts(str(self.session / ".git")))
+
+    @unittest.skipIf(os.geteuid() == 0, "root may read every folder")
+    def test_a_folder_without_access_permission_is_unreadable_not_missing(self):
+        closed = Path(self.tmp.name).resolve() / "closed"
+        (closed / "work").mkdir(parents=True)
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        self.assertEqual(SF.folder_facts(str(closed / "work"))["problem"], "folder_unreadable")
+
     def test_failed_reads_of_head_origin_and_branch_are_not_facts_about_them(self):
         with self.failing_git(("rev-parse", "-q", "--verify", "HEAD^{commit}")):
             self.assertEqual(SF.folder_facts(str(self.session))["problem"], "head_unreadable")
@@ -458,6 +486,36 @@ class FolderFactsTests(unittest.TestCase):
         self.assertEqual([item["subject"] for item in assessment["missing"]],
                          ["Merge topic", "Regenerate the pages", "Add the new records"])
         self.assertEqual((assessment["behind"], assessment["behind_is_upper_bound"]), (3, False))
+
+    def test_a_push_that_left_no_remote_tracking_branch_makes_the_count_an_upper_bound(self):
+        """The branch was pushed to an address and merged; the folder still calls its commits unpushed."""
+        git(self.session, "push", "-q", str(self.origin), "HEAD:refs/heads/topic")
+        git(self.seed, "fetch", "-q", "origin")
+        git(self.seed, "merge", "-q", "--no-ff", "-m", "Merge topic", "origin/topic")
+        git(self.seed, "push", "-q", "origin", "HEAD:main")
+        commit(self.session, "more.txt", "mine\n", "More local work")
+        collected = SF.collect(folders=[str(self.session)], discover=False)
+        self.assertEqual(collected["folders"][0]["unpushed_roots"], [self.own_commit])
+        report = SF.build_report([{"key": "laptop-a", "label": "Laptop A", "collection": SF.validate_collection(collected)}],
+                                 SF.GitHub(call=LocalGitHub(self.origin)))
+        assessment = report["hosts"][0]["folders"][0]["assessment"]
+        self.assertEqual((assessment["behind"], assessment["behind_is_upper_bound"]), (4, True))
+
+    def test_the_oldest_unpushed_commits_are_named_and_a_cut_list_says_so(self):
+        self.assertEqual(SF.folder_facts(str(self.session))["unpushed_roots"], [self.own_commit])
+        self.assertEqual(SF.folder_facts(str(self.seed))["unpushed_roots"], [], "nothing is unpushed there")
+        start = git(self.session, "rev-parse", "HEAD~1")
+        tips = []
+        for index in range(4):
+            git(self.session, "switch", "-q", "--detach", start)
+            tips.append(commit(self.session, "side%d.txt" % index, "x\n", "Side %d" % index))
+        git(self.session, "switch", "-q", "main")
+        git(self.session, "merge", "-q", "-m", "Join", *tips)
+        result = SF.folder_facts(str(self.session))
+        self.assertEqual((len(result["unpushed_roots"]), result["unpushed_roots_truncated"]), (3, True))
+        self.assertTrue(set(result["unpushed_roots"]) <= set(tips + [self.own_commit]))
+        with self.failing_git(("rev-list", "--topo-order")):
+            self.assertIsNone(SF.folder_facts(str(self.session))["unpushed_roots"])
 
     def test_after_the_deadline_nothing_more_is_started_and_nothing_is_reported_as_zero(self):
         started = []
@@ -545,6 +603,23 @@ class SessionDiscoveryTests(unittest.TestCase):
             "  306 codex sandbox the results of this experiment",
         ])
         self.assertEqual([item["pid"] for item in SF.parse_ps(listing, arguments)], [301, 306])
+
+    def test_a_prompt_that_starts_with_a_service_word_is_a_session(self):
+        rows = [
+            (401, "claude", "mcp server keeps failing, find out why", True),
+            (402, "codex", "mcp serve is slow, profile it", True),
+            (403, "codex", "app-server", False),
+            (404, "codex", "app-server --listen stdio:// --verbose", False),
+            (405, "codex", "app-server proxy --sock /run/agent.sock", False),
+            (406, "claude", "mcp serve --debug", False),
+            (407, "claude", "remote-control --name laptop", False),
+            (408, "claude", "mcp --help prints nothing, why", True),
+            (409, "claude", "mcp - what is it", True),
+        ]
+        listing = "\n".join("  %d   1 ttys%03d %s" % (pid, pid, agent) for pid, agent, _, _ in rows)
+        arguments = "\n".join("  %d %s %s" % (pid, agent, rest) for pid, agent, rest, _ in rows)
+        self.assertEqual([item["pid"] for item in SF.parse_ps(listing, arguments)],
+                         [pid for pid, _, _, session in rows if session])
 
     def collect_with(self, answers):
         """collect() with canned `ps` answers keyed by the last column asked for; every other program fails."""
@@ -663,7 +738,8 @@ class CompareTests(unittest.TestCase):
 
     def test_pushed_ancestors_are_used_before_the_merge_base(self):
         github, canned = github_with({sha("b"): compare_answer(9), sha("d"): compare_answer(4)})
-        result = SF.assess(facts(head=sha("c"), merge_base=sha("b"), unpushed=1, pushed_ancestors=[sha("d")]), github)
+        result = SF.assess(facts(head=sha("c"), merge_base=sha("b"), unpushed=1, pushed_ancestors=[sha("d")],
+                                 unpushed_roots=[sha("c")]), github)
         self.assertEqual((result["behind"], result["basis"], result["basis_sha"], result["behind_is_upper_bound"]),
                          (4, "pushed-ancestor", sha("d"), False))
         self.assertFalse(any(sha("b") in path for path in canned.paths))
@@ -691,8 +767,31 @@ class CompareTests(unittest.TestCase):
 
     def test_without_a_main_ref_the_newest_pushed_ancestor_is_used(self):
         github, _ = github_with({sha("d"): compare_answer(5)})
-        result = SF.assess(facts(head=sha("c"), merge_base=None, cached_main=None, pushed_ancestors=[sha("d")]), github)
+        result = SF.assess(facts(head=sha("c"), merge_base=None, cached_main=None, pushed_ancestors=[sha("d")],
+                                 unpushed_roots=[sha("c")]), github)
         self.assertEqual((result["behind"], result["basis"], result["behind_is_upper_bound"]), (5, "pushed-ancestor", False))
+
+    def test_a_count_is_exact_only_when_github_has_none_of_the_unpushed_commits(self):
+        known = {"repos/%s/commits/%s" % (SLUG, sha("9")): {"sha": sha("9")}}
+        refused = {"repos/%s/commits/%s" % (SLUG, sha("9")): SF.ApiError("github_request_failed")}
+        for changes, answers, upper in (
+                ({"unpushed_roots": [sha("9")]}, {}, False), ({"unpushed_roots": [sha("9")]}, known, True),
+                ({"unpushed_roots": [sha("8"), sha("9")]}, known, True), ({"unpushed_roots": [sha("9")]}, refused, True),
+                ({"unpushed_roots": None}, {}, True), ({}, {}, True),
+                ({"unpushed_roots": [sha("9")], "unpushed_roots_truncated": True}, {}, True)):
+            with self.subTest(changes=changes, answers=answers):
+                github, canned = github_with({sha("d"): compare_answer(5)})
+                canned.answers.update(answers)
+                result = SF.assess(facts(head=sha("c"), unpushed=2, pushed_ancestors=[sha("d")], **changes), github)
+                self.assertEqual((result["behind"], result["behind_is_upper_bound"]), (5, upper))
+
+    def test_folders_that_differ_only_in_their_unpushed_commits_are_judged_apart(self):
+        github, canned = github_with({sha("d"): compare_answer(5)})
+        canned.answers["repos/%s/commits/%s" % (SLUG, sha("9"))] = {"sha": sha("9")}
+        rows = [facts(path="~/work/%s" % name, head=sha("c"), unpushed=2, pushed_ancestors=[sha("d")], unpushed_roots=[root])
+                for name, root in (("one", sha("8")), ("two", sha("9")))]
+        report = SF.build_report([{"key": "a", "label": "A", "collection": collection(rows)}], github)
+        self.assertEqual([row["assessment"]["behind_is_upper_bound"] for row in report["hosts"][0]["folders"]], [False, True])
 
     def test_several_pushed_ancestors_give_an_upper_bound(self):
         github, _ = github_with({sha("d"): compare_answer(5), sha("e"): compare_answer(2)})
@@ -773,8 +872,10 @@ class CompareTests(unittest.TestCase):
     def test_values_from_a_host_are_checked_before_they_reach_github(self):
         for bad in (facts(repo="example-org/SampleMech/../../users"), facts(repo="a b/c"), facts(head="HEAD"),
                     facts(merge_base="--upload-pack=x"), facts(pushed_ancestors=["zz"]), facts(unpushed=-1),
+                    facts(unpushed_roots=["--all"]), facts(unpushed_roots="a"), facts(unpushed_roots=[sha("a")] * 9),
                     facts(unpushed="3"), facts(path=5), facts(last_fetch_age_seconds=float("nan")),
                     facts(last_fetch_age_seconds=float("inf")), facts(last_fetch_age_seconds=1e300),
+                    facts(last_fetch_age_seconds=10 ** 400), facts(last_fetch_age_seconds=True),
                     facts(untracked=10 ** 30), facts(problem="Not a code"), facts(problem=3)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 SF.validate_collection(collection([bad]))
@@ -801,6 +902,16 @@ class CompareTests(unittest.TestCase):
         text = SF.render(report)
         self.assertNotIn("No open agent session was found", text)
         self.assertIn("2 open session(s)", text)
+
+    def test_a_session_whose_working_folder_is_unknown_is_kept_whatever_the_pattern(self):
+        github, _ = github_with({})
+        session = {"agent": "codex", "pid": 7, "tty": "ttys007", "session": "abcd0007", "cwd": None,
+                   "folders": [{"path": "~/work/other", "source": "log"}], "notes": ["working_folder_unreadable"]}
+        hosts = [{"key": "a", "label": "A", "collection": collection([facts(path="~/work/other", repo="other-org/Tool")], [session])}]
+        report = SF.build_report(hosts, github, repo_pattern="^example-org/")
+        self.assertEqual((report["summary"]["sessions_skipped"], report["summary"]["sessions_unread"]), (0, 1))
+        self.assertTrue(SF.incomplete(report))
+        self.assertIn("codex ttys007", SF.render(report).split("## Not determined", 1)[1])
 
     def test_a_folder_that_could_not_be_read_is_kept_whatever_the_pattern(self):
         github, _ = github_with({})
@@ -1070,6 +1181,18 @@ class CommandLineTests(unittest.TestCase):
                                          str(EXAMPLES / "session-freshness-github.json"))
         self.assertEqual(code, 2)
         self.assertIn("sessions are unknown", out)
+
+    def test_a_host_cut_off_by_the_deadline_makes_the_exit_status_incomplete(self):
+        folder = json.loads((EXAMPLES / "session-freshness-snapshot.json").read_text())["hosts"]["workstation-local"]["collection"]["folders"][0]
+        answers = str(EXAMPLES / "session-freshness-github.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            for errors, expected in (([], 0), (["deadline_reached"], 2)):
+                snapshot = self.write(tmp, "snapshot.json", {"schema_version": 1, "hosts": {
+                    "laptop-a": {"collection": dict(collection([folder]), errors=errors)}}})
+                code, out, _ = self.run_main("--snapshot", snapshot, "--github-fixture", answers)
+                with self.subTest(errors=errors):
+                    self.assertEqual(code, expected)
+                    self.assertEqual("ran out of time" in out, bool(errors))
 
     def test_folder_arguments_must_name_a_configured_host_and_a_plain_path(self):
         self.assertEqual(SF.parse_folder_arguments(["a=~/work/x", "a=/srv/y", "b=~/z"], {"a", "b"}),
