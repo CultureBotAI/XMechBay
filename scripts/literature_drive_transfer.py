@@ -453,12 +453,18 @@ class RcloneTransport:
             return stream.read(limit + 1)
 
     def record_metadata(self, wanted):
-        """Enumerate the fixed records directory once, retaining duplicate evidence.
+        return self._metadata(wanted, "records", ".json", MAX_RECORD)
+
+    def object_metadata(self, wanted):
+        return self._metadata(wanted, "objects/sha256", "", self.config["max_object_bytes"])
+
+    def _metadata(self, wanted, directory, suffix, maximum):
+        """Enumerate a fixed content directory once, retaining duplicate evidence.
 
         Drive supplies SHA-256 for binary files in its normal listing response.
         No per-file stat, recursive traversal, or payload download is needed.
         """
-        names = {digest(sha) + ".json" for sha in wanted}
+        names = {digest(sha) + suffix for sha in wanted}
         if not names:
             return {}
         selection = ("\n".join(sorted(names)) + "\n").encode("ascii")
@@ -472,7 +478,7 @@ class RcloneTransport:
             with staged(self.state) as (_, stream):
                 # Ordinary traversal preserves duplicate names. --no-traverse
                 # would instead stat one arbitrary object for each wanted name.
-                code = self.run(["lsjson", self.config["remote"] + ":records",
+                code = self.run(["lsjson", self.config["remote"] + ":" + directory,
                                  "--max-depth", "1", "--disable", "ListR",
                                  "--files-from-raw", str(selection_path),
                                  "--hash-type", "SHA-256", "--no-modtime", "--no-mimetype"],
@@ -495,10 +501,10 @@ class RcloneTransport:
             if (not isinstance(name, str) or name not in names
                     or path != name or entry.get("IsDir") is not False
                     or not isinstance(identity, str) or not DRIVE_ID.fullmatch(identity)
-                    or type(size) is not int or not 0 <= size <= MAX_RECORD
+                    or type(size) is not int or not 0 <= size <= maximum
                     or not isinstance(hashes, dict) or set(hashes) - {"sha256"}):
                 raise TransferError("Invalid remote catalog entry")
-            sha = name[:-5]
+            sha = name[:64]
             if identity in identities:
                 raise TransferError("Ambiguous remote catalog entry")
             checksum = hashes.get("sha256", "")
@@ -683,7 +689,7 @@ def retrieve(config, module, store, transport, state, identifier, kind, sha256=N
             "object_sha256": next(iter(hashes)), "local_path": str(path)}
 
 
-def publish_manifest(transport, node, records, old_head):
+def publish_manifest(transport, node, records, old_head, *, recheck=False):
     manifest = {"schema_version": 1, "node": node,
                 "record_schema_versions": [1, 2], "records": sorted(records)}
     raw = encoded(manifest)
@@ -693,11 +699,60 @@ def publish_manifest(transport, node, records, old_head):
     head = encoded({"schema_version": 1, "node": node, "manifest_sha256": sha})
     if head != old_head:
         transport.upload_bytes(remote_path("manifest", sha, node), raw)
+        if recheck and transport.read(remote_path("head", node=node), 2048) != old_head:
+            raise TransferError("Publication head changed during recovery")
         transport.upload_bytes(remote_path("head", node=node), head, mutable=True)
     return sha, head
 
 
-def bounded_exchange(config, module, store, transport, state, limit, receipt):
+def recovery_plan(path, expected, config):
+    """Check a separately approved, private and destination-bound allowlist."""
+    path = absolute(str(path))
+    private_directory(path.parent)
+    raw = read_file(path, MAX_CATALOG, mode=0o600)
+    if hashlib.sha256(raw).hexdigest() != digest(expected):
+        raise TransferError("Recovery plan checksum differs")
+    plan = parsed(raw)
+    if (config["role"] != "cache" or not config["lock_wait_seconds"]
+            or not isinstance(plan, dict) or encoded(plan) != raw
+            or set(plan) != {"schema_version", "node", "config_sha256", "base_records", "approved_records"}
+            or type(plan["schema_version"]) is not int or plan["schema_version"] != 1
+            or plan["node"] != config["node"]
+            or plan["config_sha256"] != hashlib.sha256(encoded(config)).hexdigest()):
+        raise TransferError("Invalid recovery plan or destination")
+    for key in ("base_records", "approved_records"):
+        values = plan[key]
+        if (not isinstance(values, list) or not values
+                or len(values) != len({digest(sha) for sha in values})):
+            raise TransferError("Recovery requires distinct record hashes")
+    if set(plan["base_records"]).intersection(plan["approved_records"]):
+        raise TransferError("Recovery plan overlaps prior publication")
+    return plan
+
+
+def recovery_rights(record):
+    """A narrow metadata screen. An explicit review of each record is still required."""
+    return (record["rights"] == "open-access" and bool(record["source_url"])
+            and record["license"].strip() in {
+                "CC BY 4.0", "CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/",
+                "CC0", "CC0-1.0", "https://creativecommons.org/publicdomain/zero/1.0/",
+            })
+
+
+def recovery_queue(plan, local, own, peers):
+    """Resume from the checked head, never from a last-attempt counter."""
+    base, allowed = set(plan["base_records"]), set(plan["approved_records"])
+    if not base <= own <= base | allowed:
+        raise TransferError("Review changed recovery baseline")
+    queue = [key for key in plan["approved_records"] if key not in own and key not in peers]
+    for key in allowed:
+        record = local.get(key)
+        if not record or not recovery_rights(record):
+            raise TransferError("Missing recovery record or rights evidence")
+    return queue
+
+
+def bounded_exchange(config, module, store, transport, state, limit, receipt, *, recovery=None):
     """Advance at most limit distinct records from this snapshot. Each published
     unit has its own read-back head, so later failure cannot roll it back."""
     hub = config["role"] == "hub"
@@ -705,12 +760,18 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
     local = checked_records(module, store.records())
     own_hashes, head = read_manifest_head(transport, node)
     own, peers = set(own_hashes), set()
+    if recovery is not None and (hub or head is None):
+        raise TransferError("Recovery requires an existing cache head")
     peers_to_read = config["peers"] if hub else [config["hub"]]
     for peer in peers_to_read:
-        hashes, _ = read_manifest_head(transport, peer)
+        hashes, peer_head = read_manifest_head(transport, peer)
+        if recovery is not None and peer_head is None:
+            raise TransferError("Recovery requires a verified hub head")
         peers.update(hashes)
     advertised = own | peers
-    metadata = transport.record_metadata(advertised) if advertised else {}
+    planned = recovery_queue(recovery, local, own, peers) if recovery is not None else []
+    wanted = advertised.union(planned[:limit])
+    metadata = transport.record_metadata(wanted) if wanted else {}
     for sha in advertised:
         if sha not in metadata:
             raise TransferError("Advertised remote record is missing")
@@ -746,6 +807,22 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
     # A forwarded peer record consumes one unit for both import and publication.
     restore = incoming & own
     queue = sorted(restore) + sorted((incoming | outgoing) - restore)
+    detached = {}
+    if recovery is not None:
+        # Do not confuse missing bytes with a completed record or consume the
+        # recovery limit on background downloads.
+        queue = planned
+        if not set(queue) <= outgoing:
+            raise TransferError("Recovery payload unavailable")
+        receipt.update(recovery_remaining=len(queue), excluded_outgoing=len(outgoing) - len(queue))
+        completed = set(recovery["approved_records"]) & advertised
+        wanted_objects = {local[key]["object_sha256"] for key in completed.union(queue[:limit])}
+        detached = transport.object_metadata(wanted_objects)
+        for key in completed:
+            obj = local[key]["object_sha256"]
+            if metadata[key][1] != key or detached.get(obj) != (local[key]["size_bytes"], obj):
+                raise TransferError("Unverified recovery checkpoint")
+        receipt["verified_prior_records"] = len(completed)
     receipt.update(catalog_records=len(local), published_records=len(own),
                    starting_published_records=len(own),
                    starting_manifest_sha256=parsed(head)["manifest_sha256"] if head else None,
@@ -793,21 +870,34 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt):
             if record["size_bytes"] > config["max_object_bytes"] or not have_object(store, record):
                 raise TransferError("New publication requires a complete bounded local object")
             verified_local_objects.add(obj)
-            if sha in advertised or obj in known_objects:
+            if recovery is not None:
+                if sha in metadata:
+                    if read_records(transport, module, [sha], metadata=metadata)[sha] != record:
+                        raise TransferError("Recovery record differs")
+                if obj in detached and detached[obj] != (record["size_bytes"], obj):
+                    raise TransferError("Recovery object metadata differs")
+            if sha in advertised or obj in known_objects or obj in detached:
                 if not downloaded:
                     read_verified_object(transport, record, config)
             else:
                 transport.upload(remote_path("object", obj), store.object_path(obj), obj, record["size_bytes"])
                 receipt["uploaded_objects"] += 1
-            if sha not in advertised:
+            if sha not in advertised and (recovery is None or sha not in metadata):
                 transport.upload_bytes(remote_path("record", sha), module.canonical_bytes(record))
-            manifest_sha, head = publish_manifest(transport, node, own | {sha}, head)
+            if recovery is None:
+                manifest_sha, head = publish_manifest(transport, node, own | {sha}, head)
+            else:
+                manifest_sha, head = publish_manifest(transport, node, own | {sha}, head, recheck=True)
             own.add(sha)
             known_objects.add(obj)
             outgoing.remove(sha)
             receipt.update(manifest_sha256=manifest_sha, published_records=len(own),
                            remaining_publication_records=len(outgoing))
             receipt["added_to_manifest"] += 1
+            if recovery is not None:
+                receipt["recovery_remaining"] -= 1
+    if recovery is not None:
+        return "partial" if receipt["recovery_remaining"] else "ok"
     if not incoming and not outgoing:
         # A settled bounded run must also resolve any advertised record for
         # which the provider supplied no strong hash. Defer this fallback
@@ -982,7 +1072,7 @@ def logged_attempt(state, receipt, wait_seconds):
 
 
 def run(config, operation="sync", selected=None, identifier=None, kind=None, sha256=None,
-        transport_factory=RcloneTransport, *, publish_limit=None):
+        transport_factory=RcloneTransport, *, publish_limit=None, plan_path=None, plan_sha256=None):
     config = inspect_inputs(config, verify_runtime=True)
     if Path(__file__).absolute() != Path(config["release"]) / FILES[0]:
         raise TransferError("Mutations must execute the pinned runtime")
@@ -992,6 +1082,11 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
     if publish_limit is not None and (operation != "sync" or selected is not None
                                       or type(publish_limit) is not int or not 1 <= publish_limit <= MAX_PUBLISH_LIMIT):
         raise TransferError("Invalid periodic publication limit")
+    recovery = None
+    if plan_path is not None or plan_sha256 is not None:
+        if publish_limit is None or not plan_path or not plan_sha256:
+            raise TransferError("Recovery requires a plan, digest and limit")
+        recovery = recovery_plan(plan_path, plan_sha256, config)
     if operation == "get":
         identifier = module.normalize_identifier(identifier)
         if kind not in module.KINDS or selected is not None:
@@ -1007,6 +1102,8 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                "started_at": utc_now(), "status": "failed", "lock_wait_limit": wait}
     if publish_limit is not None:
         receipt.update(scope="bounded-catalog", publish_limit=publish_limit)
+    if recovery is not None:
+        receipt.update(scope="approved-outgoing", plan_sha256=plan_sha256)
     with logged_attempt(state, receipt, wait):
         transport = None
         try:
@@ -1038,7 +1135,8 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                 result = retrieve(config, module, store, transport, state, identifier, kind, sha256)
             elif publish_limit is not None:
                 try:
-                    status = bounded_exchange(config, module, store, transport, state, publish_limit, receipt)
+                    status = bounded_exchange(config, module, store, transport, state, publish_limit, receipt,
+                                              recovery=recovery)
                 finally:
                     receipt["transferred_bytes"] = transport.transferred
                 receipt["status"] = status
@@ -1063,6 +1161,8 @@ def main(argv=None):
     selection = sync.add_mutually_exclusive_group()
     selection.add_argument("--record-sha256")
     selection.add_argument("--publish-limit", type=int, help="checkpoint up to this many periodic record updates")
+    sync.add_argument("--recovery-plan", type=Path, help="private reviewed outgoing allowlist")
+    sync.add_argument("--recovery-sha256", help="independently checked allowlist digest")
     get = commands.add_parser("get")
     get.add_argument("--id", required=True)
     get.add_argument("--kind", required=True)
@@ -1077,7 +1177,9 @@ def main(argv=None):
         else:
             result = run(config, args.command, selected=getattr(args, "record_sha256", None),
                          identifier=getattr(args, "id", None), kind=getattr(args, "kind", None),
-                         sha256=getattr(args, "sha256", None), publish_limit=getattr(args, "publish_limit", None))
+                         sha256=getattr(args, "sha256", None), publish_limit=getattr(args, "publish_limit", None),
+                         plan_path=getattr(args, "recovery_plan", None),
+                         plan_sha256=getattr(args, "recovery_sha256", None))
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception as exc:

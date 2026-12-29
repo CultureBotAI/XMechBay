@@ -216,6 +216,77 @@ catalog. It reads new matching records from Drive, checks for conflicting
 versions and verifies the requested payload before accepting its citation.
 A previously verified local record and payload can still be retrieved offline.
 
+## Investigating an interrupted cache publication
+
+Keep operational evidence in a separate owner-only directory. The helpers in
+`scripts/adhoc/` read private data. Keep their JSON output private.
+
+1. Run `literature_inventory.py` on the original store and an independent
+   copy. Check one complete record first with `--first` and the corresponding
+   `--one HASH` on the copy. Compare full inventories only after that check.
+   The optional `--settings` projection includes file references and pins.
+   It does not read authentication files. Use `--names` for a size-only peer
+   census. This cannot establish the integrity of any peer's copy.
+2. Save these as `source.json`, `backup.json`, `hub.json` and `peer.json`.
+   Run `reconcile_literature_backup.py DIRECTORY` to check coverage and create
+   a preservation bundle with a checksum index. All receipts must be covered.
+   Keep original files and verify the bundle independently after copying.
+3. With `PYTHONPATH=scripts`, `inspect_literature_drive.py CONFIG SCRATCH`
+   checks local config. Adding `--read` inspects remote heads, content names,
+   server hashes, and detached bytes from a hub. It rechecks heads at the end.
+   A moving or ambiguous inventory needs resolution before any publication.
+   Pass the captured output to reconciliation with `--drive FILE`.
+4. `literature_recovery_evidence.py` reads metadata or checks specific
+   unreferenced hashes against staging with `--orphan HASH ...`. Save local
+   metadata as `source-metadata.json`, `peer-metadata.json` and
+   `hub-metadata.json` for reconciliation with `--review` and
+   `PYTHONPATH=scripts`. These are point-in-time observations. A staging match
+   does not establish citation, provenance, or permission to publish.
+
+### Optional outgoing recovery
+
+Only use the recovery mode after separate authorization and review of the
+specific source, version, rights, attribution, and destination for each record.
+Reserve one writer per node. The existing local lock and a head recheck reduce
+conflicts but Drive does not provide an atomic compare-and-swap here. Keep the
+original release, config, and manifest pins for rollback. No installer or
+scheduled invocation selects this mode by default.
+
+The pinned runtime accepts `sync --publish-limit N --recovery-plan PATH
+--recovery-sha256 DIGEST` on a cache with a positive bounded lock wait and
+existing cache and hub heads. This is a **write operation**. The digest is a
+separately checked SHA-256 of the exact private file, never an inferred grant
+of permission. Use an absolute path, an owned 0600 file and an owned 0700
+directory. The plan uses the runtime's canonical `encoded` JSON with exactly
+these fields.
+
+| Field | Required value |
+| --- | --- |
+| `schema_version` | Integer 1 |
+| `node` | Cache node name |
+| `config_sha256` | SHA-256 of `encoded(validate_config(config))` including defaults and release |
+| `base_records` | All record hashes in the reviewed nonempty cache manifest |
+| `approved_records` | Nonempty ordered list of reviewed outgoing hashes |
+
+Lists must be distinct internally and disjoint. Keep both fixed across retries.
+Any missing baseline entry or unplanned addition to the cache head stops the
+run. A conservative metadata check requires open access, a source URL and an
+explicit recognized CC BY 4.0 or CC0 label. Other terms require separate
+review. The audit does not create a plan.
+
+Start with a separately approved single record and limit one. Confirm remote
+bytes, record, manifest, head and receipt before considering further work.
+The queue skips incoming work and unlisted records. It verifies detached
+content before reuse and checks provider hashes and sizes for already
+advertised plan records on retry. A failed readback requires a fresh
+inspection. Never delete detached files or restore a stale head.
+
+Receipts have scope `approved-outgoing`. Inspect `plan_sha256`,
+`verified_prior_records`, `added_to_manifest`, `recovery_remaining` and
+`excluded_outgoing`. In this scope `ok` means the reviewed list is complete.
+The regular transfer queues can still have work. Stop invoking recovery to
+leave it. Existing release pins and schedules need no change for testing.
+
 ## Account and folder setup
 
 Choose a dedicated Drive folder with appropriate private permissions. Record
