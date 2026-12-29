@@ -19,8 +19,10 @@ import math
 import os
 from pathlib import Path
 import re
-import select
+import selectors
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -36,10 +38,14 @@ SAFE_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}$")
 MAX_USAGE_BYTES = 16 * 1024 * 1024
 MAX_CLI_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_ROLLOUT_TAIL_BYTES = 512 * 1024
-MAX_ROLLOUT_FILES = 8
+MAX_ROLLOUT_FILES = 24
+MAX_ROLLOUT_DAY_DIRS = 14
 DEFAULT_TIMEOUT_SECONDS = 8.0
 AGING_AFTER_SECONDS = 300
 STALE_AFTER_SECONDS = 3600
+ISO_UTC_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:([Zz])|([+-]\d{2}):?(\d{2}))$"
+)
 
 
 def _now_utc(now=None):
@@ -48,17 +54,31 @@ def _now_utc(now=None):
     return datetime.now(timezone.utc)
 
 
-def _parse_iso_utc(value):
+def parse_iso_utc(value):
+    """Parse ISO-8601/RFC3339 timestamps (including nanosecond/1-digit fractions & compact offsets) on Python 3.9+."""
     if not isinstance(value, str) or not value.strip() or len(value) > 64:
         return None
     text = value.strip()
+    match = ISO_UTC_RE.fullmatch(text)
+    if match:
+        date_part, time_part, frac_digits, z_flag, tz_h, tz_m = match.groups()
+        frac = ("." + frac_digits[:6].ljust(6, "0")) if frac_digits else ""
+        tz = "+00:00" if z_flag else (tz_h + ":" + tz_m)
+        normalized = date_part + "T" + time_part + frac + tz
+        try:
+            return datetime.fromisoformat(normalized).astimezone(timezone.utc)
+        except ValueError:
+            return None
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
     except ValueError:
         return None
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(timezone.utc)
+
+
+_parse_iso_utc = parse_iso_utc
 
 
 def _parse_epoch_utc(value):
@@ -237,7 +257,9 @@ def _compute_card_status(windows, credits, freshness, explicit_at_limit=False, e
 
     active_windows = [w for w in windows if not w.get("disabled") and not w.get("reset_elapsed")]
     any_at_limit = explicit_at_limit or any(w.get("at_limit") for w in active_windows)
-    if isinstance(credits, dict) and credits.get("limit_reached") is True:
+    # Only escalate credit/spend exhaustion to card-level At Limit when no active
+    # subscription windows have headroom (and not when every cached window has elapsed).
+    if isinstance(credits, dict) and credits.get("limit_reached") is True and not windows:
         any_at_limit = True
     if any_at_limit:
         return "at_limit", "At Limit", "red"
@@ -285,22 +307,21 @@ def validate_usage_accounts(accounts):
         if "enabled" in item and type(item["enabled"]) is not bool:
             raise ValueError("configuration_usage_accounts_invalid")
         for field in ("config_file", "config_dir", "codex_home", "binary"):
-            val = item.get(field)
-            if val is not None and (
-                not isinstance(val, str) or not val.strip() or len(val) > 2048 or any(ord(c) < 32 for c in val)
-            ):
-                raise ValueError("configuration_usage_path_invalid")
+            if field in item:
+                val = item[field]
+                if not isinstance(val, str) or not val.strip() or len(val) > 2048 or any(ord(c) < 32 for c in val):
+                    raise ValueError("configuration_usage_path_invalid")
         binary = item.get("binary")
         if binary is not None and not (binary.startswith("/") or binary.startswith("~/")):
             raise ValueError("configuration_usage_binary_requires_path")
-        mode = item.get("mode")
-        if mode is not None and (provider != "codex" or mode not in CODEX_MODES):
-            raise ValueError("configuration_usage_mode_invalid")
-        timeout = item.get("timeout_seconds")
-        if timeout is not None and (
-            type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1.0 <= float(timeout) <= 30.0
-        ):
-            raise ValueError("configuration_usage_timeout_invalid")
+        if "mode" in item:
+            mode = item["mode"]
+            if provider != "codex" or mode not in CODEX_MODES:
+                raise ValueError("configuration_usage_mode_invalid")
+        if "timeout_seconds" in item:
+            timeout = item["timeout_seconds"]
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1.0 <= float(timeout) <= 30.0:
+                raise ValueError("configuration_usage_timeout_invalid")
 
 
 def _is_executable_file(path_str):
@@ -559,16 +580,20 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             extra_pct = _round_pct((used_val / limit_val) * 100.0)
 
         parts = []
-        if spend_reached or disabled_reason == "out_of_credits":
+        overage_exhausted = bool(is_enabled is True and (spend_reached or disabled_reason == "out_of_credits"))
+        if is_enabled is False:
+            parts.append("Extra usage: off")
+        elif overage_exhausted:
             parts.append("Extra usage: exhausted")
         elif is_enabled is True:
             if extra_pct is not None:
                 parts.append("Extra usage: on (" + _fmt_pct_str(extra_pct) + "%)")
             else:
                 parts.append("Extra usage: on")
-        elif is_enabled is False:
-            parts.append("Extra usage: off")
-        if can_pay == "no" and "exhausted" not in " ".join(parts):
+        elif spend_reached or disabled_reason == "out_of_credits":
+            overage_exhausted = True
+            parts.append("Extra usage: exhausted")
+        if is_enabled is not False and can_pay == "no" and "exhausted" not in " ".join(parts):
             parts.append("credits cannot pay")
         elif can_pay == "yes" and not parts:
             parts.append("Extra usage credits available")
@@ -580,7 +605,7 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
                 "enabled": is_enabled,
                 "used_pct": extra_pct,
                 "balance": None,
-                "limit_reached": spend_reached or (disabled_reason == "out_of_credits"),
+                "limit_reached": overage_exhausted,
                 "can_pay": can_pay,
                 "reset_credits": None,
                 "summary": " · ".join(parts) if parts else None,
@@ -607,10 +632,10 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
 
     status, status_label, tone = _compute_card_status(windows, credits, freshness)
     note = None
-    if freshness == "stale" and age_seconds is not None:
-        note = "Local cache is " + duration(age_seconds) + " old (updates when a Claude session polls usage)"
-    elif windows and all(w.get("reset_elapsed") for w in windows):
+    if windows and all(w.get("reset_elapsed") for w in windows):
         note = "All cached reset windows have elapsed since last observation"
+    elif freshness == "stale":
+        note = "Updates when a Claude session polls /usage"
 
     return {
         "id": account_id,
@@ -625,6 +650,7 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
         "age_seconds": age_seconds,
         "age_text": duration(age_seconds) if age_seconds is not None else None,
         "freshness": freshness,
+        "account_limit_reached": False,
         "windows": windows[:8],
         "credits": credits,
         "note": note,
@@ -778,6 +804,7 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
             "age_seconds": 0,
             "age_text": "0s",
             "freshness": "live",
+            "account_limit_reached": False,
             "windows": [],
             "credits": None,
             "note": "No quota summary reported by agy (e.g. PAYG, Enterprise, or unlicensed plan)",
@@ -894,7 +921,9 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
     if isinstance(credits_raw, dict):
         tot = credits_raw.get("total_remaining")
         if tot is None:
-            tot = credits_raw.get("credit_amount") or credits_raw.get("creditAmount")
+            tot = credits_raw.get("credit_amount")
+        if tot is None:
+            tot = credits_raw.get("creditAmount")
         if type(tot) in (int, float) and math.isfinite(tot):
             balance_str = str(int(tot)) if tot == int(tot) else f"{tot:.2f}"
             has_credits = tot > 0
@@ -905,7 +934,10 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
         for item in credits_raw:
             if not isinstance(item, dict):
                 continue
-            amt = _finite_number(item.get("credit_amount") or item.get("creditAmount"))
+            raw_amt = item.get("credit_amount")
+            if raw_amt is None:
+                raw_amt = item.get("creditAmount")
+            amt = _finite_number(raw_amt)
             if amt is not None:
                 total_amt += amt
                 saw_amt = True
@@ -915,7 +947,7 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
             credit_parts.append("AI credits: " + balance_str)
     if reset_credits is not None and reset_credits > 0:
         credit_parts.append(str(reset_credits) + " banked reset" + ("" if reset_credits == 1 else "s"))
-    if credit_parts or balance_str is not None or reset_credits is not None:
+    if credit_parts or balance_str is not None or (reset_credits is not None and reset_credits > 0):
         credits = {
             "unlimited": False,
             "has_credits": has_credits,
@@ -945,6 +977,7 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
             "age_seconds": 0,
             "age_text": "0s",
             "freshness": "live",
+            "account_limit_reached": False,
             "windows": [],
             "credits": None,
             "note": note or "No quota buckets reported by agy",
@@ -965,6 +998,7 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
         "age_seconds": 0,
         "age_text": "0s",
         "freshness": "live",
+        "account_limit_reached": False,
         "windows": windows[:8],
         "credits": credits,
         "note": note,
@@ -975,7 +1009,8 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
 def collect_agy_usage(spec, now=None, home=None):
     acc_id = spec["id"]
     label = spec.get("label", acc_id)
-    timeout = float(spec.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
+    raw_timeout = spec.get("timeout_seconds")
+    timeout = DEFAULT_TIMEOUT_SECONDS if raw_timeout is None else float(raw_timeout)
     agy_bin = _find_agy_bin(explicit=spec.get("binary"), home=home)
     if not agy_bin:
         return _unavailable_card(acc_id, label, "agy", "agy_binary_not_found", "agy binary not found", source="cli_live")
@@ -1186,7 +1221,7 @@ def parse_codex_rate_limits_response(
     elif not windows:
         note = "No active 5h/7d rate-limit windows reported yet"
     elif freshness == "stale":
-        note = "Rollout cache is " + duration(age_seconds) + " old"
+        note = "Updates when a Codex session runs"
 
     return {
         "id": account_id,
@@ -1201,11 +1236,40 @@ def parse_codex_rate_limits_response(
         "age_seconds": age_seconds,
         "age_text": duration(age_seconds),
         "freshness": freshness,
+        "account_limit_reached": explicit_at_limit,
         "windows": windows[:8],
         "credits": credits,
         "note": note,
         "error": None,
     }
+
+
+def _terminate_process_group(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.5)
+        return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _query_codex_app_server(codex_bin, codex_home, timeout=DEFAULT_TIMEOUT_SECONDS):
@@ -1223,6 +1287,7 @@ def _query_codex_app_server(codex_bin, codex_home, timeout=DEFAULT_TIMEOUT_SECON
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=env,
+        start_new_session=True,
     )
     try:
         payload_lines = [
@@ -1248,33 +1313,39 @@ def _query_codex_app_server(codex_bin, codex_home, timeout=DEFAULT_TIMEOUT_SECON
         fd = proc.stdout.fileno()
         deadline = time.monotonic() + float(timeout)
         buf = b""
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
-            if not ready:
-                if proc.poll() is not None:
+        total_bytes = 0
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                remaining = max(0.05, deadline - time.monotonic())
+                events = sel.select(timeout=min(0.5, remaining))
+                if not events:
+                    if proc.poll() is not None:
+                        # Process exited: drain any bytes still buffered in pipe before breaking.
+                        if not sel.select(timeout=0):
+                            break
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
                     break
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            buf += chunk
-            if len(buf) > MAX_CLI_OUTPUT_BYTES:
-                raise ValueError("codex_rpc_output_too_large")
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                try:
-                    msg = json.loads(line.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if isinstance(msg, dict) and msg.get("id") == 2:
-                    if isinstance(msg.get("result"), dict):
-                        return msg["result"], None
-                    if isinstance(msg.get("error"), dict):
-                        return None, "codex_rpc_error"
-                    return None, "codex_rpc_empty"
+                total_bytes += len(chunk)
+                if total_bytes > MAX_CLI_OUTPUT_BYTES:
+                    return None, "codex_rpc_output_too_large"
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(msg, dict) and msg.get("id") == 2:
+                        if isinstance(msg.get("result"), dict):
+                            return msg["result"], None
+                        if isinstance(msg.get("error"), dict):
+                            return None, "codex_rpc_error"
+                        return None, "codex_rpc_empty"
         if time.monotonic() >= deadline:
             return None, "codex_rpc_timed_out"
         return None, "codex_rpc_closed"
@@ -1289,51 +1360,78 @@ def _query_codex_app_server(codex_bin, codex_home, timeout=DEFAULT_TIMEOUT_SECON
                 proc.stdout.close()
         except OSError:
             pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=1.5)
-        except (OSError, subprocess.SubprocessError):
-            try:
-                proc.kill()
-                proc.wait(timeout=1.5)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        _terminate_process_group(proc)
 
 
 def _find_recent_codex_rollouts(codex_home, limit=MAX_ROLLOUT_FILES):
     sessions_root = Path(codex_home).expanduser() / "sessions"
     if not sessions_root.is_dir():
         return []
-    found = []
+    day_dirs = []
     try:
-        years = sorted((p for p in sessions_root.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: p.name, reverse=True)
-        for year_dir in years[:3]:
-            months = sorted((p for p in year_dir.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: p.name, reverse=True)
-            for month_dir in months[:6]:
-                days = sorted((p for p in month_dir.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: p.name, reverse=True)
-                for day_dir in days:
-                    files = sorted(
-                        (p for p in day_dir.iterdir() if p.is_file() and p.name.startswith("rollout-") and p.name.endswith(".jsonl")),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    for fp in files:
-                        found.append(fp)
-                        if len(found) >= limit:
-                            return found
+        years = sorted(
+            (p for p in sessions_root.iterdir() if p.is_dir() and p.name.isdigit()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
     except OSError:
-        return found
-    return found
+        return []
+    for year_dir in years[:3]:
+        try:
+            months = sorted(
+                (p for p in year_dir.iterdir() if p.is_dir() and p.name.isdigit()),
+                key=lambda p: p.name,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for month_dir in months[:12]:
+            try:
+                days = sorted(
+                    (p for p in month_dir.iterdir() if p.is_dir() and p.name.isdigit()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for day_dir in days:
+                day_dirs.append(day_dir)
+                if len(day_dirs) >= MAX_ROLLOUT_DAY_DIRS:
+                    break
+            if len(day_dirs) >= MAX_ROLLOUT_DAY_DIRS:
+                break
+        if len(day_dirs) >= MAX_ROLLOUT_DAY_DIRS:
+            break
+
+    candidates = []
+    for day_dir in day_dirs:
+        try:
+            entries = list(day_dir.iterdir())
+        except OSError:
+            continue
+        for fp in entries:
+            if not (fp.name.startswith("rollout-") and fp.name.endswith(".jsonl")):
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                candidates.append((st.st_mtime, fp))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[:limit]
 
 
 def collect_codex_rollout_usage(codex_home, account_id="codex-work", label="codex-work", now=None):
     """Fallback: read newest token_count rate_limits snapshot from local Codex rollouts."""
     ref_now = _now_utc(now)
-    files = _find_recent_codex_rollouts(codex_home)
+    candidates = _find_recent_codex_rollouts(codex_home)
     best_ts = None
     best_limits = None
 
-    for path in files:
+    for file_mtime, path in candidates:
+        if best_ts is not None and file_mtime < best_ts.timestamp():
+            break
         try:
             size = path.stat().st_size
             with path.open("rb") as stream:
@@ -1362,10 +1460,7 @@ def collect_codex_rollout_usage(codex_home, account_id="codex-work", label="code
                 continue
             ev_ts = _parse_iso_utc(event.get("timestamp"))
             if ev_ts is None:
-                try:
-                    ev_ts = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-                except OSError:
-                    ev_ts = ref_now
+                ev_ts = datetime.fromtimestamp(file_mtime, tz=timezone.utc)
             if best_ts is None or ev_ts > best_ts:
                 best_ts = ev_ts
                 best_limits = rl
@@ -1388,8 +1483,9 @@ def collect_codex_usage(spec, now=None, home=None):
     label = spec.get("label", acc_id)
     home_dir = Path(home).expanduser() if home is not None else Path.home()
     codex_home = str(Path(spec["codex_home"]).expanduser()) if spec.get("codex_home") else str(home_dir / ".codex")
-    mode = spec.get("mode", "auto")
-    timeout = float(spec.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
+    mode = spec.get("mode") or "auto"
+    raw_timeout = spec.get("timeout_seconds")
+    timeout = DEFAULT_TIMEOUT_SECONDS if raw_timeout is None else float(raw_timeout)
 
     rpc_error = None
     if mode in ("auto", "rpc"):
@@ -1407,8 +1503,8 @@ def collect_codex_usage(spec, now=None, home=None):
                     now=now,
                     source="cli_live",
                 )
-                # If live RPC succeeded with windows or unlimited credits, return it directly.
-                if card.get("windows") or (card.get("credits") or {}).get("unlimited"):
+                # Return live RPC directly when it reports windows, unlimited credits, or a live limit-reached state.
+                if card.get("windows") or (card.get("credits") or {}).get("unlimited") or card.get("status") == "at_limit":
                     return card
                 if mode == "rpc":
                     return card
@@ -1474,6 +1570,7 @@ def _unavailable_card(
         "age_seconds": age_seconds,
         "age_text": duration(age_seconds) if age_seconds is not None else None,
         "freshness": freshness,
+        "account_limit_reached": False,
         "windows": [],
         "credits": None,
         "note": _clean_text(note, 140),
@@ -1510,8 +1607,9 @@ def normalize_usage_account(raw, now=None):
     else:
         freshness = _freshness_for_age(age_seconds, is_live=(source == "cli_live"))
 
+    raw_windows = raw.get("windows") if isinstance(raw.get("windows"), list) else []
     windows = []
-    for idx, w in enumerate((raw.get("windows") or [])[:8]):
+    for idx, w in enumerate(raw_windows[:8]):
         if not isinstance(w, dict):
             continue
         reset_dt = _parse_iso_utc(w.get("resets_at"))
@@ -1554,12 +1652,14 @@ def normalize_usage_account(raw, now=None):
     err = _clean_error_code(raw.get("error")) if raw.get("error") else None
 
     explicit_status = raw.get("status") if raw.get("status") in {"unavailable", "error"} else None
-    explicit_at_limit = raw.get("status") == "at_limit"
+    account_limit_reached = bool(raw.get("account_limit_reached") is True) or (
+        raw.get("status") == "at_limit" and not windows
+    )
     status, status_label, tone = _compute_card_status(
         windows,
         credits,
         freshness,
-        explicit_at_limit=explicit_at_limit,
+        explicit_at_limit=account_limit_reached,
         explicit_status=explicit_status,
     )
     if explicit_status == "unavailable" and raw.get("tone") in {"blue", "yellow", "slate"}:
@@ -1580,6 +1680,7 @@ def normalize_usage_account(raw, now=None):
         "age_seconds": age_seconds,
         "age_text": duration(age_seconds) if age_seconds is not None else None,
         "freshness": freshness,
+        "account_limit_reached": account_limit_reached,
         "windows": windows,
         "credits": credits,
         "note": note,

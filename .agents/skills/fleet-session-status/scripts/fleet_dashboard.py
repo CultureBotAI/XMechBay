@@ -48,6 +48,7 @@ from fleet_usage import (
     collect_usage_accounts,
     default_usage_accounts,
     normalize_usage_account,
+    parse_iso_utc,
 )
 from fleet_view import (
     CANONICAL_MECHS,
@@ -516,15 +517,9 @@ def _snapshot_reference_time(reports, fallback_now):
     latest = None
     for report in reports or ():
         obs = report.get("observed_at") if isinstance(report, dict) else None
-        if not isinstance(obs, str) or not obs.strip():
+        dt_utc = parse_iso_utc(obs)
+        if dt_utc is None:
             continue
-        try:
-            dt = datetime.fromisoformat(obs.strip().replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if dt.tzinfo is None:
-            continue
-        dt_utc = dt.astimezone(timezone.utc)
         if latest is None or dt_utc > latest:
             latest = dt_utc
     return latest or fallback_now
@@ -859,12 +854,14 @@ def build_dashboard_payload(
                 else ("🔴 " + (norm_acc.get("note") or "Usage or spend limit reached"))
             )
             prov_glyph = {"claude": "C", "agy": "A", "codex": "X"}.get(norm_acc["provider"], "?")
+            prov_short = {"claude": "Claude", "agy": "AGY", "codex": "Codex"}.get(norm_acc["provider"], "CLI")
             prov_tone = {"claude": "purple", "agy": "blue", "codex": "teal"}.get(norm_acc["provider"], "slate")
             attention.append({
                 "severity": "critical",
                 "kind": "account-usage-limit",
                 "host_key": None,
-                "mac": {"dot": "🔴", "glyph": prov_glyph, "short": norm_acc["label"], "tone": prov_tone, "detail": norm_acc["label"]},
+                "usage_id": norm_acc["id"],
+                "mac": {"dot": "🔴", "glyph": prov_glyph, "short": prov_short, "tone": prov_tone, "detail": prov_short + " · " + norm_acc["label"]},
                 "title": "Usage limit · " + norm_acc["label"],
                 "detail": detail_txt,
                 "row_id": None,
@@ -2673,15 +2670,94 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     const cards = [];
     for (const acc of accounts) {
       const pMeta = providerMeta[acc.provider] || {dot: "⚫", glyph: "?", short: acc.provider || "?", tone: "slate"};
-      const stTone = acc.tone || "slate";
-      const stDot = statusDot[stTone] || "⚫";
-      const stText = stDot + " " + (acc.status_label || acc.status || "Unknown");
+      const wins = Array.isArray(acc.windows) ? acc.windows : [];
+      const evalWins = [];
+      for (const w of wins) {
+        let resetElapsed = Boolean(w.reset_elapsed);
+        let resetCountdown = w.resets_in_text || "";
+        if (isLiveClock && w.resets_at) {
+          const rMs = Date.parse(w.resets_at);
+          if (!Number.isNaN(rMs)) {
+            const remSec = Math.floor((rMs - Date.now()) / 1000);
+            if (remSec <= 0) {
+              resetElapsed = true;
+              resetCountdown = "reset elapsed";
+            } else {
+              resetElapsed = false;
+              resetCountdown = formatCountdownJs(remSec);
+            }
+          }
+        }
+        const hasPct = typeof w.used_pct === "number" && Number.isFinite(w.used_pct);
+        const pctVal = hasPct ? Math.max(0, Math.min(100, w.used_pct)) : 0;
+        const disabled = Boolean(w.disabled);
+        const wAtLimit = Boolean((w.at_limit || (hasPct && pctVal >= 100)) && !resetElapsed && !disabled);
+        let wTone = w.tone || "slate";
+        if (resetElapsed || disabled) wTone = "slate";
+        else if (wAtLimit) wTone = "red";
+        else if (hasPct) {
+          wTone = pctVal >= 100 ? "red" : (pctVal >= 85 ? "orange" : (pctVal >= 60 ? "yellow" : "green"));
+        }
+        evalWins.push({
+          raw: w,
+          resetElapsed: resetElapsed,
+          resetCountdown: resetCountdown,
+          hasPct: hasPct,
+          pctVal: pctVal,
+          disabled: disabled,
+          atLimit: wAtLimit,
+          tone: wTone
+        });
+      }
+
+      let effFreshness = acc.freshness || "unknown";
+      let obsAgeSec = null;
+      if (isLiveClock && acc.observed_at) {
+        const obsMs = Date.parse(acc.observed_at);
+        if (!Number.isNaN(obsMs)) {
+          obsAgeSec = Math.max(0, Math.floor((Date.now() - obsMs) / 1000));
+          if (obsAgeSec >= 3600) effFreshness = "stale";
+          else if (obsAgeSec >= 300) effFreshness = "aging";
+          else effFreshness = acc.source === "cli_live" ? "live" : "fresh";
+        }
+      }
+
+      let effStatus = acc.status || "unknown";
+      let effStatusLabel = acc.status_label || acc.status || "Unknown";
+      let effTone = acc.tone || "slate";
+      if (isLiveClock && acc.status !== "unavailable" && acc.status !== "error") {
+        const activeWins = evalWins.filter(function(ew) { return !ew.disabled && !ew.resetElapsed; });
+        const activePctVals = activeWins.filter(function(ew) { return ew.hasPct; }).map(function(ew) { return ew.pctVal; });
+        const accLimit = Boolean(acc.account_limit_reached) ||
+          activeWins.some(function(ew) { return ew.atLimit; }) ||
+          Boolean(acc.credits && acc.credits.limit_reached && evalWins.length === 0);
+        if (accLimit) {
+          effStatus = "at_limit"; effStatusLabel = "At Limit"; effTone = "red";
+        } else if (activePctVals.length > 0) {
+          const maxUsed = Math.max.apply(null, activePctVals);
+          if (maxUsed >= 85) { effStatus = "near_limit"; effStatusLabel = "Near Limit"; effTone = "orange"; }
+          else if (maxUsed >= 60) { effStatus = "ok"; effStatusLabel = "Moderate"; effTone = "yellow"; }
+          else if (effFreshness === "stale") { effStatus = "stale"; effStatusLabel = "Stale"; effTone = "slate"; }
+          else { effStatus = "ok"; effStatusLabel = "OK"; effTone = "green"; }
+        } else if (acc.credits && acc.credits.unlimited) {
+          effStatus = "unlimited"; effStatusLabel = "Unlimited"; effTone = "teal";
+        } else if (evalWins.length > 0 && evalWins.every(function(ew) { return ew.resetElapsed; })) {
+          effStatus = "stale"; effStatusLabel = "Reset Elapsed"; effTone = "slate";
+        } else if (effFreshness === "stale") {
+          effStatus = "stale"; effStatusLabel = "Stale"; effTone = "slate";
+        } else {
+          effStatus = "ok"; effStatusLabel = "OK"; effTone = "green";
+        }
+      }
+
+      const stDot = statusDot[effTone] || "⚫";
+      const stText = stDot + " " + effStatusLabel;
 
       let cardCls = "usage-card";
-      if (acc.status === "at_limit") cardCls += " is-at-limit";
-      else if (acc.status === "near_limit") cardCls += " is-near-limit";
-      else if (acc.status === "stale") cardCls += " is-stale";
-      else if (acc.status === "unavailable" || acc.status === "error") cardCls += " is-unavailable";
+      if (effStatus === "at_limit") cardCls += " is-at-limit";
+      else if (effStatus === "near_limit") cardCls += " is-near-limit";
+      else if (effStatus === "stale") cardCls += " is-stale";
+      else if (effStatus === "unavailable" || effStatus === "error") cardCls += " is-unavailable";
 
       const titleKids = [
         renderSymPill({dot: pMeta.dot, glyph: pMeta.glyph, short: pMeta.short, tone: pMeta.tone, detail: pMeta.short + " CLI"}, false),
@@ -2693,73 +2769,58 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       const head = el("div", {className: "usage-head"}, [
         el("div", {className: "usage-title-wrap"}, titleKids),
         el("span", {
-          className: "sym-pill tone-" + stTone,
+          className: "sym-pill tone-" + effTone,
           title: acc.note || acc.error || stText,
           text: stText
         })
       ]);
 
       const bodyKids = [];
-      const wins = Array.isArray(acc.windows) ? acc.windows : [];
-      if (wins.length > 0) {
+      if (evalWins.length > 0) {
         const winList = el("div", {className: "usage-windows"});
-        for (const w of wins) {
-          let resetElapsed = Boolean(w.reset_elapsed);
-          let resetCountdown = w.resets_in_text || "";
-          if (isLiveClock && w.resets_at) {
-            const rMs = Date.parse(w.resets_at);
-            if (!Number.isNaN(rMs)) {
-              const remSec = Math.floor((rMs - Date.now()) / 1000);
-              if (remSec <= 0) {
-                resetElapsed = true;
-                resetCountdown = "reset elapsed";
-              } else {
-                resetElapsed = false;
-                resetCountdown = formatCountdownJs(remSec);
-              }
-            }
-          }
-          const hasPct = typeof w.used_pct === "number" && Number.isFinite(w.used_pct);
-          const pctVal = hasPct ? Math.max(0, Math.min(100, w.used_pct)) : 0;
-          const pctStr = hasPct ? ((pctVal === Math.floor(pctVal) ? String(Math.floor(pctVal)) : pctVal.toFixed(1)) + "%") : "—";
+        for (const ew of evalWins) {
+          const w = ew.raw;
+          const pctStr = ew.hasPct ? ((ew.pctVal === Math.floor(ew.pctVal) ? String(Math.floor(ew.pctVal)) : ew.pctVal.toFixed(1)) + "%") : "—";
           const remStr = (typeof w.remaining_pct === "number" && Number.isFinite(w.remaining_pct))
             ? ((w.remaining_pct === Math.floor(w.remaining_pct) ? String(Math.floor(w.remaining_pct)) : w.remaining_pct.toFixed(1)) + "% left")
             : "";
 
-          let wTone = w.tone || "slate";
-          if (resetElapsed || w.disabled) wTone = "slate";
-          const barWidth = hasPct ? (pctVal === 0 ? 0 : Math.min(100, Math.max(2, Math.round(pctVal)))) : 0;
+          const barWidth = ew.hasPct ? (ew.pctVal === 0 ? 0 : Math.min(100, Math.max(2, Math.round(ew.pctVal)))) : 0;
           const resetClock = w.resets_at ? formatResetClock(w.resets_at, !isLiveClock) : "";
           let resetLabel = "";
-          if (resetElapsed) {
+          if (ew.resetElapsed) {
             resetLabel = "reset elapsed";
-          } else if (resetCountdown) {
-            resetLabel = "resets " + resetCountdown + (resetClock ? " (" + resetClock + ")" : "");
+          } else if (ew.resetCountdown) {
+            resetLabel = "resets " + ew.resetCountdown + (resetClock ? " (" + resetClock + ")" : "");
           } else if (resetClock) {
             resetLabel = "resets " + resetClock;
           }
-          const winTitle = w.label + ": " + pctStr + " used" +
+          const winTitle = w.label + ": " + (ew.hasPct ? (pctStr + " used") : "usage unknown") +
             (remStr ? " (" + remStr + ")" : "") +
             (w.resets_at ? " · resets " + formatUtc(w.resets_at) : "");
+
+          const meterTrack = ew.hasPct
+            ? el("div", {
+                className: "usage-bar-track",
+                role: "meter",
+                "aria-label": winTitle,
+                "aria-valuemin": "0",
+                "aria-valuemax": "100",
+                "aria-valuenow": String(ew.pctVal)
+              }, [
+                el("div", {className: "usage-bar-fill usage-" + ew.tone, style: "width:" + barWidth + "%"})
+              ])
+            : null;
 
           winList.appendChild(el("div", {className: "usage-win", title: winTitle}, [
             el("div", {className: "usage-win-top"}, [
               el("span", {className: "usage-win-label", text: w.label}),
               el("span", {className: "usage-win-stats"}, [
                 el("span", {className: "usage-win-pct", text: pctStr}),
-                resetLabel ? el("span", {className: "usage-win-reset" + (resetElapsed ? " is-elapsed" : ""), text: resetLabel}) : null
+                resetLabel ? el("span", {className: "usage-win-reset" + (ew.resetElapsed ? " is-elapsed" : ""), text: resetLabel}) : null
               ])
             ]),
-            el("div", {
-              className: "usage-bar-track",
-              role: "meter",
-              "aria-label": winTitle,
-              "aria-valuemin": "0",
-              "aria-valuemax": "100",
-              "aria-valuenow": hasPct ? String(pctVal) : "0"
-            }, [
-              el("div", {className: "usage-bar-fill usage-" + wTone, style: "width:" + barWidth + "%"})
-            ])
+            meterTrack
           ]));
         }
         bodyKids.push(winList);
@@ -2769,12 +2830,12 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         bodyKids.push(el("div", {className: "usage-empty-note", text: emptyText}));
       }
 
-      const noteAlreadyCoversCredits = wins.length === 0 &&
+      const noteAlreadyCoversCredits = evalWins.length === 0 &&
         acc.note &&
         acc.credits &&
         acc.credits.summary &&
         acc.note.toLowerCase().includes(acc.credits.summary.toLowerCase());
-      if (acc.credits && acc.credits.summary && !noteAlreadyCoversCredits && (wins.length > 0 || acc.note)) {
+      if (acc.credits && acc.credits.summary && !noteAlreadyCoversCredits && (evalWins.length > 0 || acc.note)) {
         bodyKids.push(el("div", {
           className: "usage-credits" + (acc.credits.limit_reached ? " is-limit-reached" : ""),
           text: acc.credits.summary
@@ -2783,16 +2844,16 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
       const srcTxt = sourceNames[acc.source] || acc.source || "Unknown";
       let ageLabel = "";
-      if (acc.freshness === "live") {
+      if (effFreshness === "live") {
         const rel = isLiveClock && acc.observed_at ? relAge(acc.observed_at) : "";
         ageLabel = rel && rel !== "just now" ? ("live · " + rel) : "live";
       } else if (isLiveClock && acc.observed_at) {
-        ageLabel = "observed " + (relAge(acc.observed_at) || "just now");
+        ageLabel = (effFreshness === "stale" ? "stale · " : "") + "observed " + (relAge(acc.observed_at) || "just now");
       } else if (acc.age_text) {
-        ageLabel = "observed " + acc.age_text + " ago";
+        ageLabel = (effFreshness === "stale" ? "stale · " : "") + "observed " + acc.age_text + " ago";
       }
-      const isStaleMeta = acc.freshness === "stale";
-      const metaRight = (wins.length > 0 && acc.note) ? acc.note : (acc.error && acc.status === "error" ? acc.error : "");
+      const isStaleMeta = effFreshness === "stale";
+      const metaRight = (evalWins.length > 0 && acc.note) ? acc.note : (acc.error && effStatus === "error" ? acc.error : "");
       const meta = el("div", {className: "usage-meta"}, [
         el("span", {
           className: isStaleMeta ? "is-stale-tag" : "",
@@ -2802,7 +2863,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         metaRight ? el("span", {text: metaRight}) : null
       ]);
 
-      cards.push(el("article", {className: cardCls, "data-usage-id": acc.id}, [head].concat(bodyKids, [meta])));
+      cards.push(el("article", {className: cardCls, id: "usage-card-" + acc.id, "data-usage-id": acc.id}, [head].concat(bodyKids, [meta])));
     }
     strip.replaceChildren.apply(strip, cards);
   }
@@ -3435,6 +3496,12 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         onClick: function() {
           if (item.row_id) {
             jumpToSessionRow(item.row_id);
+          } else if (item.kind === "account-usage-limit") {
+            const target = (item.usage_id ? document.getElementById("usage-card-" + item.usage_id) : null) ||
+              document.getElementById("usage-strip");
+            if (target && typeof target.scrollIntoView === "function") {
+              target.scrollIntoView({behavior: "smooth", block: "center"});
+            }
           }
         }
       }, [
@@ -4417,7 +4484,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   setInterval(function() {
     updateHeader();
     usageTickCount = (usageTickCount + 1) % 15;
-    if (usageTickCount === 0 && payload.mode === "live" && !STATIC_EXPORT) {
+    if (usageTickCount === 0 && payload.mode === "live" && !STATIC_EXPORT && window.location.protocol !== "file:") {
       renderUsageStrip();
     }
     const cd = document.getElementById("autorefresh-countdown");

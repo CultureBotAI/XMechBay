@@ -46,6 +46,9 @@ class FleetUsageValidationTests(unittest.TestCase):
             [{"id": "a", "provider": "agy", "binary": "relative/agy"}],
             [{"id": "a", "provider": "claude", "mode": "rollout"}],
             [{"id": "a", "provider": "codex", "mode": "bogus"}],
+            [{"id": "a", "provider": "codex", "mode": None}],
+            [{"id": "a", "provider": "agy", "timeout_seconds": None}],
+            [{"id": "a", "provider": "claude", "config_dir": None}],
             [{"id": "a", "provider": "agy", "timeout_seconds": 0.2}],
             [{"id": "a", "provider": "agy", "timeout_seconds": 99}],
             [{"id": "a", "provider": "claude", "enabled": "yes"}],
@@ -469,6 +472,162 @@ class CodexUsageParserAndCollectorTests(unittest.TestCase):
                 else:
                     os.environ["PATH"] = old_path
             self.assertEqual([s["id"] for s in specs], ["claude-work", "claude-personal", "agy-work", "codex-work"])
+
+    def test_pr283_review_regressions_iso_claude_extra_agy_zero_codex_precedence_and_rollouts(self):
+        # #290: Python 3.9 ISO-8601 parser handles RFC3339Nano, 1-2 digit fractions, lowercase z, compact offsets
+        expected = datetime(2026, 6, 15, 16, 0, 0, 123456, tzinfo=timezone.utc)
+        self.assertEqual(USAGE.parse_iso_utc("2026-06-15T16:00:00.123456789Z"), expected)
+        self.assertEqual(
+            USAGE.parse_iso_utc("2026-06-15T16:00:00.5z"),
+            datetime(2026, 6, 15, 16, 0, 0, 500000, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            USAGE.parse_iso_utc("2026-06-15T09:00:00-0700"),
+            datetime(2026, 6, 15, 16, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertIsNone(USAGE.parse_iso_utc("2026-06-15T16:00:00"))  # naive rejected
+
+        # #293: disabled or exhausted Claude extra_usage must NOT promote healthy or elapsed accounts to at_limit
+        disabled_extra = {
+            "cachedUsageUtilization": {
+                "fetchedAtMs": (self.now - timedelta(minutes=1)).timestamp() * 1000,
+                "utilization": {
+                    "limits": [
+                        {"kind": "session", "is_active": True, "percent": 10, "resets_at": (self.now + timedelta(hours=4)).isoformat()}
+                    ],
+                    "extra_usage": {"is_enabled": False, "disabled_reason": "out_of_credits"},
+                },
+            }
+        }
+        card_dis = USAGE.parse_claude_usage_payload(disabled_extra, account_id="claude-work", label="claude-work", now=self.now)
+        self.assertEqual(card_dis["status"], "ok")
+        self.assertEqual(card_dis["tone"], "green")
+        self.assertFalse(card_dis["credits"]["limit_reached"])
+        self.assertEqual(card_dis["credits"]["summary"], "Extra usage: off")
+
+        enabled_exhausted_with_headroom = {
+            "cachedUsageUtilization": {
+                "fetchedAtMs": (self.now - timedelta(minutes=1)).timestamp() * 1000,
+                "utilization": {
+                    "limits": [
+                        {"kind": "session", "is_active": True, "percent": 15, "resets_at": (self.now + timedelta(hours=4)).isoformat()}
+                    ],
+                    "extra_usage": {"is_enabled": True, "spend_limit_reached": True, "credits_can_pay": "no"},
+                },
+            }
+        }
+        card_head = USAGE.parse_claude_usage_payload(enabled_exhausted_with_headroom, account_id="claude-work", label="claude-work", now=self.now)
+        self.assertEqual(card_head["status"], "ok")
+        self.assertEqual(card_head["tone"], "green")
+        self.assertTrue(card_head["credits"]["limit_reached"])
+
+        # #286: /usage in missing-cache guidance note must not be redacted to [path]
+        missing_cache = USAGE.parse_claude_usage_payload({}, account_id="claude-work", label="claude-work", now=self.now)
+        self.assertIn("/usage", missing_cache["note"])
+        self.assertNotIn("[path]", missing_cache["note"])
+
+        # #294: AGY zero credit_amount preserved; empty quota + claimable_count 0 stays No Quota Summary
+        agy_zero_cred = USAGE.parse_agy_usage_output(
+            json.dumps({"plan_name": "Pro", "groups": [], "credits": {"credit_amount": 0}}),
+            "", 0, now=self.now,
+        )
+        self.assertEqual(agy_zero_cred["credits"]["balance"], "0")
+        self.assertFalse(agy_zero_cred["credits"]["has_credits"])
+        self.assertIn("AI credits: 0", agy_zero_cred["credits"]["summary"])
+
+        agy_empty_zero_resets = USAGE.parse_agy_usage_output(
+            json.dumps({"plan_name": "Enterprise", "groups": [], "banked_resets": {"claimable_count": 0}}),
+            "", 0, now=self.now,
+        )
+        self.assertEqual(agy_empty_zero_resets["status"], "unavailable")
+        self.assertEqual(agy_empty_zero_resets["status_label"], "No Quota Summary")
+        self.assertEqual(agy_empty_zero_resets["tone"], "blue")
+
+        # #297: normalize_usage_account handles non-list windows and clears elapsed at_limit cards
+        bad_wins = USAGE.normalize_usage_account(
+            {"id": "claude-work", "provider": "claude", "windows": 123, "source": "snapshot"},
+            now=self.now,
+        )
+        self.assertEqual(bad_wins["windows"], [])
+        elapsed_at_limit = USAGE.normalize_usage_account(
+            {
+                "id": "claude-work",
+                "provider": "claude",
+                "status": "at_limit",
+                "source": "local_cache",
+                "observed_at": (self.now - timedelta(hours=3)).isoformat(),
+                "windows": [
+                    {"id": "session", "label": "5h Session", "kind": "session", "used_pct": 100, "resets_at": (self.now - timedelta(minutes=10)).isoformat()}
+                ],
+            },
+            now=self.now,
+        )
+        self.assertEqual(elapsed_at_limit["status"], "stale")
+        self.assertEqual(elapsed_at_limit["status_label"], "Reset Elapsed")
+        self.assertEqual(elapsed_at_limit["tone"], "slate")
+
+        # #287 & #288 & #285: Codex live at_limit RPC is NOT overwritten by stale rollout cache;
+        # rollout fallback finds active multi-day session sorted globally by mtime
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home = tmp_path / ".codex"
+            old_day = codex_home / "sessions/2026/06/10"
+            new_day = codex_home / "sessions/2026/06/15"
+            old_day.mkdir(parents=True)
+            new_day.mkdir(parents=True)
+
+            # Active multi-day rollout started 5 days ago, updated most recently (highest mtime)
+            active_old = old_day / "rollout-2026-06-10T08-00-00-active.jsonl"
+            active_old.write_text(
+                json.dumps({
+                    "timestamp": "2026-06-15T11:58:00.123456789Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "plan_type": "plus",
+                            "primary": {"used_percent": 44, "window_minutes": 300, "resets_at": int((self.now + timedelta(hours=3)).timestamp())},
+                        },
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            # 10 newer-day empty sessions with older mtimes than active_old
+            t_older = self.now.timestamp() - 600
+            for idx in range(10):
+                empty_r = new_day / f"rollout-2026-06-15T11-0{idx % 10}-00-empty-{idx}.jsonl"
+                empty_r.write_text(json.dumps({"type": "session_meta", "payload": {}}) + "\n", encoding="utf-8")
+                os.utime(empty_r, (t_older - idx, t_older - idx))
+            os.utime(active_old, (self.now.timestamp() - 10, self.now.timestamp() - 10))
+
+            fb = USAGE.collect_codex_rollout_usage(codex_home, now=self.now)
+            self.assertIsNotNone(fb)
+            self.assertEqual(fb["windows"][0]["used_pct"], 44.0)
+
+            # Live at_limit RPC (no windows, spendControlReached=True) must NOT be overwritten by active_old rollout
+            fake_codex_limit = tmp_path / "codex-limit"
+            fake_codex_limit.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('id') == 1:\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}), flush=True)\n"
+                "    elif msg.get('id') == 2:\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':2,'result':{'ordinaryUsageAllowed':False,'rateLimits':{'limitId':'codex','planType':'business','primary':None,'secondary':None,'credits':{'hasCredits':False,'unlimited':False,'balance':'0'},'spendControlReached':True,'rateLimitReachedType':'workspace_member_usage_limit_reached'}}}), flush=True)\n"
+                "        break\n",
+                encoding="utf-8",
+            )
+            fake_codex_limit.chmod(stat.S_IRWXU)
+            live_lim = USAGE.collect_codex_usage(
+                {"id": "codex-work", "label": "codex-work", "provider": "codex", "binary": str(fake_codex_limit), "codex_home": str(codex_home), "mode": "auto"},
+                now=self.now,
+            )
+            self.assertEqual(live_lim["source"], "cli_live")
+            self.assertEqual(live_lim["status"], "at_limit")
+            self.assertEqual(live_lim["tone"], "red")
+            self.assertTrue(live_lim["account_limit_reached"])
 
 
 if __name__ == "__main__":

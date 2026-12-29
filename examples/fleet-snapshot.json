@@ -238,7 +238,7 @@
         {"id": "weekly-all", "label": "7d All Models", "kind": "weekly", "used_pct": 31, "window_minutes": 10080, "resets_at": "2026-01-06T00:00:00+00:00"}
       ],
       "credits": {"unlimited": false, "enabled": false, "limit_reached": false, "summary": "Extra usage: off"},
-      "note": "Local cache is 1h45m old"
+      "note": "Updates when a Claude session polls /usage"
     },
     {
       "id": "agy-work",
