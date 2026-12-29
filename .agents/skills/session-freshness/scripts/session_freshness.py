@@ -59,6 +59,8 @@ RUNTIMES = ("node", "nodejs", "bash", "zsh", "sh")
 LAUNCHERS = {"codex-work": "codex", "codex-personal": "codex", "claude-work": "claude", "claude-personal": "claude"}
 SERVICES = ("app-server", "app-server-daemon", "remote-control", "mic-serve", "mcp")
 SERVICE_ACTIONS = ("serve", "start", "run", "proxy", "daemon")
+DAEMON_ACTIONS = ("bootstrap", "start", "restart", "stop", "update", "pid-update-loop", "version", "help",
+                  "enable-remote-control", "disable-remote-control")
 SOURCES = ("cwd", "log", "named")
 SESSION_STATES = ("read", "partial", "failed", "not_requested")
 COUNTS = ("behind_cached", "ahead_cached", "unpushed", "uncommitted_tracked", "untracked")
@@ -348,7 +350,9 @@ def is_service(words):
     """
     if not words or words[0] not in SERVICES:
         return False
-    rest = words[2:] if len(words) > 1 and words[1] in SERVICE_ACTIONS else words[1:]
+    rest = words[1:]
+    if rest and rest[0] in SERVICE_ACTIONS:
+        rest = rest[2:] if rest[0] == "daemon" and rest[1:2] and rest[1] in DAEMON_ACTIONS else rest[1:]
     option = [len(word) > 1 and word.startswith("-") for word in rest]
     return all(option[index] or index > 0 and option[index - 1] for index in range(len(rest)))
 
