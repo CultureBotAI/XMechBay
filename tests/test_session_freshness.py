@@ -221,6 +221,8 @@ class FolderFactsTests(unittest.TestCase):
         base = Path(self.tmp.name).resolve()
         home = mock.patch.dict(os.environ, {"HOME": str(base / "home"), "XDG_CONFIG_HOME": str(base / "home/.config")})
         (base / "home").mkdir()
+        # Many machines, GitHub's runners among them, configure Git LFS for every repository.
+        (base / "home/.gitconfig").write_text('[filter "lfs"]\n\tclean = false\n\tprocess = false\n')
         home.start()
         self.addCleanup(home.stop)
         self.origin, self.seed, self.session = base / "origin.git", base / "seed", base / "session"
@@ -342,7 +344,7 @@ class FolderFactsTests(unittest.TestCase):
         real = SF.run_git
 
         def slow(folder, *args, **kwargs):
-            return None if args and args[0] == "ls-files" else real(folder, *args, **kwargs)
+            return None if args[:2] == ("ls-files", "--others") else real(folder, *args, **kwargs)
 
         with mock.patch.object(SF, "run_git", slow):
             result = SF.folder_facts(str(self.session))
