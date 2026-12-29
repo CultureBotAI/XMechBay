@@ -226,6 +226,47 @@ class VpnCanaryTests(unittest.TestCase):
             allowed.add("__CF_USER_TEXT_ENCODING")
         self.assertFalse(set(env["names"]) - allowed)
 
+    def expired_command(self, child, signals, error):
+        # Force expiry before the first read and skip the real grace period.
+        # Both the child and group signals are synthetic.
+        with mock.patch.object(vpn.subprocess, "Popen", return_value=child), \
+                mock.patch.object(vpn.selectors, "DefaultSelector"), \
+                mock.patch.object(vpn.time, "monotonic", side_effect=[0, 1, 2, 5]), \
+                mock.patch.object(vpn.os, "killpg", side_effect=signals) as send_signal:
+            with self.assertRaises(error) as raised:
+                vpn.command(["synthetic"], 0)
+        child.stdout.close.assert_called_once_with()
+        return [call.args[1] for call in send_signal.call_args_list], raised.exception
+
+    def test_interrupt_refusal_reaps_exited_launcher_and_keeps_original_error(self):
+        for first in (True, False):
+            with self.subTest(initial_interrupt=first):
+                child = mock.Mock(pid=1234)
+                child.poll.return_value = 0
+                signals = [] if first else [None]
+                calls, error = self.expired_command(
+                    child, signals + [PermissionError(), ProcessLookupError()], vpn.CanaryError)
+                self.assertIn("deadline", str(error))
+                child.poll.assert_called_once_with()
+                child.wait.assert_called_once_with(timeout=5)
+                self.assertEqual(calls, [signal.SIGINT, 0] if first else
+                                 [signal.SIGINT, signal.SIGKILL, 0])
+
+    def test_refusal_with_live_launcher_or_surviving_group_still_fails(self):
+        for code in (None, 0):
+            with self.subTest(returncode=code):
+                child = mock.Mock(pid=1234)
+                child.poll.return_value = code
+                refusal = PermissionError()
+                calls, error = self.expired_command(child, [refusal, None], PermissionError)
+                self.assertIs(error, refusal)
+                self.assertEqual(calls, [signal.SIGINT] if code is None else [signal.SIGINT, 0])
+
+    def test_pipe_closed_when_bounded_wait_fails(self):
+        child = mock.Mock(pid=1234)
+        child.wait.side_effect = vpn.subprocess.TimeoutExpired("synthetic", 5)
+        self.expired_command(child, [ProcessLookupError()], vpn.subprocess.TimeoutExpired)
+
     def test_command_timeout_is_bounded(self):
         with self.assertRaises(vpn.CanaryError):
             vpn.command([sys.executable, "-c", "import time; time.sleep(30)"], 0.1)

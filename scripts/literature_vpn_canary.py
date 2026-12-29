@@ -180,6 +180,26 @@ def require_absent(config):
         raise CanaryError("Target already cached; choose fresh synthetic bytes")
 
 
+def signal_owned_group(child, sig):
+    """Return false only when the original command group is gone."""
+    try:
+        os.killpg(child.pid, sig)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Darwin can refuse either signal to a group whose only member is
+        # an unreaped launcher. After reaping, only probe for disappearance.
+        # Another process could reuse the PID, so never signal it again.
+        if child.poll() is None:
+            raise
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError:
+            return False
+        raise
+    return True
+
+
 def command(args, timeout):
     """Bound stdout and process lifetime; retain no stderr/provider diagnostics."""
     def reset_interrupt():
@@ -223,40 +243,20 @@ def command(args, timeout):
     except subprocess.TimeoutExpired:
         raise CanaryError("Command deadline exceeded") from None
     finally:
-        if not completed:
-            # Issue #62: a launcher can exit while its own descendants retain
-            # the pipe. Do not poll/reap that launcher before group cleanup:
-            # its unreaped PID prevents this group ID being reused meanwhile.
-            try:
-                os.killpg(child.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            else:
+        try:
+            # Keep the launcher unreaped until group cleanup. Descendants
+            # can retain the output pipe after the launcher exits.
+            if not completed and signal_owned_group(child, signal.SIGINT):
                 # The workflow's Drive child has its own session. SIGINT lets
                 # the workflow clean that child up before forced termination.
                 grace, wall_grace = time.monotonic() + 2, time.time() + 2
                 while min(grace - time.monotonic(), wall_grace - time.time()) > 0:
                     time.sleep(min(0.05, max(0, grace - time.monotonic()),
                                    max(0, wall_grace - time.time())))
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    # Darwin can report EPERM for a group containing only the
-                    # unreaped launcher zombie. Reap only after that refusal;
-                    # accept it only if the group then demonstrably disappears.
-                    # Never send a second signal to a potentially reused PID.
-                    if child.poll() is None:
-                        raise
-                    try:
-                        os.killpg(child.pid, 0)
-                    except ProcessLookupError:
-                        pass
-                    else:
-                        raise
-        child.wait(timeout=5)
-        child.stdout.close()
+                signal_owned_group(child, signal.SIGKILL)
+            child.wait(timeout=5)
+        finally:
+            child.stdout.close()
 
 
 def connected(raw):
