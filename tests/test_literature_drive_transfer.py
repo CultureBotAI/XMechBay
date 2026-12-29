@@ -258,6 +258,63 @@ class DriveTransferTests(unittest.TestCase):
         return ("sync", "--publish-limit", str(limit), "--recovery-plan", str(path),
                 "--recovery-sha256", hashlib.sha256(raw).hexdigest())
 
+    def test_receive_one_is_local_only_and_resumes_with_unpublished_work(self):
+        held = self.add("worker", payload=b"pending review")
+        pdf = self.add("central", payload=b"on demand")
+        abstract = self.add("central", kind="abstract", payload=b"cached text")
+        self.sync("central")
+        baseline = self.cloud_snapshot()
+        hub_head, keys = self.verified_head("central")
+        worker = self.store("worker")
+        pending = self.store_module.record_hash(held)
+        for count, status in ((1, "partial"), (2, "ok"), (2, "ok")):
+            result = self.cli("worker", "receive", "--limit", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt["status"], status)
+            self.assertEqual(receipt["scope"], "incoming-only")
+            self.assertEqual(receipt["hub_manifest_sha256"], hub_head)
+            self.assertEqual(receipt["remaining_incoming_records"], 2 - count)
+            self.assertEqual(receipt["remaining_publication_records"], 1)
+            self.assertEqual(receipt["excluded_outgoing"], 1)
+            self.assertEqual(receipt["added_to_manifest"], 0)
+            self.assertEqual(receipt["uploaded_objects"], 0)
+            self.assertFalse(any(k.startswith("upload") for k in receipt["transfer_calls"]))
+            self.assertEqual(set(worker.records()), {pending, *keys[:count]})
+            self.assertEqual(self.cloud_snapshot(), baseline)
+        self.assertEqual(worker.object_path(abstract["object_sha256"]).read_bytes(), b"cached text")
+        self.assertFalse(worker.has_object_file(pdf["object_sha256"]))
+
+    def test_receive_refuses_unsafe_modes_and_missing_hub(self):
+        self.add("worker")
+        for node, args in (("worker", []), ("worker", ["--limit", "0"]), ("worker", ["--limit", "101"]),
+                           ("worker", ["--limit", "1", "--publish-limit", "1"]),
+                           ("worker", ["--limit", "1", "--recovery-plan", "example"]),
+                           ("central", ["--limit", "1"]), ("worker", ["--limit", "1"])):
+            with self.subTest(node=node, args=args):
+                self.assertNotEqual(self.cli(node, "receive", *args).returncode, 0)
+                self.assertEqual(self.cloud_snapshot(), {})
+        for mode in ({"receive_limit": True}, {"receive_limit": 1, "plan_path": self.source},
+                     {"receive_limit": 1, "selected": "0"*64}, {"receive_limit": 1, "publish_limit": 1}):
+            with self.assertRaises(self.transfer.TransferError):
+                self.transfer.run(self.configs["worker"], operation="receive", **mode)
+
+    def test_receive_keeps_existing_manifest_and_forbids_transport_writes(self):
+        self.recovery_setup()
+        baseline = self.cloud_snapshot()
+        result = self.cli("worker", "receive", "--limit", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["status"], "ok")
+        self.assertEqual(receipt["excluded_outgoing"], 1)
+        self.assertEqual(receipt["manifest_sha256"], self.verified_head("worker")[0])
+        self.assertEqual(self.cloud_snapshot(), baseline)
+        transport = self.transfer.RcloneTransport(self.transfer.validate_config(self.configs["worker"]), self.base)
+        transport.receive_only = True
+        for command in ("copyto", "copy", "delete"):
+            with self.assertRaisesRegex(self.transfer.TransferError, "refuses remote writes"):
+                transport.run([command], io.BytesIO(), 1)
+
     def test_recovery_outgoing_canary(self):
         base, selected = self.recovery_setup()
         self.add("worker", payload=b"never approved")

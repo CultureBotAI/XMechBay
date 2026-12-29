@@ -347,6 +347,8 @@ def persisted(path, raw):
 
 
 class RcloneTransport:
+    receive_only = False
+
     def __init__(self, config, state):
         self.config, self.state = config, state
         self.deadline = time.monotonic() + config["run_timeout_seconds"]
@@ -373,6 +375,8 @@ class RcloneTransport:
         inspect_auth(self.config)
 
     def run(self, args, output, limit):
+        if self.receive_only and args[0] not in ("cat", "lsjson"):
+            raise TransferError("Receive mode refuses remote writes")
         action = {"cat": "read", "lsjson": "list", "copyto": "upload", "copy": "batch"}[args[0]]
         if action != "list":
             section = args[1 if action == "read" else 2].partition(":")[2].split("/")[0]
@@ -752,11 +756,16 @@ def recovery_queue(plan, local, own, peers):
     return queue
 
 
-def bounded_exchange(config, module, store, transport, state, limit, receipt, *, recovery=None):
+def bounded_exchange(config, module, store, transport, state, limit, receipt, *, recovery=None,
+                     receive_only=False):
     """Advance at most limit distinct records from this snapshot. Each published
     unit has its own read-back head, so later failure cannot roll it back."""
     hub = config["role"] == "hub"
     node = config["node"]
+    if receive_only:
+        if hub or recovery is not None:
+            raise TransferError("Receive mode requires a cache without a publication plan")
+        transport.receive_only = True
     local = checked_records(module, store.records())
     own_hashes, head = read_manifest_head(transport, node)
     own, peers = set(own_hashes), set()
@@ -765,6 +774,8 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
     peers_to_read = config["peers"] if hub else [config["hub"]]
     for peer in peers_to_read:
         hashes, peer_head = read_manifest_head(transport, peer)
+        if receive_only and peer_head is None:
+            raise TransferError("Receive mode requires a verified hub head")
         if recovery is not None and peer_head is None:
             raise TransferError("Recovery requires a verified hub head")
         peers.update(hashes)
@@ -806,7 +817,10 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
     # Recover the node's prior publication first, especially a restored hub.
     # A forwarded peer record consumes one unit for both import and publication.
     restore = incoming & own
-    queue = sorted(restore) + sorted((incoming | outgoing) - restore)
+    eligible = incoming if receive_only else incoming | outgoing
+    queue = sorted(restore) + sorted(eligible - restore)
+    if receive_only:
+        receipt.update(excluded_outgoing=len(outgoing), hub_manifest_sha256=parsed(peer_head)["manifest_sha256"])
     detached = {}
     if recovery is not None:
         # Do not confuse missing bytes with a completed record or consume the
@@ -867,6 +881,8 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
                 # Only already-installed metadata was included in this index.
                 incoming.difference_update(missing_payloads.get(obj, ()))
             receipt.update(catalog_records=len(local), remaining_incoming_records=len(incoming))
+        if receive_only:
+            continue
         if sha in outgoing:
             inherited = unchecked_records & own
             if inherited:
@@ -903,7 +919,7 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
                 receipt["recovery_remaining"] -= 1
     if recovery is not None:
         return "partial" if receipt["recovery_remaining"] else "ok"
-    if not incoming and not outgoing:
+    if not incoming and (receive_only or not outgoing):
         # A settled bounded run must also resolve any advertised record for
         # which the provider supplied no strong hash. Defer this fallback
         # until after progress is durable, even on a cold provider.
@@ -915,6 +931,8 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
                 if not have_object(store, record):
                     raise TransferError("Completed snapshot lacks its required local object")
                 verified_local_objects.add(obj)
+    if receive_only:
+        return "partial" if incoming else "ok"
     if head is None:
         receipt["manifest_sha256"], _ = publish_manifest(transport, node, own, None)
     return "partial" if incoming or outgoing else "ok"
@@ -1077,13 +1095,19 @@ def logged_attempt(state, receipt, wait_seconds):
 
 
 def run(config, operation="sync", selected=None, identifier=None, kind=None, sha256=None,
-        transport_factory=RcloneTransport, *, publish_limit=None, plan_path=None, plan_sha256=None):
+        transport_factory=RcloneTransport, *, publish_limit=None, plan_path=None, plan_sha256=None,
+        receive_limit=None):
     config = inspect_inputs(config, verify_runtime=True)
     if Path(__file__).absolute() != Path(config["release"]) / FILES[0]:
         raise TransferError("Mutations must execute the pinned runtime")
     module = runtime_store(config)
-    if operation not in ("sync", "get"):
+    if operation not in ("sync", "get", "receive"):
         raise TransferError("Invalid operation")
+    if operation == "receive" or receive_limit is not None:
+        if (operation != "receive" or config["role"] != "cache" or type(receive_limit) is not int
+                or not 1 <= receive_limit <= MAX_PUBLISH_LIMIT
+                or any(x is not None for x in (selected, publish_limit, plan_path, plan_sha256))):
+            raise TransferError("Invalid receive-only request")
     if publish_limit is not None and (operation != "sync" or selected is not None
                                       or type(publish_limit) is not int or not 1 <= publish_limit <= MAX_PUBLISH_LIMIT):
         raise TransferError("Invalid periodic publication limit")
@@ -1102,11 +1126,14 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
     state = store.root / ".drive-transfer"
     state.mkdir(mode=0o700, exist_ok=True)
     private_directory(state)
-    wait = config["lock_wait_seconds"] if publish_limit is not None else 0
+    limit = receive_limit if operation == "receive" else publish_limit
+    wait = config["lock_wait_seconds"] if limit is not None else 0
     receipt = {"schema_version": 1, "node": config["node"], "operation": operation,
                "started_at": utc_now(), "status": "failed", "lock_wait_limit": wait}
     if publish_limit is not None:
         receipt.update(scope="bounded-catalog", publish_limit=publish_limit)
+    if operation == "receive":
+        receipt.update(scope="incoming-only", receive_limit=receive_limit)
     if recovery is not None:
         receipt.update(scope="approved-outgoing", plan_sha256=plan_sha256)
     with logged_attempt(state, receipt, wait):
@@ -1138,10 +1165,10 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
             transport = transport_factory(config, state)
             if operation == "get":
                 result = retrieve(config, module, store, transport, state, identifier, kind, sha256)
-            elif publish_limit is not None:
+            elif limit is not None:
                 try:
-                    status = bounded_exchange(config, module, store, transport, state, publish_limit, receipt,
-                                              recovery=recovery)
+                    status = bounded_exchange(config, module, store, transport, state, limit, receipt,
+                                              recovery=recovery, receive_only=operation == "receive")
                 finally:
                     receipt["transferred_bytes"] = transport.transferred
                 receipt["status"] = status
@@ -1162,6 +1189,8 @@ def main(argv=None):
     parser.add_argument("--config", required=True, type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")
+    receive = commands.add_parser("receive", allow_abbrev=False, help="Import a bounded cache update without publishing")
+    receive.add_argument("--limit", required=True, type=int, dest="receive_limit")
     sync = commands.add_parser("sync")
     selection = sync.add_mutually_exclusive_group()
     selection.add_argument("--record-sha256")
@@ -1183,6 +1212,7 @@ def main(argv=None):
             result = run(config, args.command, selected=getattr(args, "record_sha256", None),
                          identifier=getattr(args, "id", None), kind=getattr(args, "kind", None),
                          sha256=getattr(args, "sha256", None), publish_limit=getattr(args, "publish_limit", None),
+                         receive_limit=getattr(args, "receive_limit", None),
                          plan_path=getattr(args, "recovery_plan", None),
                          plan_sha256=getattr(args, "recovery_sha256", None))
         print(json.dumps(result, sort_keys=True))

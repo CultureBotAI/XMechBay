@@ -182,6 +182,32 @@ run. No MD5 fallback or deletion is performed. Records added by concurrent publi
 captured manifests are left for a later sync. Empty catalogs need no records
 directory. A cold catalog may require substantially more reads.
 
+### Receiving without publishing
+
+On a cache that must keep local acquisitions private until separate review,
+use `receive --limit N` with the pinned transport. The cache reads a verified
+hub manifest and any existing cache manifest. Each run imports up to N
+missing catalog records or required abstracts. Other payloads stay on demand.
+The next run discovers progress from the installed records and objects.
+Only remote reads and listings are allowed. A cache with no previous
+publication leaves its remote head absent.
+
+For this schedule use `--receive-limit N` on the installer for the plan,
+preparation and activation. Use the same positive integer throughout.
+Qualify the exact receive command first, starting with one unit. Verify the
+installed bytes, unchanged cache head and zero uploads. The loaded job's
+final three arguments must be `receive --limit N`. Keep any legacy job
+backed up and unloaded during activation. An ordinary `sync` can publish
+unreviewed local records, including when its publication limit is one.
+
+Receipts have scope `incoming-only`. The field `hub_manifest_sha256` identifies
+the source snapshot. A successful run reports `partial` while incoming work
+remains. An `ok` receipt can still have a nonzero `excluded_outgoing` count.
+Use the separate reviewed recovery procedure below for any authorized
+outgoing work. This schedule does not change direct client commands.
+
+### Bidirectional updates
+
 Use `sync --publish-limit N` for recurring updates. Each run takes up to N
 distinct records from the captured backlog. A hub recovers any missing pieces
 of its own prior publication first, imports peer records with their payloads,
