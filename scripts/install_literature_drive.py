@@ -87,11 +87,21 @@ def parse_config(raw):
     return value
 
 
-def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL, publish_limit=DEFAULT_PUBLISH_LIMIT):
+def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL, publish_limit=None,
+              *, receive_limit=None):
     if type(interval) is not int or not 300 <= interval <= 86400:
         raise ValueError("Interval must be between 300 and 86400 seconds")
-    if type(publish_limit) is not int or not 1 <= publish_limit <= runtime.MAX_PUBLISH_LIMIT:
-        raise ValueError(f"Publish limit must be between 1 and {runtime.MAX_PUBLISH_LIMIT} records")
+    if receive_limit is not None:
+        if (publish_limit is not None or config.get("role") != "cache" or type(receive_limit) is not int
+                or not 1 <= receive_limit <= runtime.MAX_PUBLISH_LIMIT):
+            raise ValueError("Receive limit requires a bounded cache job without a publish limit")
+        action = ["receive", "--limit", str(receive_limit)]
+    else:
+        if publish_limit is None:
+            publish_limit = DEFAULT_PUBLISH_LIMIT
+        if type(publish_limit) is not int or not 1 <= publish_limit <= runtime.MAX_PUBLISH_LIMIT:
+            raise ValueError(f"Publish limit must be between 1 and {runtime.MAX_PUBLISH_LIMIT} records")
+        action = ["sync", "--publish-limit", str(publish_limit)]
     home, root = absolute(home), absolute(root)
     hashes = {name: hashlib.sha256(bundle[name]).hexdigest() for name in SOURCES}
     digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
@@ -110,7 +120,7 @@ def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL, pu
     plist_path = home / "Library" / "LaunchAgents" / (LABEL + ".plist")
     disjoint_roots(plist_path.parent, config["root"])
     args = [PYTHON, "-E", "-s", "-B", str(release / SOURCES[1]),
-            "--config", str(config_path), "sync", "--publish-limit", str(publish_limit)]
+            "--config", str(config_path), *action]
     plist = {
         "Label": LABEL, "ProgramArguments": args, "RunAtLoad": True,
         "StartInterval": interval, "ProcessType": "Background", "Umask": 0o077,
@@ -122,12 +132,17 @@ def make_plan(home, root, config, bundle, runtime, interval=DEFAULT_INTERVAL, pu
             "store": config["root"], "role": config["role"], "node": config["node"],
             "config_path": str(config_path), "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
             "release": str(release), "release_sha256": digest, "source_sha256": hashes,
-            "publish_limit": publish_limit, "plist_path": str(plist_path), "plist": plist,
+            "plist_path": str(plist_path), "plist": plist,
             "oauth_configuration_copied": False, "cloud_access_performed": False}
+    if receive_limit is not None:
+        plan["receive_limit"] = receive_limit
+    else:
+        plan["publish_limit"] = publish_limit
     return plan, config_bytes
 
 
-def build_plan(config_path, root, home=None, interval=DEFAULT_INTERVAL, source_dir=None, *, publish_limit=DEFAULT_PUBLISH_LIMIT):
+def build_plan(config_path, root, home=None, interval=DEFAULT_INTERVAL, source_dir=None, *,
+               publish_limit=None, receive_limit=None):
     config_path = absolute(config_path)
     require_private_directory(config_path.parent)
     private_file(config_path)
@@ -137,7 +152,8 @@ def build_plan(config_path, root, home=None, interval=DEFAULT_INTERVAL, source_d
     bundle = {name: read_file(source_dir / name) for name in SOURCES}
     runtime = runtime_module(bundle, source_dir)
     config = parse_config(read_file(config_path, 1024 * 1024))
-    plan, content = make_plan(home or Path.home(), root, config, bundle, runtime, interval, publish_limit)
+    plan, content = make_plan(home or Path.home(), root, config, bundle, runtime, interval,
+                              publish_limit, receive_limit=receive_limit)
     return plan, content, bundle, runtime
 
 
@@ -166,13 +182,14 @@ def owned_plist(path, root, max_publish_limit):
     value = plistlib.loads(content)
     args = value.get("ProgramArguments", [])
     if (value.get("Label") != LABEL or not isinstance(args, list)
-            or args[5:8] != ["--config", str(root / "config.json"), "sync"]
+            or args[5:7] != ["--config", str(root / "config.json")]
             or args[:4] != [PYTHON, "-E", "-s", "-B"]):
         raise ValueError("Existing LaunchAgent is not owned by this installer")
     # Legacy schedules ended at "sync". Bounded schedules use canonical decimal argv.
-    options = args[8:]
-    if options and (len(options) != 2 or options[0] != "--publish-limit"
-                    or options[1] not in map(str, range(1, max_publish_limit + 1))):
+    options = args[7:]
+    if options != ["sync"] and (len(options) != 3
+                               or options[:2] not in (["sync", "--publish-limit"], ["receive", "--limit"])
+                               or options[2] not in map(str, range(1, max_publish_limit + 1))):
         raise ValueError("Existing LaunchAgent is not owned by this installer")
     source = Path(args[4])
     if (source.name != SOURCES[1] or source.parent.parent != root / "releases"
@@ -210,6 +227,21 @@ def verify_loaded(result, plan):
     expected = (plan["plist_path"], plan["plist"]["ProgramArguments"][4], plan["config_path"], PYTHON)
     if result.returncode or not all(value in result.stdout for value in expected):
         raise RuntimeError("Loaded job does not identify the planned plist, release and config")
+    if "receive_limit" in plan:
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        for field, value in (("program", PYTHON), ("path", plan["plist_path"])):
+            prefix = field + " = "
+            if [line for line in lines if line.startswith(prefix)] != [prefix + value]:
+                raise RuntimeError("Loaded receive-only program or plist differs")
+        # Repeated options can override a qualified limit. Require exactly
+        # one whole arguments block, including the closing delimiter.
+        marker = "arguments = {"
+        if lines.count(marker) != 1:
+            raise RuntimeError("Missing or ambiguous receive-only arguments")
+        start = lines.index(marker) + 1
+        expected_block = [*plan["plist"]["ProgramArguments"], "}"]
+        if lines[start:start + len(expected_block)] != expected_block:
+            raise RuntimeError("Loaded job differs from the receive-only arguments")
 
 
 def preparation_binding(plan):
@@ -235,7 +267,8 @@ def install(plan, config_bytes, bundle, runtime, uid, prepare=False):
     config = parse_config(config_bytes)
     home = Path(plan["plist_path"]).parents[2]
     checked, content = make_plan(home, plan["root"], config, bundle, runtime,
-                                 plan["plist"]["StartInterval"], plan["publish_limit"])
+                                 plan["plist"]["StartInterval"], plan.get("publish_limit"),
+                                 receive_limit=plan.get("receive_limit"))
     if checked != plan or content != config_bytes:
         raise ValueError("Installation plan differs from its captured inputs")
     root = Path(plan["root"])
@@ -313,8 +346,11 @@ def main(argv=None):
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
-    parser.add_argument("--publish-limit", type=int, default=DEFAULT_PUBLISH_LIMIT,
-                        help="maximum new records to publish per scheduled run (default: 1)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--publish-limit", type=int,
+                      help="maximum record updates per scheduled sync (default: 1)")
+    mode.add_argument("--receive-limit", type=int,
+                      help="cache only: import up to this many updates without publishing")
     phase = parser.add_mutually_exclusive_group()
     phase.add_argument("--prepare", action="store_true", help="write pinned runtime/config without creating or loading a schedule")
     phase.add_argument("--apply", action="store_true", help="activate the matching prepared runtime/config after the single-record canary")
@@ -325,7 +361,7 @@ def main(argv=None):
     root = args.root or home / ".local/share/xmechbay/literature-drive"
     try:
         plan, content, bundle, runtime = build_plan(args.config, root, home, args.interval,
-                                                    publish_limit=args.publish_limit)
+                                                    publish_limit=args.publish_limit, receive_limit=args.receive_limit)
         result = (install(plan, content, bundle, runtime, os.getuid(), prepare=args.prepare)
                   if args.prepare or args.apply else plan)
         print(json.dumps(result, indent=2, sort_keys=True))

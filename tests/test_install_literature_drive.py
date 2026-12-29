@@ -41,7 +41,8 @@ class FakeLaunchd:
             return subprocess.CompletedProcess(args, 0, "GUI domain", "")
         if not self.loaded:
             return subprocess.CompletedProcess(args, 113, "", 'Could not find service "' + installer.LABEL + '"')
-        text = self.plan["plist_path"] + "\n" + "\n".join(self.plan["plist"]["ProgramArguments"])
+        text = ("\tpath = " + self.plan["plist_path"] + "\n\tprogram = /usr/bin/python3\n\targuments = {\n\t\t"
+                + "\n\t\t".join(self.plan["plist"]["ProgramArguments"]) + "\n\t}\n")
         return subprocess.CompletedProcess(args, 0, text, "")
 
 
@@ -242,6 +243,54 @@ class DriveInstallerTests(unittest.TestCase):
         self.assertEqual(self.install(custom)["action"], "unchanged")
         with self.assertRaisesRegex(RuntimeError, "Loaded job differs"):
             self.install()
+
+    def test_receive_schedule_requires_cache_and_exact_prepared_argv(self):
+        with self.assertRaisesRegex(ValueError, "Receive limit"):
+            installer.build_plan(self.input, self.root, self.home, receive_limit=1)
+        self.config.update(node="example-cache", role="cache", hub="example-hub", peers=[])
+        self.write_config()
+        for limit in (0, -1, 101, True, 2.5, "4"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "Receive limit"):
+                installer.build_plan(self.input, self.root, self.home, receive_limit=limit)
+        with self.assertRaisesRegex(ValueError, "Receive limit"):
+            installer.build_plan(self.input, self.root, self.home, receive_limit=1, publish_limit=1)
+        with mock.patch.object(installer.Path, "home", return_value=self.home), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            code = installer.main(["--config", str(self.input), "--root", str(self.root), "--receive-limit", "1"])
+        self.assertEqual(code, 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["plist"]["ProgramArguments"][-3:], ["receive", "--limit", "1"])
+        self.assertNotIn("publish_limit", plan)
+        sync, content, _, _ = installer.build_plan(self.input, self.root, self.home)
+        self.launchd = FakeLaunchd(plan)
+        self.install(plan, content, prepare=True)
+        with self.assertRaisesRegex(RuntimeError, "Prepared installation differs"):
+            self.install(sync, content)
+        self.assertEqual(self.install(plan, content)["action"], "installed")
+        self.assertEqual(self.install(plan, content)["action"], "unchanged")
+        self.launchd.plan = sync
+        with self.assertRaisesRegex(RuntimeError, "receive-only arguments"):
+            self.install(plan, content)
+
+    def test_receive_verifies_one_complete_loaded_arguments_block(self):
+        self.config.update(node="example-cache", role="cache", hub="example-hub", peers=[])
+        self.write_config()
+        plan, _, _, _ = installer.build_plan(self.input, self.root, self.home, receive_limit=1)
+        args = "\n".join(plan["plist"]["ProgramArguments"])
+        start = "arguments = {\n"
+        end = "\n}"
+        exact = start + args + end
+        prefix = "path = " + plan["plist_path"] + "\nprogram = /usr/bin/python3\n"
+        for fields in (prefix.replace("program = ", "program = other-"), prefix + "program = other\n",
+                       prefix.replace(".plist", ".plist.extra")):
+            result = subprocess.CompletedProcess([], 0, fields + exact, "")
+            with self.subTest(fields=fields), self.assertRaisesRegex(RuntimeError, "program or plist"):
+                installer.verify_loaded(result, plan)
+        for block in (args, start + args, exact + "\n" + exact, start + "extra\n" + args + end,
+                      start + args + "\n--limit\n100" + end, start + args + "\nextra" + end):
+            result = subprocess.CompletedProcess([], 0, prefix + block, "")
+            with self.subTest(block=block), self.assertRaisesRegex(RuntimeError, "receive-only arguments"):
+                installer.verify_loaded(result, plan)
 
     def test_publish_limit_requires_an_integer_within_the_runtime_bound(self):
         for value in (0, -1, 101, True, 1.5, "5"):
