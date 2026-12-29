@@ -76,7 +76,8 @@ Dashboard guarantees:
     reporting cache age (`fresh`/`aging`/`stale`), and flagging windows whose
     `resets_at` has already elapsed. To refresh local Claude caches on demand
     with `$0` API cost (never run automatically by the dashboard server), use
-    `python3 .agents/skills/fleet-session-status/scripts/fleet_usage.py --refresh-claude --cwd <trusted-dir>`.
+    `python3 .agents/skills/fleet-session-status/scripts/fleet_usage.py --refresh-claude --cwd <trusted-dir>`
+    (with optional `--config .local/fleet-status.json` and `--account <id>`).
   - **Antigravity (`provider: "agy"`):** runs read-only `agy usage --json` with
     a bounded timeout, rendering quota buckets, reset times, credits, and banked
     resets—or, when the account plan (such as Google Cloud / Gemini Enterprise
