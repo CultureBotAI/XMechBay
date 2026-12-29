@@ -503,7 +503,21 @@ class CodexUsageParserAndCollectorTests(unittest.TestCase):
         self.assertEqual(card_dis["status"], "ok")
         self.assertEqual(card_dis["tone"], "green")
         self.assertFalse(card_dis["credits"]["limit_reached"])
-        self.assertEqual(card_dis["credits"]["summary"], "Extra usage: off")
+        self.assertEqual(card_dis["credits"]["summary"], "Extra usage: off · out of credits")
+
+        plain_disabled_extra = {
+            "cachedUsageUtilization": {
+                "fetchedAtMs": (self.now - timedelta(minutes=1)).timestamp() * 1000,
+                "utilization": {
+                    "limits": [
+                        {"kind": "session", "is_active": True, "percent": 10, "resets_at": (self.now + timedelta(hours=4)).isoformat()}
+                    ],
+                    "extra_usage": {"is_enabled": False},
+                },
+            }
+        }
+        card_plain_dis = USAGE.parse_claude_usage_payload(plain_disabled_extra, account_id="claude-work", label="claude-work", now=self.now)
+        self.assertEqual(card_plain_dis["credits"]["summary"], "Extra usage: off")
 
         enabled_exhausted_with_headroom = {
             "cachedUsageUtilization": {
@@ -628,6 +642,199 @@ class CodexUsageParserAndCollectorTests(unittest.TestCase):
             self.assertEqual(live_lim["status"], "at_limit")
             self.assertEqual(live_lim["tone"], "red")
             self.assertTrue(live_lim["account_limit_reached"])
+
+    def test_claude_merges_limits_with_top_level_windows_and_deduplicates(self):
+        # Hybrid Claude Code v2.1+ payload: limits[] has scoped Fable, top-level has seven_day & five_hour
+        hybrid = {
+            "oauthAccount": {"accountUuid": "acct-1", "billingType": "stripe_subscription"},
+            "cachedUsageUtilization": {
+                "accountUuid": "acct-1",
+                "fetchedAtMs": (self.now - timedelta(minutes=1)).timestamp() * 1000,
+                "utilization": {
+                    "five_hour": {"utilization": 8, "resets_at": (self.now + timedelta(hours=4)).isoformat()},
+                    "seven_day": {"utilization": 15, "resets_at": (self.now + timedelta(days=6)).isoformat()},
+                    "limits": [
+                        {
+                            "kind": "weekly_scoped",
+                            "is_active": True,
+                            "scope": {"model": {"display_name": "Fable"}, "surface": None},
+                            "percent": 21,
+                            "resets_at": (self.now + timedelta(days=6)).isoformat(),
+                        }
+                    ],
+                    "extra_usage": {"is_enabled": False},
+                },
+            },
+        }
+        card = USAGE.parse_claude_usage_payload(hybrid, account_id="claude-work", label="claude-work", now=self.now)
+        self.assertIsNone(card["plan"])  # raw stripe_subscription suppressed
+        self.assertEqual([w["label"] for w in card["windows"]], ["5h Session", "7d All Models", "7d Fable"])
+        self.assertEqual([w["used_pct"] for w in card["windows"]], [8.0, 15.0, 21.0])
+
+        # Overlapping payload: limits[] wins and top-level buckets are NOT duplicated
+        overlapping = {
+            "oauthAccount": {"planTier": "max_20x"},
+            "cachedUsageUtilization": {
+                "fetchedAtMs": (self.now - timedelta(minutes=1)).timestamp() * 1000,
+                "utilization": {
+                    "five_hour": {"utilization": 99, "resets_at": (self.now + timedelta(hours=1)).isoformat()},
+                    "seven_day": {"utilization": 99, "resets_at": (self.now + timedelta(days=2)).isoformat()},
+                    "seven_day_sonnet": {"utilization": 99, "resets_at": (self.now + timedelta(days=2)).isoformat()},
+                    "limits": [
+                        {"kind": "session", "is_active": True, "percent": 40, "resets_at": (self.now + timedelta(hours=3)).isoformat()},
+                        {"kind": "weekly_all", "is_active": True, "percent": 55, "resets_at": (self.now + timedelta(days=4)).isoformat()},
+                        {"kind": "weekly_scoped", "is_active": True, "scope": {"model": {"display_name": "Sonnet"}}, "percent": 70, "resets_at": (self.now + timedelta(days=4)).isoformat()},
+                    ],
+                },
+            },
+        }
+        dedup = USAGE.parse_claude_usage_payload(overlapping, account_id="claude-work", label="claude-work", now=self.now)
+        self.assertEqual(dedup["plan"], "Max 20x")
+        self.assertEqual([w["label"] for w in dedup["windows"]], ["5h Session", "7d All Models", "7d Sonnet"])
+        self.assertEqual([w["used_pct"] for w in dedup["windows"]], [40.0, 55.0, 70.0])
+
+    def test_claude_auth_status_plan_fallback_and_cli_env_scoping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            work_dir = home / ".claude-work"
+            work_dir.mkdir()
+            (home / ".claude").mkdir()
+            (work_dir / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"billingType": "stripe_subscription"}}),
+                encoding="utf-8",
+            )
+            (home / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"billingType": "stripe_subscription"}}),
+                encoding="utf-8",
+            )
+            fake_claude = home / ".local/bin/claude"
+            fake_claude.parent.mkdir(parents=True)
+            fake_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "if sys.argv[1:4] == ['auth', 'status', '--json']:\n"
+                "    cfg = os.environ.get('CLAUDE_CONFIG_DIR', '')\n"
+                "    tier = 'max_20x' if cfg.endswith('.claude-work') else 'max_5x'\n"
+                "    print(json.dumps({'loggedIn': True, 'email': 'secret@example.invalid', 'orgName': 'SecretOrg', 'planTier': tier, 'subscriptionType': 'max'}))\n",
+                encoding="utf-8",
+            )
+            fake_claude.chmod(stat.S_IRWXU)
+
+            work_spec = {"id": "claude-work", "provider": "claude", "config_dir": str(work_dir)}
+            pers_spec = {"id": "claude-personal", "provider": "claude", "config_dir": str(home / ".claude"), "config_file": str(home / ".claude.json")}
+
+            work_card = USAGE.collect_claude_usage(work_spec, now=self.now, home=home)
+            pers_card = USAGE.collect_claude_usage(pers_spec, now=self.now, home=home)
+
+            self.assertEqual(work_card["plan"], "Max 20x")
+            self.assertEqual(pers_card["plan"], "Max 5x")
+            self.assertNotIn("secret@example.invalid", json.dumps(work_card))
+            self.assertNotIn("SecretOrg", json.dumps(work_card))
+
+    def test_agy_login_status_enriches_no_quota_summary_without_pii(self):
+        plan, note = USAGE.parse_agy_login_status(
+            "Signed in as person@secret.invalid (Google Cloud / Enterprise, project: my-org-gcp-proj, tier: gcp-ge-standard-tier).\n"
+        )
+        self.assertEqual(plan, "Gemini Enterprise Standard")
+        self.assertIn("Google Cloud Console", note)
+        self.assertNotIn("person@secret.invalid", plan + note)
+        self.assertNotIn("my-org-gcp-proj", plan + note)
+
+        self.assertEqual(USAGE.parse_agy_login_status("Signed in as a@b.invalid (unknown-mode, project: leak).\n"), (None, None))
+        self.assertEqual(USAGE.parse_agy_login_status("Not currently signed in.\n"), (None, None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_agy = Path(tmp) / "agy"
+            fake_agy.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "usage" ]; then\n'
+                '  echo "Error: no quota summary is available for this account" >&2\n'
+                "  exit 1\n"
+                'elif [ "$1" = "login" ] && [ "$2" = "--status" ]; then\n'
+                '  echo "Signed in as user@secret.invalid (Google Cloud / Enterprise, project: secret-proj-42, tier: gcp-ge-standard-tier)."\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(stat.S_IRWXU)
+            card = USAGE.collect_agy_usage(
+                {"id": "agy-work", "label": "agy-work", "provider": "agy", "binary": str(fake_agy)},
+                now=self.now,
+            )
+            serialized = json.dumps(card)
+            self.assertEqual(card["status"], "unavailable")
+            self.assertEqual(card["status_label"], "No Quota Summary")
+            self.assertEqual(card["tone"], "blue")
+            self.assertEqual(card["error"], "agy_no_quota_summary")
+            self.assertEqual(card["plan"], "Gemini Enterprise Standard")
+            self.assertIn("Google Cloud Console", card["note"])
+            self.assertNotIn("user@secret.invalid", serialized)
+            self.assertNotIn("secret-proj-42", serialized)
+
+    def test_refresh_claude_usage_cache_updates_and_aborts_on_trust_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            work_dir = home / ".claude-work"
+            work_dir.mkdir()
+            profile_json = work_dir / ".claude.json"
+            profile_json.write_text(json.dumps({"oauthAccount": {"planTier": "max_20x"}}), encoding="utf-8")
+
+            # 1. Stub that populates cachedUsageUtilization on /usage
+            ok_stub = home / "claude-ok"
+            ok_stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys, time\n"
+                "if sys.argv[1:4] == ['auth', 'status', '--json']:\n"
+                "    print(json.dumps({'loggedIn': True, 'planTier': 'max_20x'}))\n"
+                "    sys.exit(0)\n"
+                "print('Claude Code stub ready', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    if '/usage' in line:\n"
+                "        p = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], '.claude.json')\n"
+                "        with open(p, 'w', encoding='utf-8') as f:\n"
+                "            json.dump({\n"
+                "                'oauthAccount': {'planTier': 'max_20x'},\n"
+                "                'cachedUsageUtilization': {\n"
+                "                    'fetchedAtMs': time.time() * 1000,\n"
+                "                    'utilization': {\n"
+                "                        'seven_day': {'utilization': 15, 'resets_at': '2099-01-05T07:00:00Z'},\n"
+                "                        'limits': [{'kind': 'weekly_scoped', 'is_active': True, 'scope': {'model': {'display_name': 'Fable'}}, 'percent': 21, 'resets_at': '2099-01-05T07:00:00Z'}]\n"
+                "                    }\n"
+                "                }\n"
+                "            }, f)\n"
+                "        print('Usage refreshed', flush=True)\n"
+                "        time.sleep(2)\n"
+                "        break\n",
+                encoding="utf-8",
+            )
+            ok_stub.chmod(stat.S_IRWXU)
+            spec = {"id": "claude-work", "provider": "claude", "config_dir": str(work_dir), "binary": str(ok_stub)}
+            res = USAGE.refresh_claude_usage_cache(spec, cwd=str(home), timeout=10.0, home=home)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["updated"])
+            self.assertEqual([w["label"] for w in res["card"]["windows"]], ["7d All Models", "7d Fable"])
+            self.assertEqual(res["card"]["plan"], "Max 20x")
+
+            # 2. Stub that shows a workspace trust prompt -> must abort without answering
+            trust_stub = home / "claude-trust"
+            trust_stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "print('Do you trust the files in this folder? Yes, I trust this folder', flush=True)\n"
+                "time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            trust_stub.chmod(stat.S_IRWXU)
+            trust_spec = {"id": "claude-work", "provider": "claude", "config_dir": str(work_dir), "binary": str(trust_stub)}
+            trust_res = USAGE.refresh_claude_usage_cache(trust_spec, cwd=str(home), timeout=6.0, home=home)
+            self.assertFalse(trust_res["ok"])
+            self.assertEqual(trust_res["error"], "claude_trust_prompt_required")
+
+            # 3. Invalid cwd rejected before spawning PTY
+            bad_cwd = USAGE.refresh_claude_usage_cache(spec, cwd=str(home / "no-such-dir"), timeout=6.0, home=home)
+            self.assertFalse(bad_cwd["ok"])
+            self.assertEqual(bad_cwd["error"], "invalid_cwd")
 
 
 if __name__ == "__main__":

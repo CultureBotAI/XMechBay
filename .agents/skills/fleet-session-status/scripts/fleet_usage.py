@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import argparse
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import selectors
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -335,13 +337,40 @@ def _find_agy_bin(explicit=None, home=None):
     if explicit:
         expanded = str(Path(explicit).expanduser())
         return expanded if _is_executable_file(expanded) else None
-    home_dir = Path(home) if home is not None else Path.home()
-    for candidate in (
-        shutil.which("agy"),
-        str(home_dir / ".local/bin/agy"),
-        "/opt/homebrew/bin/agy",
-        "/usr/local/bin/agy",
-    ):
+    home_dir = Path(home).expanduser() if home is not None else Path.home()
+    candidates = [str(home_dir / ".local/bin/agy")]
+    if home is None:
+        candidates = [
+            shutil.which("agy"),
+            str(home_dir / ".local/bin/agy"),
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+    else:
+        candidates.insert(0, shutil.which("agy"))
+    for candidate in candidates:
+        if candidate and _is_executable_file(candidate):
+            return candidate
+    return None
+
+
+def _find_claude_bin(explicit=None, home=None):
+    if explicit:
+        expanded = str(Path(explicit).expanduser())
+        return expanded if _is_executable_file(expanded) else None
+    home_dir = Path(home).expanduser() if home is not None else Path.home()
+    if home is not None:
+        # When an explicit synthetic home is supplied (e.g. unit tests), only resolve
+        # binaries under that home unless an explicit binary path was configured.
+        candidates = [str(home_dir / ".local/bin/claude")]
+    else:
+        candidates = [
+            shutil.which("claude"),
+            str(home_dir / ".local/bin/claude"),
+            "/opt/homebrew/bin/claude",
+            "/usr/local/bin/claude",
+        ]
+    for candidate in candidates:
         if candidate and _is_executable_file(candidate):
             return candidate
     return None
@@ -425,6 +454,68 @@ def _read_bounded_json(path, max_bytes=MAX_USAGE_BYTES):
 # Claude Code local cache parser (strictly cachedUsageUtilization, zero secrets)
 # ---------------------------------------------------------------------------
 
+_CLAUDE_IGNORED_BILLING_PREFIXES = (
+    "stripe_",
+    "apple_",
+    "google_play",
+    "invoiced",
+    "credit_card",
+)
+_CLAUDE_IGNORED_PLAN_VALUES = {
+    "unknown",
+    "none",
+    "null",
+    "firstparty",
+    "claude.ai",
+    "oauth",
+    "api_key",
+}
+_CLAUDE_PLAN_LABELS = {
+    "max_20x": "Max 20x",
+    "default_claude_max_20x": "Max 20x",
+    "max_5x": "Max 5x",
+    "default_claude_max_5x": "Max 5x",
+    "ultra": "Ultra",
+    "claude_ultra": "Ultra",
+    "max": "Max",
+    "claude_max": "Max",
+    "pro": "Pro",
+    "claude_pro": "Pro",
+    "team": "Team",
+    "claude_team": "Team",
+    "enterprise": "Enterprise",
+    "claude_enterprise": "Enterprise",
+    "free": "Free",
+}
+_CLAUDE_OUT_OF_CREDITS_REASONS = {
+    "out_of_credits",
+    "org_out_of_credits",
+    "consumer_out_of_credits",
+    "group_out_of_credits",
+}
+_CLAUDE_SPEND_CAP_REASONS = {
+    "org_spend_cap_reached",
+}
+
+
+def _format_claude_plan(raw_value):
+    cleaned = _clean_text(raw_value, 40)
+    if not cleaned or "@" in cleaned:
+        return None
+    low = cleaned.lower().strip()
+    if low in _CLAUDE_IGNORED_PLAN_VALUES:
+        return None
+    if any(low.startswith(prefix) for prefix in _CLAUDE_IGNORED_BILLING_PREFIXES):
+        return None
+    if low in _CLAUDE_PLAN_LABELS:
+        return _CLAUDE_PLAN_LABELS[low]
+    if low.startswith("default_claude_"):
+        suffix = low[len("default_claude_"):]
+        if suffix in _CLAUDE_PLAN_LABELS:
+            return _CLAUDE_PLAN_LABELS[suffix]
+    return cleaned
+
+
 def _claude_limit_sort_key(window):
     order = {"session": 0, "weekly": 1, "weekly_scoped": 2, "bucket": 3, "other": 4}
     return (order.get(window.get("kind"), 9), window.get("label", "").lower())
@@ -437,9 +528,17 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
     if not isinstance(raw_config, dict):
         return _unavailable_card(account_id, safe_label, "claude", "claude_profile_invalid", "Profile JSON is not an object")
 
+    oauth = raw_config.get("oauthAccount")
+    plan = None
+    if isinstance(oauth, dict):
+        for plan_key in ("plan_display_name", "planTier", "rateLimitTier", "subscriptionType", "billingType"):
+            plan = _format_claude_plan(oauth.get(plan_key))
+            if plan:
+                break
+
     snapshot = raw_config.get("cachedUsageUtilization")
     if not isinstance(snapshot, dict):
-        return _unavailable_card(
+        card = _unavailable_card(
             account_id,
             safe_label,
             "claude",
@@ -447,9 +546,10 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             "No cachedUsageUtilization in profile JSON (run /usage in a Claude session to populate)",
             source="local_cache",
         )
+        card["plan"] = plan
+        return card
 
     # Verify cache belongs to active account strictly in memory; never emit accountUuid.
-    oauth = raw_config.get("oauthAccount")
     active_uuid = oauth.get("accountUuid") if isinstance(oauth, dict) else None
     snap_uuid = snapshot.get("accountUuid")
     if (
@@ -459,7 +559,7 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
         and snap_uuid
         and active_uuid != snap_uuid
     ):
-        return _unavailable_card(
+        card = _unavailable_card(
             account_id,
             safe_label,
             "claude",
@@ -467,6 +567,8 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             "Cached usage belongs to a different signed-in account",
             source="local_cache",
         )
+        card["plan"] = plan
+        return card
 
     observed_dt = _parse_epoch_utc(snapshot.get("fetchedAtMs")) or _parse_epoch_utc(snapshot.get("observedAtMs"))
     age_seconds = max(0, int((ref_now - observed_dt).total_seconds())) if observed_dt else None
@@ -474,7 +576,7 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
 
     utilization = snapshot.get("utilization")
     if not isinstance(utilization, dict):
-        return _unavailable_card(
+        card = _unavailable_card(
             account_id,
             safe_label,
             "claude",
@@ -485,8 +587,12 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             age_seconds=age_seconds,
             freshness=freshness,
         )
+        card["plan"] = plan
+        return card
 
     windows = []
+    seen_ids = set()
+    seen_singleton_kinds = set()
     raw_limits = utilization.get("limits")
     if isinstance(raw_limits, list):
         for idx, lim in enumerate(raw_limits[:16]):
@@ -501,10 +607,10 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             surface = _clean_text(scope.get("surface"), 32)
             raw_label = _clean_text(lim.get("label") or lim.get("display_name"), 48)
 
-            if raw_kind == "session":
+            if raw_kind in ("session", "five_hour"):
                 norm_kind, w_label, w_mins = "session", "5h Session", 300
                 w_id = "session"
-            elif raw_kind == "weekly_all":
+            elif raw_kind in ("weekly_all", "seven_day", "weekly"):
                 norm_kind, w_label, w_mins = "weekly", "7d All Models", 10080
                 w_id = "weekly-all"
             elif raw_kind == "weekly_scoped":
@@ -521,48 +627,58 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             if pct is None:
                 pct = _finite_number(lim.get("utilization"))
             reset_dt = _parse_iso_utc(lim.get("resets_at") or lim.get("resetsAt"))
-            windows.append(
-                _build_window(
-                    window_id=w_id,
-                    label=w_label,
-                    kind=norm_kind,
-                    used_pct=pct,
-                    window_minutes=w_mins,
-                    reset_dt=reset_dt,
-                    now=ref_now,
-                    at_limit=bool(lim.get("at_limit") is True),
-                )
+            built = _build_window(
+                window_id=w_id,
+                label=w_label,
+                kind=norm_kind,
+                used_pct=pct,
+                window_minutes=w_mins,
+                reset_dt=reset_dt,
+                now=ref_now,
+                at_limit=bool(lim.get("at_limit") is True),
             )
-    else:
-        legacy_specs = (
-            ("five_hour", "session", "5h Session", "session", 300),
-            ("seven_day", "weekly-all", "7d All Models", "weekly", 10080),
-            ("seven_day_opus", "weekly-opus", "7d Opus", "weekly_scoped", 10080),
-            ("seven_day_sonnet", "weekly-sonnet", "7d Sonnet", "weekly_scoped", 10080),
-            ("seven_day_oauth_apps", "weekly-oauth", "7d OAuth Apps", "weekly_scoped", 10080),
+            windows.append(built)
+            seen_ids.add(built["id"])
+            if norm_kind in {"session", "weekly"}:
+                seen_singleton_kinds.add(norm_kind)
+
+    # Also merge top-level five_hour / seven_day* buckets when not already covered by
+    # limits[] (Claude Code v2.1+ stores weekly_scoped meters in limits[] alongside
+    # top-level seven_day / five_hour summary buckets).
+    legacy_specs = (
+        ("five_hour", "session", "5h Session", "session", 300),
+        ("seven_day", "weekly-all", "7d All Models", "weekly", 10080),
+        ("seven_day_opus", "weekly-opus", "7d Opus", "weekly_scoped", 10080),
+        ("seven_day_sonnet", "weekly-sonnet", "7d Sonnet", "weekly_scoped", 10080),
+        ("seven_day_oauth_apps", "weekly-oauth", "7d OAuth Apps", "weekly_scoped", 10080),
+        ("seven_day_cowork", "weekly-cowork", "7d Cowork", "weekly_scoped", 10080),
+    )
+    for key, w_id, w_label, norm_kind, w_mins in legacy_specs:
+        if w_id in seen_ids or (norm_kind in {"session", "weekly"} and norm_kind in seen_singleton_kinds):
+            continue
+        bucket = utilization.get(key)
+        if not isinstance(bucket, dict):
+            continue
+        pct = _finite_number(bucket.get("percent"))
+        if pct is None:
+            pct = _finite_number(bucket.get("utilization"))
+        reset_dt = _parse_iso_utc(bucket.get("resets_at") or bucket.get("resetsAt"))
+        if pct is None and reset_dt is None:
+            continue
+        built = _build_window(
+            window_id=w_id,
+            label=w_label,
+            kind=norm_kind,
+            used_pct=pct,
+            window_minutes=w_mins,
+            reset_dt=reset_dt,
+            now=ref_now,
+            at_limit=bool(bucket.get("at_limit") is True),
         )
-        for key, w_id, w_label, norm_kind, w_mins in legacy_specs:
-            bucket = utilization.get(key)
-            if not isinstance(bucket, dict):
-                continue
-            pct = _finite_number(bucket.get("percent"))
-            if pct is None:
-                pct = _finite_number(bucket.get("utilization"))
-            reset_dt = _parse_iso_utc(bucket.get("resets_at") or bucket.get("resetsAt"))
-            if pct is None and reset_dt is None:
-                continue
-            windows.append(
-                _build_window(
-                    window_id=w_id,
-                    label=w_label,
-                    kind=norm_kind,
-                    used_pct=pct,
-                    window_minutes=w_mins,
-                    reset_dt=reset_dt,
-                    now=ref_now,
-                    at_limit=bool(bucket.get("at_limit") is True),
-                )
-            )
+        windows.append(built)
+        seen_ids.add(built["id"])
+        if norm_kind in {"session", "weekly"}:
+            seen_singleton_kinds.add(norm_kind)
 
     windows.sort(key=_claude_limit_sort_key)
 
@@ -572,7 +688,13 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
         is_enabled = extra.get("is_enabled") if type(extra.get("is_enabled")) is bool else None
         spend_reached = bool(extra.get("spend_limit_reached") is True)
         can_pay = extra.get("credits_can_pay") if extra.get("credits_can_pay") in {"yes", "no"} else None
-        disabled_reason = _clean_text(extra.get("disabled_reason"), 48)
+        disabled_reason = _clean_text(
+            extra.get("disabled_reason") or extra.get("overage_disabled_reason"),
+            48,
+        )
+        reason_low = disabled_reason.lower() if disabled_reason else None
+        is_out_of_credits = reason_low in _CLAUDE_OUT_OF_CREDITS_REASONS
+        is_spend_cap = spend_reached or (reason_low in _CLAUDE_SPEND_CAP_REASONS)
         used_val = _finite_number(extra.get("used_credits"))
         limit_val = _finite_number(extra.get("monthly_limit"))
         extra_pct = _round_pct(extra.get("utilization"))
@@ -580,20 +702,26 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             extra_pct = _round_pct((used_val / limit_val) * 100.0)
 
         parts = []
-        overage_exhausted = bool(is_enabled is True and (spend_reached or disabled_reason == "out_of_credits"))
+        # Disabled extra usage must never escalate a card to At Limit (limit_reached stays False),
+        # while still surfacing an out-of-credits / spend-cap reason in the summary label.
+        overage_exhausted = bool(is_enabled is not False and (is_spend_cap or is_out_of_credits))
         if is_enabled is False:
-            parts.append("Extra usage: off")
-        elif overage_exhausted:
+            if is_out_of_credits:
+                parts.append("Extra usage: off · out of credits")
+            elif is_spend_cap:
+                parts.append("Extra usage: off · spend cap reached")
+            else:
+                parts.append("Extra usage: off")
+        elif is_out_of_credits:
+            parts.append("Extra usage: out of credits")
+        elif is_spend_cap:
             parts.append("Extra usage: exhausted")
         elif is_enabled is True:
             if extra_pct is not None:
                 parts.append("Extra usage: on (" + _fmt_pct_str(extra_pct) + "%)")
             else:
                 parts.append("Extra usage: on")
-        elif spend_reached or disabled_reason == "out_of_credits":
-            overage_exhausted = True
-            parts.append("Extra usage: exhausted")
-        if is_enabled is not False and can_pay == "no" and "exhausted" not in " ".join(parts):
+        if is_enabled is not False and can_pay == "no" and not overage_exhausted:
             parts.append("credits cannot pay")
         elif can_pay == "yes" and not parts:
             parts.append("Extra usage credits available")
@@ -612,7 +740,7 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             }
 
     if not windows and credits is None:
-        return _unavailable_card(
+        card = _unavailable_card(
             account_id,
             safe_label,
             "claude",
@@ -623,12 +751,8 @@ def parse_claude_usage_payload(raw_config, account_id="claude", label="claude", 
             age_seconds=age_seconds,
             freshness=freshness,
         )
-
-    plan = None
-    if isinstance(oauth, dict):
-        plan = _clean_text(oauth.get("billingType") or oauth.get("plan_display_name"), 32)
-        if plan and "@" in plan:
-            plan = None
+        card["plan"] = plan
+        return card
 
     status, status_label, tone = _compute_card_status(windows, credits, freshness)
     note = None
@@ -685,6 +809,66 @@ def _resolve_claude_profile_json(spec, home=None):
     return candidates[0]
 
 
+def _is_default_claude_config_dir(cfg_dir, home_dir):
+    try:
+        return cfg_dir.resolve() == (home_dir / ".claude").resolve()
+    except OSError:
+        return cfg_dir.name == ".claude"
+
+
+def _claude_cli_env(spec, home=None):
+    home_dir = Path(home).expanduser() if home is not None else Path.home()
+    env = dict(os.environ)
+    if home is not None:
+        env["HOME"] = str(home_dir)
+    if spec.get("config_dir"):
+        cfg_dir = Path(spec["config_dir"]).expanduser()
+        if _is_default_claude_config_dir(cfg_dir, home_dir):
+            env.pop("CLAUDE_CONFIG_DIR", None)
+        else:
+            env["CLAUDE_CONFIG_DIR"] = str(cfg_dir)
+    else:
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    return env
+
+
+def parse_claude_auth_status_plan(stdout):
+    """Extract only the non-PII plan tier label from `claude auth status --json`."""
+    raw_text = (stdout or "").strip()
+    if not raw_text:
+        return None
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("loggedIn") is False:
+        return None
+    for key in ("planTier", "rateLimitTier", "subscriptionType"):
+        plan = _format_claude_plan(parsed.get(key))
+        if plan:
+            return plan
+    return None
+
+
+def _query_claude_auth_plan(spec, home=None, timeout=4.0):
+    claude_bin = _find_claude_bin(explicit=spec.get("binary"), home=home)
+    if not claude_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [claude_bin, "auth", "status", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=_claude_cli_env(spec, home=home),
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_claude_auth_status_plan((proc.stdout or "")[:65536])
+
+
 def collect_claude_usage(spec, now=None, home=None):
     acc_id = spec["id"]
     label = spec.get("label", acc_id)
@@ -697,7 +881,177 @@ def collect_claude_usage(spec, now=None, home=None):
         return _unavailable_card(acc_id, label, "claude", _clean_error_code(str(err), "claude_profile_invalid"), "Could not parse profile JSON", source="local_cache")
     except (OSError, UnicodeDecodeError):
         return _unavailable_card(acc_id, label, "claude", "claude_profile_unreadable", "Could not read profile JSON", source="local_cache")
-    return parse_claude_usage_payload(raw, account_id=acc_id, label=label, now=now)
+    card = parse_claude_usage_payload(raw, account_id=acc_id, label=label, now=now)
+    if not card.get("plan"):
+        raw_timeout = spec.get("timeout_seconds")
+        timeout = min(4.0, DEFAULT_TIMEOUT_SECONDS if raw_timeout is None else float(raw_timeout))
+        cli_plan = _query_claude_auth_plan(spec, home=home, timeout=timeout)
+        if cli_plan:
+            card["plan"] = cli_plan
+    return card
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[=>]"
+)
+
+
+def _strip_ansi(raw_bytes):
+    text = _ANSI_ESCAPE_RE.sub(" ", raw_bytes.decode("utf-8", errors="replace"))
+    return re.sub(r"[ \t]+", " ", text.replace("\r", "\n"))
+
+
+def _read_claude_fetched_ms(path):
+    try:
+        raw = _read_bounded_json(path, max_bytes=MAX_USAGE_BYTES)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    snap = raw.get("cachedUsageUtilization")
+    if not isinstance(snap, dict):
+        return None
+    val = snap.get("fetchedAtMs")
+    if val is None:
+        val = snap.get("observedAtMs")
+    return float(val) if type(val) in (int, float) and math.isfinite(val) else None
+
+
+def refresh_claude_usage_cache(spec, cwd=None, timeout=18.0, home=None):
+    """Opt-in helper: run Claude Code `--safe-mode --ax-screen-reader` and invoke `/usage`.
+
+    Spends zero model tokens ($0 API cost), disables hooks/plugins/MCP via --safe-mode,
+    and NEVER answers workspace trust, sign-in, or permission prompts.
+    """
+    acc_id = spec["id"]
+    claude_bin = _find_claude_bin(explicit=spec.get("binary"), home=home)
+    if not claude_bin:
+        return {"id": acc_id, "ok": False, "updated": False, "error": "claude_binary_not_found"}
+
+    if type(timeout) not in (int, float) or not math.isfinite(timeout):
+        timeout = 18.0
+    timeout = max(4.0, min(60.0, float(timeout)))
+
+    work_dir = str(Path(cwd).expanduser()) if cwd else os.getcwd()
+    if not Path(work_dir).is_dir():
+        return {"id": acc_id, "ok": False, "updated": False, "error": "invalid_cwd"}
+
+    try:
+        import fcntl
+        import pty
+        import termios
+    except ImportError:
+        return {"id": acc_id, "ok": False, "updated": False, "error": "pty_unavailable"}
+
+    profile_path = _resolve_claude_profile_json(spec, home=home)
+    before_ms = _read_claude_fetched_ms(profile_path)
+
+    env = _claude_cli_env(spec, home=home)
+    env["TERM"] = "xterm-256color"
+
+    master_fd, slave_fd = pty.openpty()
+    proc = None
+    try:
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        except OSError:
+            pass
+        proc = subprocess.Popen(
+            [claude_bin, "--safe-mode", "--ax-screen-reader"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            cwd=work_dir,
+            start_new_session=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+
+        buf = bytearray()
+        deadline = time.monotonic() + max(4.0, float(timeout))
+
+        def _drain(max_seconds, stop_on_cache_update=False):
+            end = min(deadline, time.monotonic() + max_seconds)
+            with selectors.DefaultSelector() as sel:
+                sel.register(master_fd, selectors.EVENT_READ)
+                while time.monotonic() < end:
+                    if stop_on_cache_update:
+                        after_ms = _read_claude_fetched_ms(profile_path)
+                        if after_ms is not None and (before_ms is None or after_ms > before_ms):
+                            return True
+                    wait = min(0.25, max(0.05, end - time.monotonic()))
+                    events = sel.select(timeout=wait)
+                    if events:
+                        try:
+                            chunk = os.read(master_fd, 8192)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > 512 * 1024:
+                            del buf[: len(buf) - 256 * 1024]
+                    elif proc.poll() is not None:
+                        break
+            return False
+
+        # Wait briefly for TUI startup (or early exit) without sending anything yet.
+        _drain(min(4.5, max(1.0, float(timeout) * 0.3)))
+        startup_low = _strip_ansi(bytes(buf)).lower()
+        if (
+            ("trust" in startup_low and ("folder" in startup_low or "workspace" in startup_low))
+            or "yes, i trust" in startup_low
+            or "do you trust" in startup_low
+        ):
+            return {
+                "id": acc_id,
+                "ok": False,
+                "error": "claude_trust_prompt_required",
+                "note": "Workspace is not trusted; rerun with --cwd pointing at an already-trusted directory or run /usage manually",
+            }
+        if "sign in" in startup_low and "login" in startup_low:
+            return {"id": acc_id, "ok": False, "error": "claude_not_signed_in"}
+
+        try:
+            os.write(master_fd, b"/usage\r")
+        except OSError:
+            return {"id": acc_id, "ok": False, "error": "claude_pty_write_failed"}
+        updated = _drain(1.0, stop_on_cache_update=True)
+        if not updated and proc.poll() is None:
+            try:
+                os.write(master_fd, b"\r")
+            except OSError:
+                pass
+            updated = _drain(max(1.0, deadline - time.monotonic()), stop_on_cache_update=True)
+
+        after_ms = _read_claude_fetched_ms(profile_path)
+        if not updated and after_ms is not None and (before_ms is None or after_ms > before_ms):
+            updated = True
+        card = collect_claude_usage(spec, home=home)
+        return {
+            "id": acc_id,
+            "ok": bool(updated),
+            "updated": bool(updated),
+            "error": None if updated else (card.get("error") or "claude_usage_cache_unchanged"),
+            "card": card,
+        }
+    finally:
+        if slave_fd >= 0:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+        if proc is not None:
+            try:
+                os.write(master_fd, b"\x1b\x03\x03")
+            except OSError:
+                pass
+            _terminate_process_group(proc)
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1360,85 @@ def parse_agy_usage_output(stdout, stderr="", returncode=0, account_id="agy-work
     }
 
 
+_AGY_TIER_METADATA = {
+    "gcp-ge-standard-tier": (
+        "Gemini Enterprise Standard",
+        "Pooled GCP project quota · view in Google Cloud Console (Gemini Enterprise → Usage & spend)",
+    ),
+    "gcp-ge-plus-tier": (
+        "Gemini Enterprise Plus",
+        "Pooled GCP project quota · view in Google Cloud Console (Gemini Enterprise → Usage & spend)",
+    ),
+    "gcp-ge-ultra-tier": (
+        "Gemini Enterprise Ultra",
+        "Pooled GCP project quota · view in Google Cloud Console (Gemini Enterprise → Usage & spend)",
+    ),
+    "gcp-standard-tier": (
+        "Google Cloud PAYG",
+        "Google Cloud pay-as-you-go · view usage in Google Cloud Console",
+    ),
+    "gdp-premium-tier": (
+        "Google Developer Premium",
+        "No per-user CLI quota summary reported for this tier",
+    ),
+}
+_AGY_MODE_METADATA = (
+    (
+        "google cloud / enterprise",
+        "Gemini Enterprise",
+        "Pooled GCP project quota · view in Google Cloud Console (Gemini Enterprise → Usage & spend)",
+    ),
+    (
+        "google workspace",
+        "Google Workspace",
+        "Workspace quota managed in Gemini Admin Console (gemini.admin.google.com)",
+    ),
+    (
+        "api key",
+        "Gemini API Key",
+        "API key billing · view usage in Google AI Studio",
+    ),
+)
+_AGY_TIER_RE = re.compile(r"\btier\s*:\s*([a-z0-9][a-z0-9_-]{1,47})\b", re.IGNORECASE)
+
+
+def parse_agy_login_status(stdout, stderr=""):
+    """Extract allowlisted plan/tier metadata from `agy login --status`, stripping email/project PII."""
+    text = ((stdout or "") + "\n" + (stderr or "")).strip()
+    if not text:
+        return None, None
+    # Restrict parsing to parenthesized account metadata so signed-in emails are never inspected.
+    paren_match = re.search(r"\(([^()]{1,240})\)", text)
+    if not paren_match:
+        return None, None
+    meta = paren_match.group(1)
+    tier_match = _AGY_TIER_RE.search(meta)
+    if tier_match:
+        tier_key = tier_match.group(1).lower()
+        if tier_key in _AGY_TIER_METADATA:
+            return _AGY_TIER_METADATA[tier_key]
+    meta_low = meta.lower()
+    for needle, plan_label, note_text in _AGY_MODE_METADATA:
+        if needle in meta_low:
+            return plan_label, note_text
+    return None, None
+
+
+def _query_agy_login_status(agy_bin, timeout=4.0):
+    try:
+        proc = subprocess.run(
+            [agy_bin, "login", "--status"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    return parse_agy_login_status((proc.stdout or "")[:4096], (proc.stderr or "")[:4096])
+
+
 def collect_agy_usage(spec, now=None, home=None):
     acc_id = spec["id"]
     label = spec.get("label", acc_id)
@@ -1030,7 +1463,14 @@ def collect_agy_usage(spec, now=None, home=None):
 
     stdout = (proc.stdout or "")[:MAX_CLI_OUTPUT_BYTES]
     stderr = (proc.stderr or "")[:4096]
-    return parse_agy_usage_output(stdout, stderr, proc.returncode, account_id=acc_id, label=label, now=now)
+    card = parse_agy_usage_output(stdout, stderr, proc.returncode, account_id=acc_id, label=label, now=now)
+    if card.get("error") == "agy_no_quota_summary" and not card.get("plan"):
+        plan, note = _query_agy_login_status(agy_bin, timeout=min(4.0, timeout))
+        if plan:
+            card["plan"] = plan
+        if note:
+            card["note"] = note
+    return card
 
 
 # ---------------------------------------------------------------------------
@@ -1643,7 +2083,7 @@ def normalize_usage_account(raw, now=None):
             "summary": _clean_text(raw_cred.get("summary"), 96),
         }
 
-    plan = _clean_text(raw.get("plan"), 32)
+    plan = _clean_text(raw.get("plan"), 40)
     if plan and "@" in plan:
         plan = None
     note = _clean_text(raw.get("note"), 140)
@@ -1718,3 +2158,67 @@ def collect_usage_accounts(specs, now=None, home=None, max_workers=4):
     with ThreadPoolExecutor(max_workers=min(max_workers, len(enabled))) as executor:
         futures = [executor.submit(collect_account_usage, spec, ref_now, home) for spec in enabled]
         return [future.result() for future in futures]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Inspect sanitized local CLI account usage cards or refresh Claude /usage caches."
+    )
+    parser.add_argument("--config", help="Optional fleet-status.json file supplying usage_accounts")
+    parser.add_argument(
+        "--account",
+        action="append",
+        dest="accounts",
+        help="Restrict output/refresh to specific account id (repeatable)",
+    )
+    parser.add_argument(
+        "--refresh-claude",
+        action="store_true",
+        help="Opt-in: run `claude --safe-mode --ax-screen-reader` and send `/usage` ($0 API cost) to refresh local caches",
+    )
+    parser.add_argument(
+        "--cwd",
+        help="Trusted working directory for --refresh-claude (defaults to current working directory)",
+    )
+    parser.add_argument(
+        "--refresh-timeout",
+        type=float,
+        default=18.0,
+        help="Per-account timeout in seconds for --refresh-claude (default: 18)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.config:
+        cfg_data = _read_bounded_json(args.config)
+        if not isinstance(cfg_data, dict):
+            raise SystemExit("invalid config JSON")
+        specs = cfg_data.get("usage_accounts")
+        if specs is None:
+            specs = default_usage_accounts()
+        else:
+            validate_usage_accounts(specs)
+    else:
+        specs = default_usage_accounts()
+
+    if args.accounts:
+        wanted = set(args.accounts)
+        specs = [s for s in specs if s.get("id") in wanted]
+
+    if args.refresh_claude:
+        if not math.isfinite(args.refresh_timeout) or not 4.0 <= args.refresh_timeout <= 60.0:
+            raise SystemExit("invalid --refresh-timeout (must be between 4 and 60 seconds)")
+        claude_specs = [s for s in specs if s.get("provider") == "claude" and s.get("enabled", True) is True]
+        results = [
+            refresh_claude_usage_cache(s, cwd=args.cwd, timeout=args.refresh_timeout)
+            for s in claude_specs
+        ]
+        print(json.dumps(results, indent=2))
+        return 0 if results and all(r.get("ok") for r in results) else 1
+
+    cards = collect_usage_accounts(specs)
+    print(json.dumps(cards, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
