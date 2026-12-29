@@ -231,6 +231,157 @@ class DriveTransferTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), sha)
         return sha, json.loads(raw)["records"]
 
+    def recovery_setup(self, count=1):
+        self.add("worker", payload=b"baseline")
+        self.sync("worker")
+        self.add("central", payload=b"unrelated incoming item")
+        self.sync("central")
+        base = self.verified_head("worker")[1]
+        selected = []
+        for number in range(count):
+            self.source.write_bytes(("example " + str(number)).encode())
+            record = self.store("worker").import_file(
+                self.source, "doi:10.1234/test-" + str(number), "pdf", "application/pdf",
+                "https://example.invalid/paper", "open-access", license="CC BY 4.0",
+                acquired_at="2026-01-01T00:00:00Z")
+            selected.append(self.store_module.record_hash(record))
+        return base, selected
+
+    def recovery_args(self, base, selected, limit=1):
+        cfg = self.transfer.validate_config(self.configs["worker"])
+        path = self.auth / "recovery.json"
+        raw = self.transfer.encoded(dict(
+            schema_version=1, node="worker", approved_records=selected, base_records=base,
+            config_sha256=hashlib.sha256(self.transfer.encoded(cfg)).hexdigest()))
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return ("sync", "--publish-limit", str(limit), "--recovery-plan", str(path),
+                "--recovery-sha256", hashlib.sha256(raw).hexdigest())
+
+    def test_recovery_outgoing_canary(self):
+        base, selected = self.recovery_setup()
+        self.add("worker", payload=b"never approved")
+        before = set(self.store("worker").records())
+        result = self.cli("worker", *self.recovery_args(base, selected))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["scope"], "approved-outgoing")
+        self.assertGreater(receipt["remaining_incoming_records"], 0)
+        self.assertEqual(receipt["recovery_remaining"], 0)
+        self.assertEqual(receipt["excluded_outgoing"], 1)
+        self.assertEqual(receipt["added_to_manifest"], 1)
+        self.assertEqual(self.verified_head("worker")[1], sorted(base + selected))
+        self.assertEqual(set(self.store("worker").records()), before)
+        row = self.store("worker").records()[selected[0]]
+        self.assertEqual((self.cloud / "records" / (selected[0] + ".json")).read_bytes(),
+                         self.store_module.canonical_bytes(row))
+        self.assertEqual((self.cloud / "objects/sha256" / row["object_sha256"]).read_bytes(), b"example 0")
+
+    def test_recovery_checkpoint_and_resume_with_detached_object(self):
+        base, selected = self.recovery_setup(2)
+        args = self.recovery_args(base, selected, 2)
+        refusal = self.base / "refuse-upload"
+        refusal.write_text(self.transfer.remote_path("record", selected[1]))
+        failed = self.cli("worker", *args)
+        self.assertEqual(failed.returncode, 1)
+        status = json.loads((self.store("worker").root / ".drive-transfer/status.json").read_bytes())
+        self.assertEqual((status["added_to_manifest"], status["recovery_remaining"]), (1, 1))
+        self.assertEqual(self.verified_head("worker")[1], sorted(base + selected[:1]))
+        refusal.unlink()
+        result = self.cli("worker", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual((receipt["added_to_manifest"], receipt["uploaded_objects"]), (1, 0))
+        self.assertEqual(self.verified_head("worker")[1], sorted(base + selected))
+        events = self.base / "events.jsonl"
+        saved = events.read_bytes()
+        replay = self.cli("worker", *args)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout)["added_to_manifest"], 0)
+        self.assertEqual(json.loads(replay.stdout)["verified_prior_records"], 2)
+        obj = self.store("worker").records()[selected[0]]["object_sha256"]
+        (self.cloud / self.transfer.remote_path("object", obj)).write_bytes(b"corrupt!!")
+        self.assertEqual(self.cli("worker", *args).returncode, 1)
+        self.assertEqual(events.read_bytes(), saved)
+
+    def test_recovery_requires_intact_inherited_payloads_before_writing(self):
+        base, selected = self.recovery_setup()
+        args = self.recovery_args(base, selected)
+        obj = self.store("worker").records()[base[0]]["object_sha256"]
+        path = self.cloud / self.transfer.remote_path("object", obj)
+        path.unlink()
+        events = self.base / "events.jsonl"
+        saved = events.read_bytes()
+        for damaged in (None, b"bad hash"):
+            if damaged is not None:
+                path.write_bytes(damaged)
+            before = self.cloud_snapshot()
+            self.assertEqual(self.cli("worker", *args).returncode, 1)
+            self.assertEqual(before, self.cloud_snapshot())
+            self.assertEqual(events.read_bytes(), saved)
+
+    def test_recovery_rights_screen(self):
+        data = dict(rights="open-access", source_url="https://example.invalid/paper", license="CC0-1.0")
+        self.assertTrue(self.transfer.recovery_rights(data))
+        for change in (dict(rights="licensed"), dict(rights="unknown"), dict(source_url=""),
+                       dict(license=""), dict(license="CC BY-NC-ND 4.0"), dict(license="custom")):
+            self.assertFalse(self.transfer.recovery_rights({**data, **change}))
+
+    def test_recovery_preserves_detached_bytes_and_checks_damaged_object(self):
+        base, selected = self.recovery_setup()
+        args = self.recovery_args(base, selected)
+        refusal = self.base / "refuse-upload"
+        refusal.write_text("heads/worker.json")
+        self.assertEqual(self.cli("worker", *args).returncode, 1)
+        refusal.unlink()
+        self.assertEqual(self.verified_head("worker")[1], base)
+        obj = self.store("worker").records()[selected[0]]["object_sha256"]
+        file = self.cloud / self.transfer.remote_path("object", obj)
+        raw = file.read_bytes()
+        file.write_bytes(b"x" * len(raw))
+        before = self.cloud_snapshot()
+        self.assertEqual(self.cli("worker", *args).returncode, 1)
+        self.assertEqual(before, self.cloud_snapshot())
+        file.write_bytes(raw)
+        events = self.base / "events.jsonl"
+        prior = events.stat().st_size
+        result = self.cli("worker", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        paths = [json.loads(line)["path"] for line in events.read_bytes()[prior:].splitlines()]
+        self.assertFalse(any(p.startswith(("records/", "objects/")) for p in paths))
+        self.assertEqual(self.verified_head("worker")[1], sorted(base + selected))
+
+    def test_recovery_rejects_unsafe_or_unapproved_inputs(self):
+        base, selected = self.recovery_setup()
+        unknown = self.store_module.record_hash(self.add("worker", payload=b"unknown"))
+        before = self.cloud_snapshot()
+        for prior, keys in ((base, [unknown]), (base, []), (base, selected * 2),
+                            (["f" * 64], selected), (base, ["0" * 64])):
+            result = self.cli("worker", *self.recovery_args(prior, keys))
+            self.assertEqual(result.returncode, 1, (prior, keys))
+        args = self.recovery_args(base, selected)
+        for invalid in (args[:-2], args[:-1] + ("f" * 64,), args[:1] + args[3:]):
+            self.assertEqual(self.cli("worker", *invalid).returncode, 1)
+        self.configs["worker"]["folder_id"] = "different-synthetic-id"
+        self.assertEqual(self.cli("worker", *args).returncode, 1)
+        self.assertEqual(before, self.cloud_snapshot())
+
+    def test_recovery_lock_wait_does_not_overwrite_owner(self):
+        base, selected = self.recovery_setup()
+        self.configs["worker"]["lock_wait_seconds"] = 1
+        args = self.recovery_args(base, selected)
+        state = self.store("worker").root / ".drive-transfer"
+        before = (state / "status.json").read_bytes()
+        with self.transfer.operation_lock(state):
+            failed = self.cli("worker", *args)
+        self.assertEqual(failed.returncode, 1)
+        event, = (state / "failures").glob("*.json")
+        receipt = json.loads(event.read_bytes())
+        self.assertEqual(receipt["reason"], "lock_wait_timeout")
+        self.assertGreaterEqual(receipt["lock_wait_seconds"], 1)
+        self.assertEqual(before, (state / "status.json").read_bytes())
+        self.assertEqual(self.verified_head("worker")[1], base)
+
     def test_periodic_one_record_cli_canary(self):
         record = self.add("central")
         sha = self.store_module.record_hash(record)
