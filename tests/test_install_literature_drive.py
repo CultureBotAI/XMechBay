@@ -41,7 +41,8 @@ class FakeLaunchd:
             return subprocess.CompletedProcess(args, 0, "GUI domain", "")
         if not self.loaded:
             return subprocess.CompletedProcess(args, 113, "", 'Could not find service "' + installer.LABEL + '"')
-        text = self.plan["plist_path"] + "\n" + "\n".join(self.plan["plist"]["ProgramArguments"])
+        text = ("\tpath = " + self.plan["plist_path"] + "\n\tprogram = /usr/bin/python3\n\targuments = {\n\t\t"
+                + "\n\t\t".join(self.plan["plist"]["ProgramArguments"]) + "\n\t}\n")
         return subprocess.CompletedProcess(args, 0, text, "")
 
 
@@ -270,6 +271,26 @@ class DriveInstallerTests(unittest.TestCase):
         self.launchd.plan = sync
         with self.assertRaisesRegex(RuntimeError, "receive-only arguments"):
             self.install(plan, content)
+
+    def test_receive_verifies_one_complete_loaded_arguments_block(self):
+        self.config.update(node="example-cache", role="cache", hub="example-hub", peers=[])
+        self.write_config()
+        plan, _, _, _ = installer.build_plan(self.input, self.root, self.home, receive_limit=1)
+        args = "\n".join(plan["plist"]["ProgramArguments"])
+        start = "arguments = {\n"
+        end = "\n}"
+        exact = start + args + end
+        prefix = "path = " + plan["plist_path"] + "\nprogram = /usr/bin/python3\n"
+        for fields in (prefix.replace("program = ", "program = other-"), prefix + "program = other\n",
+                       prefix.replace(".plist", ".plist.extra")):
+            result = subprocess.CompletedProcess([], 0, fields + exact, "")
+            with self.subTest(fields=fields), self.assertRaisesRegex(RuntimeError, "program or plist"):
+                installer.verify_loaded(result, plan)
+        for block in (args, start + args, exact + "\n" + exact, start + "extra\n" + args + end,
+                      start + args + "\n--limit\n100" + end, start + args + "\nextra" + end):
+            result = subprocess.CompletedProcess([], 0, prefix + block, "")
+            with self.subTest(block=block), self.assertRaisesRegex(RuntimeError, "receive-only arguments"):
+                installer.verify_loaded(result, plan)
 
     def test_publish_limit_requires_an_integer_within_the_runtime_bound(self):
         for value in (0, -1, 101, True, 1.5, "5"):

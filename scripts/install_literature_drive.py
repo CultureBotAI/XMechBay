@@ -229,8 +229,18 @@ def verify_loaded(result, plan):
         raise RuntimeError("Loaded job does not identify the planned plist, release and config")
     if "receive_limit" in plan:
         lines = [line.strip() for line in result.stdout.splitlines()]
-        args = plan["plist"]["ProgramArguments"]
-        if not any(lines[i:i + len(args)] == args for i in range(len(lines))):
+        for field, value in (("program", PYTHON), ("path", plan["plist_path"])):
+            prefix = field + " = "
+            if [line for line in lines if line.startswith(prefix)] != [prefix + value]:
+                raise RuntimeError("Loaded receive-only program or plist differs")
+        # Repeated options can override a qualified limit. Require exactly
+        # one whole arguments block, including the closing delimiter.
+        marker = "arguments = {"
+        if lines.count(marker) != 1:
+            raise RuntimeError("Missing or ambiguous receive-only arguments")
+        start = lines.index(marker) + 1
+        expected_block = [*plan["plist"]["ProgramArguments"], "}"]
+        if lines[start:start + len(expected_block)] != expected_block:
             raise RuntimeError("Loaded job differs from the receive-only arguments")
 
 
