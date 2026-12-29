@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "hosts": {
+    "laptop-a": {
+      "prefers": ["compute", "data"],
+      "max_sessions": 8,
+      "min_free_gib_by_workload": {"data": 100, "compute": 50},
+      "max_load_per_cpu": 1.5
+    },
+    "laptop-b": {
+      "prefers": ["api"],
+      "takes_slack": true,
+      "refuses": ["data"],
+      "max_sessions": 6
+    }
+  },
+  "held_mechs": ["DetachedMech"],
+  "mech_profiles": {
+    "IndexMech": {"workload": "data"}
+  },
+  "max_active_per_mech": 1,
+  "thresholds": {
+    "issue_triage_p2": 100,
+    "pr_backlog_blocks_discovery": 20
+  }
+}

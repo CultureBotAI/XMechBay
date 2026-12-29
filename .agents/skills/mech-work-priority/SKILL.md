@@ -1,0 +1,182 @@
+---
+name: mech-work-priority
+description: Rank the next work for each Mech in the fleet and say which Mac should do it. Builds one ordered work list from a fleet-ops run (sessions, pull-request and issue backlog, host resources) plus a short hand-written overlay, then routes each ready item to the host that prefers that kind of work (compute and data-heavy work to one Mac, API and literature work to another, slack to whichever has room). Use this whenever the user asks what a Mech or the fleet should work on next, how to split or divide work between machines, which host should take a task, why a Mech has no session, what to start when a host frees up, or for a per-Mech priority or work plan, even if they do not say "priority".
+---
+
+# Mech work priority: what next, for which Mech, on which Mac
+
+`fleet-ops` answers "what is wrong and who owns it". This skill answers the
+next question: **given everything open, what should each Mech do next, in what
+order, and on which machine.** It produces a plan to read and propose. It
+starts no session, sends no input and merges nothing.
+
+Use it after an observation, not instead of one. The inputs are:
+
+| Input | What it carries | Who writes it |
+|---|---|---|
+| A fleet-ops run directory | sessions, backlog per Mech, host resources | `fleet_ops.py observe` |
+| A config | hosts, what each prefers, limits, held Mechs | the operator, once |
+| An overlay (optional) | judgement the run cannot see | you, per planning round |
+
+## Workflow
+
+1. **Observe.** Run `fleet-ops` `observe` (see that skill) and note the run
+   directory. A plan built from an old run routes work to hosts as they were;
+   check the `Observed` line and re-observe if it is more than an hour or two
+   old, or after anything large changed (a host restarted, disk freed).
+2. **Write the overlay.** Add what only you know: owner decisions that are
+   pending, campaigns that are planned but not started, commits that exist on
+   one machine only, holds, and corrections to the derived items. Give every
+   item its evidence, and say when a claim was not re-checked today. See
+   [the field reference](references/fields.md).
+3. **Rank.**
+
+   ```bash
+   python3 .agents/skills/mech-work-priority/scripts/mech_work_priority.py rank \
+     --config .local/mech-work-priority.json \
+     --run .local/fleet-ops/runs/<run> \
+     --overlay <overlay.json>
+   ```
+
+   It writes `PRIORITY.md`, `priority.json` and `items.json` under
+   `<run>/priority/` (private: directory 0700, files 0600) and prints the
+   action counts. Exit 2 means an input was wrong; nothing is written, and the
+   message names the field.
+4. **Read the plan critically before showing it.** The script orders and
+   routes; it does not know whether a count is stale, whether two items are the
+   same work, or whether a "ready" item has a blocker nobody recorded. Check
+   the list under "Reading the plan" below, fix the overlay or config, and
+   rank again. Two or three rounds is normal.
+5. **Present it** as a proposal: owner decisions first, then what would start
+   on each host, then what waits and why. Starting sessions, answering
+   prompts, merging and deleting each need their own authorization; the plan
+   grants none.
+
+To try it on the synthetic example:
+
+```bash
+python3 .agents/skills/fleet-ops/scripts/fleet_ops.py --config examples/fleet-ops.json \
+  observe --snapshot examples/fleet-snapshot.json --resources-json examples/fleet-ops-resources.json \
+  --issues-json examples/fleet-ops-issues.json --out .local/fleet-ops/runs/example
+python3 .agents/skills/mech-work-priority/scripts/mech_work_priority.py rank \
+  --config examples/mech-work-priority.json --run .local/fleet-ops/runs/example \
+  --overlay examples/mech-work-priority-overlay.json
+```
+
+## How the order is decided
+
+Items sort by, in turn:
+
+1. **Consequence**: `P0` (work or data is being lost now), `P1` (a person or a
+   session is blocked, or work exists in one place only), `P2` (throughput),
+   `P3` (hygiene and growth), then unranked.
+2. **The ladder**, within one consequence level. Earlier rungs go first
+   because they unblock or protect what later rungs depend on:
+
+   | Rung | Kind | Default | Meaning |
+   |---|---|---|---|
+   | 1 | `answer_prompt` | P1 | a session is waiting for a person |
+   | 2 | `protect_work` | P1 | commits or data that exist in one place only |
+   | 3 | `stalled_goal` | P2 | a paused, stalled or usage-limited goal |
+   | 4 | `in_flight` | P2 | work a session is doing now |
+   | 5 | `resolve_findings` | P2 | review findings on an open change |
+   | 6 | `merge_ready` | P2 | green pull requests awaiting review |
+   | 7 | `repair_prs` | P2 | failing checks and conflicts |
+   | 8 | `campaign` | P2 | a planned multi-session goal, not started |
+   | 9 | `classify_drafts` | P3 | green drafts: undraft or close |
+   | 10 | `issue_triage` | P3 | open issues to triage |
+   | 11 | `add_records` | P3 | discovery of new records |
+   | 12 | `maintenance` | P3 | cleanup |
+
+   Finishing comes before starting: a green pull request that nobody reviews
+   is finished work earning nothing, and new discovery on top of a long review
+   queue only lengthens it. That is why discovery for a Mech is **blocked**
+   once its open pull requests reach `pr_backlog_blocks_discovery` (20).
+3. **Weight** (larger first): the number of pull requests or issues behind the
+   item, so the biggest pile leads its rung.
+4. Mech name, then title, so two runs on the same inputs give the same list.
+
+The consequence of an item is a judgement. The defaults are a starting point;
+raise or lower one in the overlay and write why in `evidence`.
+
+## How the host is decided
+
+Each item has a **workload**: `compute` (CPU or memory bound), `data` (large
+local files), `api` (network bound: literature and source retrieval, GitHub),
+`light` (review, repair, small edits) or `unclassified`. Each host lists the
+workloads it `prefers`, may `takes_slack` (accept anything it does not
+`refuses` when no preferring host has room), and has limits.
+
+A ready item is routed in this order:
+
+1. an explicit `host` on the item;
+2. `state_host`: the machine that holds the item's local state (unpushed
+   commits, a built index). Work goes to its state, not the other way;
+3. the Mech profile's `host`;
+4. hosts that prefer the workload, in config order, then slack hosts.
+
+A candidate must pass every gate, and **an unknown reading closes the gate**:
+reachable, disk at or above the floor for that workload, load per CPU at or
+below `max_load_per_cpu`, and a free session slot. If the first choice fails
+and another host passes, the item spills over and the plan says why. If none
+passes, the item **waits** on its first choice with the reason.
+
+Two kinds of ready work use sessions differently:
+
+- **Work streams** (`campaign`, `add_records`, `other`) need a session of
+  their own on the Mech's branch. A Mech runs `max_active_per_mech` streams at
+  a time (default 1); the rest appear under "Next for a Mech that is already
+  busy". A stream reuses the Mech's idle session on that host when there is one.
+- **Steward work** (everything else: review, repair, triage, publishing
+  at-risk commits, cleanup) joins the host's **steward queue**. One steward
+  session per host (`steward_sessions`, default 1; 0 when an existing
+  supervisor does it) works down the queue in order, so twenty review items
+  cost one session, not twenty.
+
+Held Mechs (`held_mechs`) get no new work: their ready items show as `held`.
+Decisions that belong to the owner still reach the owner, and a session found
+working on a held Mech raises a warning rather than being hidden.
+
+## Reading the plan
+
+`PRIORITY.md` has, in order: hosts with their open and closed gates; decisions
+for the owner; what to start on each host; each host's steward queue; what
+waits for room; one row per Mech; what is running; what is next for busy Mechs;
+what is blocked, held or unroutable; warnings. Before presenting it, check:
+
+- **Closed gates first.** A host below its disk floor takes nothing, and the
+  plan then pushes its work to the other host or to "waiting". That is a
+  finding to report at the top, not a detail in a table.
+- **Counts are a lower bound.** fleet-ops reads the first 100 pull requests of
+  a repository; a Mech with more is larger than its weight says.
+- **`ready` is a claim.** A derived item is ready only as far as the run can
+  see. Add `blocked_by` for anything you know stands in the way (an owner
+  hold, a failing dependency, a missing credential).
+- **Authority is not capacity.** Routing review to a host says it has room,
+  not that it may merge. Say in the proposal who merges.
+- **Cached session rows from an unreachable host are skipped** and counted
+  under Warnings; a Mech whose only row is cached shows as having no session,
+  which may be wrong. Check the host.
+- **Overlay rules that matched nothing** are listed under Warnings: usually
+  the backlog moved and the rule is out of date. Remove or fix them.
+- **A session working on a held Mech**, or one Mech with work streams on two
+  hosts, is flagged under Warnings. Report it; do not resolve it yourself.
+
+When the split looks wrong, change the cause, not the output: a host preference
+or limit in the config, a Mech profile, a `kind_workload` override, or one
+item's workload in the overlay. Then rank again.
+
+## What this skill does not do
+
+- It does not start, stop or type into any session, and it does not dispatch.
+  Use `fleet-ops` and `mac-orchestration` for that, each with its own
+  authorization. Starting several sessions at once also needs a canary first.
+- It does not decide for the owner. `needs_owner` items are listed for the
+  owner with their evidence; put your recommendation in the proposal.
+- It does not observe. Without a current fleet-ops run it has nothing true to
+  rank; with `--items` it ranks a saved list as it was.
+- It keeps real plans out of Git: configs with real hosts, overlays and the
+  `priority/` output belong in ignored local storage. The files under
+  `examples/` are synthetic.
+
+Regression tests: `python3 -B -m unittest discover -s tests -p 'test_mech_work_priority.py'`.
