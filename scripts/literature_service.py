@@ -756,10 +756,6 @@ class Hub:
         return Timed(self.cfg, self.state)
 
     def run(self, limit, pages, index_batch, check_only=False, *, lease=None):
-        self.phase("local")
-        start = time.monotonic()
-        self.local_records = self.store.records()
-        self.stats["local_seconds"] = round(time.monotonic() - start, 3)
         self.phase("lock")
         wait = time.monotonic()
         try:
@@ -770,6 +766,12 @@ class Hub:
                 )
                 self.stats["lock_acquired"] = True
                 self.stats["lock_wait_seconds"] = round(time.monotonic() - wait, 3)
+                # Another owner may have imported and published while we waited.
+                # Read after handoff, before starting the provider budget.
+                self.phase("local")
+                start = time.monotonic()
+                self.local_records = self.store.records()
+                self.stats["local_seconds"] = round(time.monotonic() - start, 3)
                 self.cloud = self.transport()
                 self.snapshot_time = time.time()
                 self.snapshot()

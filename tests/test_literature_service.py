@@ -286,6 +286,32 @@ class ServiceTest(unittest.TestCase):
             with self.assertRaises((ValueError, KeyError)):
                 self.h.lookup(self.request("2"))
 
+    def test_waiter_sees_records_published_by_previous_lock_owner(self):
+        # Finish a real one-item exchange at the lock handoff, without sleeps.
+        previous = service.Hub(drive, store, self.store, self.h.cfg, self.state)
+        previous.transport = lambda: self.cloud
+        lock = drive.operation_lock
+
+        def handoff(state, wait_seconds=0):
+            if state == self.state:
+                with patch.object(drive, "operation_lock", lock):
+                    previous.run(1, 1, 1)
+                self.assertEqual(previous.stats["imported"], 1)
+                self.assertIn(store.record_hash(self.rec), previous.own)
+            return lock(state, wait_seconds)
+
+        with (
+            patch.object(drive, "operation_lock", handoff),
+            patch.object(self.h, "download", wraps=self.h.download) as download,
+        ):
+            self.h.run(1, 1, 1)
+        self.assertEqual(self.h.stats["starting_incoming_records"], 0)
+        self.assertEqual(self.h.stats["imported"], 0)
+        self.assertEqual(self.h.stats["added_to_manifest"], 1)
+        self.assertIn(store.record_hash(self.own), self.h.own)
+        for call in download.call_args_list:
+            self.assertNotIn(self.rec["object_sha256"], call.args[1])
+
     def test_lock_event(self):
         latest = self.h.base / "latest.json"
         old = {"reason": "network_unavailable"}

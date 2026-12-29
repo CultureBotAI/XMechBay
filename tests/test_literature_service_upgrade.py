@@ -324,8 +324,7 @@ class UpgradeTest(unittest.TestCase):
 
     def recover(self):
         u = up.Upgrade(self.pins, "fresh", recovery=True)
-        with u.lock():
-            return u.restore_locked()
+        return u.rollback()
 
     def assert_before(self):
         self.assertEqual(up.read_pair(), self.before)
@@ -462,24 +461,84 @@ class UpgradeTest(unittest.TestCase):
         self.assertTrue(u.journal.exists())
         self.assertEqual(self.changes, ["unload", "load"])
 
-    def test_receipt_failure_recovers_under_lock(self):
+    def test_run_at_load_can_transfer_and_receipt_failure_restores_idle_job(self):
         u = self.qualified_files()
         save = up.save
+        started = []
+
+        def launch(action, *args, **kwargs):
+            if action == "bootout":
+                self.assertFalse(self.busy)
+                with self.assertRaises(u.driver.TransferError), u.lock():
+                    self.fail("unload without transfer lock")
+            result = self.launchctl(action, *args, **kwargs)
+            if action == "bootstrap":
+                # RunAtLoad must be able to start even with a zero lock wait.
+                with u.lock():
+                    started.append(self.loaded)
+                self.busy = self.loaded == u.job
+            return result
+
+        def finish_worker(_):
+            self.assertTrue(self.busy)
+            with u.lock():
+                self.busy = False
 
         def fail(path, data):
             if path.name == "activation.json":
-                with self.assertRaises(u.driver.TransferError):
-                    with u.lock():
-                        self.fail("missing lock")
+                self.assertTrue(self.busy)
+                with self.assertRaises(u.driver.TransferError), u.driver.operation_lock(roll.BASE):
+                    self.fail("missing upgrade lock")
                 raise OSError("simulated interruption")
             save(path, data)
 
-        with patch.object(up, "save", fail), self.assertRaises(OSError):
+        with (
+            patch.object(up.installer, "launchctl", launch),
+            patch.object(up.time, "sleep", finish_worker),
+            patch.object(up, "save", fail),
+            self.assertRaisesRegex(OSError, "simulated interruption"),
+        ):
             u.activate()
         self.assert_before()
+        self.assertEqual(started, [u.job, self.original])
         self.assertEqual(self.changes, ["unload", "load", "unload", "load"])
         with self.assertRaisesRegex(RuntimeError, "already used"):
             u.activate()
+
+    def test_automatic_recovery_never_unloads_persistently_busy_generation(self):
+        u = self.qualified_files()
+
+        def fail(path, data):
+            self.assertEqual(path.name, "activation.json")
+            self.busy = True
+            raise OSError("receipt failure")
+
+        with (
+            patch.object(up, "save", fail),
+            patch.object(up, "RECOVERY_WAIT", 0),
+            self.assertRaisesRegex(RuntimeError, "Inspect job") as caught,
+        ):
+            u.activate()
+        self.assertIn("Busy", str(caught.exception.__cause__))
+        self.assertEqual(self.changes, ["unload", "load"])
+        self.assertEqual(self.loaded, u.job)
+        self.assertEqual(up.read_pair(), u.new)
+        self.busy = False
+        self.recover()
+        self.assert_before()
+
+    def test_switch_serializes_activation_and_manual_rollback(self):
+        u = self.qualified_files()
+        with u.driver.operation_lock(roll.BASE), self.assertRaises(u.driver.TransferError):
+            u.activate()
+        self.assert_before()
+        self.assertFalse(u.journal.exists())
+        u.activate()
+        recovery = up.Upgrade(self.pins, "fresh", recovery=True)
+        with u.driver.operation_lock(roll.BASE), self.assertRaises(recovery.driver.TransferError):
+            recovery.rollback()
+        self.assertEqual(self.loaded, u.job)
+        self.assertEqual(up.read_pair(), u.new)
 
     def test_crash_between_replacements_recovers_without_candidate(self):
         u = self.qualified_files()

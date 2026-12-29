@@ -34,6 +34,7 @@ FIELDS = {
     "target",
 }
 COUNTS = {"one": 1, "ten": 10}
+RECOVERY_WAIT = 950  # Same upper bound as a qualification trial.
 SUFFIX = r"\.bak-service-upgrade-[0-9]{8}"
 
 
@@ -70,6 +71,7 @@ def identity(job, idle):
         ),
         "Loaded service differs from the pinned schedule",
     )
+    return lines
 
 
 def program(root, binding):
@@ -386,6 +388,11 @@ class Upgrade:
         # Fail immediately if a transfer is active. Never unload a busy job.
         return self.driver.operation_lock(self.state, wait_seconds=0)
 
+    def switch_lock(self):
+        # Serialize operators across attempts. Workers never take this lock.
+        installer.require_private_directory(roll.BASE)
+        return self.driver.operation_lock(roll.BASE, wait_seconds=0)
+
     def prepare_switch(self):
         self.suffix = ".bak-service-upgrade-" + datetime.now().strftime("%Y%m%d")
         for path, content, mode in zip(pair(self.suffix), self.old, (0o700, 0o600)):
@@ -419,17 +426,23 @@ class Upgrade:
         self.check_journal()
 
     def activate(self, preflight=False):
-        with self.lock():
-            self.ready()
-            if preflight:
+        if preflight:
+            with self.lock():
+                self.ready()
                 return {"action": "preflight", "idle": True, "release": self.root.name}
-            self.prepare_switch()
+        with self.switch_lock():
+            prepared = False
             try:
-                self.candidate()
-                identity(self.old_job, True)
-                check(read_pair() == self.old, "Concurrent change")
-                roll.unload(self.old_job)
-                self.replace(self.old, self.new)
+                with self.lock():
+                    self.ready()
+                    self.prepare_switch()
+                    prepared = True
+                    self.candidate()
+                    identity(self.old_job, True)
+                    check(read_pair() == self.old, "Concurrent change")
+                    roll.unload(self.old_job)
+                    self.replace(self.old, self.new)
+                # RunAtLoad can start the worker inside bootstrap.
                 started = time.time()
                 self.bootstrap(self.job, self.new)
                 self.candidate()
@@ -444,15 +457,46 @@ class Upgrade:
                 save(self.root / "activation.json", result)
                 return result
             except BaseException:
+                if not prepared:
+                    raise
                 try:
-                    self.restore_locked()
+                    self.wait_for_candidate()
+                    self.restore()
                 except Exception as exc:
                     raise RuntimeError(
                         "Inspect job and files before retrying rollback"
                     ) from exc
                 raise
 
-    def restore_locked(self):
+    def wait_for_candidate(self):
+        """Let an immediate startup finish without holding the transfer lock."""
+        deadline = time.monotonic() + RECOVERY_WAIT
+        wall = time.time() + RECOVERY_WAIT
+        while read_pair() == self.new:
+            view = roll.show(roll.LABEL)
+            if view.returncode:
+                installer.require_absent(view)
+                return
+            lines = identity(self.job, False)
+            if "state = not running" in lines and "active count = 0" in lines:
+                return
+            left = min(deadline - time.monotonic(), wall - time.time())
+            check(left > 0, "Busy job during automatic recovery")
+            time.sleep(min(1, left))
+
+    def rollback(self):
+        with self.switch_lock():
+            return self.restore()
+
+    def restore(self):
+        # Revalidate all preconditions under the transfer lock after waiting.
+        with self.lock():
+            reload_previous = self.restore_files_locked()
+        if reload_previous:
+            self.bootstrap(self.old_job, self.old)
+        return self.restored()
+
+    def restore_files_locked(self):
         # Use only the pinned predecessor, backups and pre-switch journal.
         # The staged worker and its activation receipt may be unavailable.
         self.check_journal()
@@ -470,15 +514,14 @@ class Upgrade:
             installer.require_absent(view)
         elif current == self.old:
             identity(self.old_job, False)
-            return self.restored()
+            return False
         else:
             check(current[1] == self.new[1], "Unexpected loaded generation")
             identity(self.job, True)
             roll.unload(self.job)
         self.check_journal()
         self.replace(current, self.old)
-        self.bootstrap(self.old_job, self.old)
-        return self.restored()
+        return True
 
     def restored(self):
         result = {"action": "restored", "release": self.pins["worker"]}
@@ -524,8 +567,7 @@ def main():
         installer.absolute(args.pins), args.attempt, action in ("rollback", "installed")
     )
     if action == "rollback":
-        with u.lock():
-            return u.restore_locked()
+        return u.rollback()
     if action in ("plan", "stage", "installed"):
         return getattr(u, action)()
     if action in ("preflight", "activate"):

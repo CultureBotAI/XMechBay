@@ -70,12 +70,14 @@ Activation and rollback require their own decisions.
 
 ## Switch and observe
 
-With explicit approval, run `activate` once. Under the transfer lock the
-helper checks identity and idle state, saves adjacent
+With explicit approval, run `activate` once. A separate lock in the service
+installation directory serializes activation and rollback across attempts.
+Under the transfer lock the helper checks identity and idle state, saves adjacent
 `.bak-service-upgrade-YYYYMMDD` copies, and writes the private
 `upgrade.json` journal before unloading. It checks the expected bytes on
-both replacements, bootstraps the candidate, verifies the loaded job and
-records `activation.json`. An existing mismatched backup stops activation.
+both replacements, then releases the transfer lock before bootstrapping
+the candidate so its immediate worker can run. It verifies the loaded job
+and records `activation.json`. An existing mismatched backup stops activation.
 Preserve it and investigate.
 
 Run `installed` to read back the previously queued object through the live
@@ -92,8 +94,12 @@ and requires an idle job.
 
 ## Recover after an interruption
 
-If activation fails after journaling, the helper tries to restore the
-immediate predecessor under the same lock. A busy or unfamiliar job, a
+If activation fails after journaling, the helper allows up to 950 seconds
+for the identified candidate to finish its initial run. It holds only the
+operator lock during this wait. Recovery reacquires the transfer lock and
+checks identity, pins, idle state and publication intent again before
+switching files. It releases the transfer lock before loading the predecessor.
+Manual rollback requires an idle window immediately. A busy or unfamiliar job, a
 changed file, an open publication intent or an uncertain launchd state
 requires inspection. Keep all evidence, wait for an idle window and resolve
 the discrepancy before using `rollback` with the original pins and attempt.
