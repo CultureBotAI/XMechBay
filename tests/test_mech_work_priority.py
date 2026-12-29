@@ -257,7 +257,8 @@ class DeriveTests(unittest.TestCase):
         self.assertNotIn("sample-claw", inv["mechs"])  # only Mech sessions make Mech work
 
     def test_missing_run_files_are_unknown_not_empty(self):
-        inv = MWP.derive(RunDir(self, sessions=[], issues={}).path, None, config())
+        backlog = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 0, "open_prs": 0, "prs": []}}
+        inv = MWP.derive(RunDir(self, sessions=[], issues=backlog).path, None, config())
         self.assertEqual(inv["coverage"], {"sessions": "ok", "issues": "ok", "resources": "missing"})
         self.assertIsNone(inv["hosts"]["laptop-a"]["disk_free_gib"])
         result = MWP.rank(
@@ -358,6 +359,87 @@ class DeriveTests(unittest.TestCase):
         with self.assertRaises(MWP.InputError) as caught:
             MWP.derive(RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path, contradiction, config())
         self.assertIn("blocked_by", str(caught.exception))
+
+    def test_session_rows_from_a_host_that_was_not_read_are_not_current_either(self):
+        hosts = [host_row("laptop-a", 3, stale=True), host_row("laptop-b", 1)]
+        rows = [
+            session("laptop-a", "SampleMech", "idle"),
+            session("laptop-a", "OtherMech", "Working", stream="causal"),
+            session("laptop-a", "ThirdMech", "APPROVAL"),
+            session("laptop-b", "FourthMech", "idle"),
+        ]
+        overlay = {"items": [item("SampleMech", "Literature search", "add_records", workload="api")]}
+        run = RunDir(self, sessions=rows, issues={"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 0, "open_prs": 0, "prs": []}},
+                     resources=RESOURCES, host_rows=hosts).path
+        inv = MWP.derive(run, overlay, config(derive_discovery=False))
+        # An old "idle" may be working now, an old "Working" may have stopped, an old prompt may be answered.
+        for mech in ("SampleMech", "OtherMech", "ThirdMech"):
+            self.assertEqual(inv["mechs"][mech]["sessions"], {"laptop-a": {"cached": 1}}, mech)
+            self.assertTrue(any(mech in note and "laptop-a" in note and "counted as busy" in note for note in inv["notes"]), mech)
+        self.assertEqual(kinds(inv, "OtherMech"), [])
+        self.assertEqual(kinds(inv, "ThirdMech"), [])
+        self.assertEqual(inv["mechs"]["FourthMech"]["sessions"], {"laptop-b": {"idle": 1}})  # the live host is read as before
+        self.assertEqual(routes(MWP.rank(inv, config()))["Literature search"], ("next", None))
+        replayed = MWP.derive(run, overlay, config(derive_discovery=False), replay=True)
+        self.assertEqual(replayed["mechs"]["SampleMech"]["sessions"], {"laptop-a": {"idle": 1}})
+        self.assertEqual(one(replayed, "OtherMech", "in_flight")["running_on"], "laptop-a")
+        self.assertEqual(one(replayed, "ThirdMech", "answer_prompt")["running_on"], "laptop-a")
+
+    def test_a_session_waiting_for_a_person_holds_its_mech_s_stream_even_when_the_row_names_no_host(self):
+        rows = [session(None, "SampleMech", "APPROVAL", stream="causal"), session(None, "OtherMech", "Goal stalled (/goal resume)")]
+        overlay = {
+            "items": [
+                item("SampleMech", "Literature search", "add_records", workload="api"),
+                item("OtherMech", "Other search", "add_records", workload="api"),
+                item("ThirdMech", "Approve the release", "merge_ready", readiness="needs_owner"),
+                item("ThirdMech", "Third search", "add_records", workload="api"),
+            ]
+        }
+        run = RunDir(self, sessions=rows, issues={"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 0, "open_prs": 0, "prs": []}},
+                     resources=RESOURCES).path
+        inv = MWP.derive(run, overlay, config(derive_discovery=False))
+        prompt = one(inv, "SampleMech", "answer_prompt")
+        self.assertIsNone(prompt["running_on"])
+        self.assertIn("a host the run did not name", prompt["title"])
+        got = routes(MWP.rank(inv, config()))
+        self.assertEqual(got["Literature search"], ("next", None))
+        self.assertEqual(got["Other search"], ("next", None))
+        # A decision the owner wrote into the overlay is not a session, so it holds no stream.
+        self.assertEqual(got["Third search"], ("start", "laptop-b"))
+
+    def test_a_run_made_without_the_backlog_says_so_and_does_not_look_like_an_empty_backlog(self):
+        # fleet-ops `observe --no-issues` writes issues.json as an empty object.
+        run = RunDir(self, sessions=[session("laptop-a", "SampleMech", "idle")], issues={}, resources=RESOURCES).path
+        inv = MWP.derive(run, None, config())
+        self.assertEqual(inv["coverage"]["issues"], "empty")
+        result = MWP.rank(inv, config())
+        self.assertTrue(any("issues.json" in warning and "backlogs are unknown" in warning for warning in result["warnings"]))
+        # A run file that parses but is not the object fleet-ops writes was not read either.
+        for name in ("sessions", "issues", "resources"):
+            (run / (name + ".json")).write_text("[]")
+        odd = MWP.derive(run, None, config())
+        self.assertEqual(odd["coverage"], {"sessions": "unreadable", "issues": "unreadable", "resources": "unreadable"})
+
+    def test_pull_requests_that_fit_no_pile_are_named_and_not_dropped(self):
+        prs = [
+            pull(1, mergeable="UNKNOWN"),
+            pull(2, checks=None),
+            pull(3, checks="PENDING"),
+            pull(4, draft=True, checks=None),
+            pull(5),
+        ]
+        issues = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 0, "open_prs": 5, "prs": prs}}
+        inv = MWP.derive(RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path, None, config())
+        self.assertEqual(one(inv, "SampleMech", "merge_ready")["weight"], 1)
+        notes = [note for note in inv["notes"] if "SampleMech" in note and "in no item" in note]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("4 open pull requests", notes[0])
+        for number in ("#1", "#2", "#3", "#4"):
+            self.assertIn(number, notes[0])
+        self.assertNotIn("#5", notes[0])
+        tidy = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 0, "open_prs": 1, "prs": [pull(5)]}}
+        clean = MWP.derive(RunDir(self, sessions=[], issues=tidy, resources=RESOURCES).path, None, config())
+        self.assertFalse(any("in no item" in note for note in clean["notes"]))
 
     def test_agent_questions_and_unsent_drafts_reach_the_owner_with_their_own_wording(self):
         asking = dict(session("laptop-a", "SampleMech", "idle", stream="curation"), agent_message="Shall I push?")

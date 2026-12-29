@@ -190,7 +190,15 @@ what is blocked, held or unroutable; warnings. Before presenting it, check:
 - **Cached session rows from an unreachable host are kept against their
   Mech** as sessions that could not be read. They produce no work item, they
   count as busy, and Warnings names the Mech. Check the host before moving
-  that Mech's work elsewhere.
+  that Mech's work elsewhere. Rows from a host whose snapshot is stale or
+  saved are read the same way unless you rank with `--replay`.
+- **Pull requests in no pile.** A pull request whose checks are pending or
+  never ran, or whose mergeability GitHub has not computed, is in no item.
+  Warnings names them per Mech. A repository without checks has every pull
+  request there, so its review work has to come from the overlay.
+- **No backlog is not an empty backlog.** A run made with `--no-issues` has
+  coverage `issues empty` and a warning; the plan then holds session and
+  overlay items only.
 - **Three kinds of waiting reach the owner**, each with its own wording: a
   prompt that takes a keystroke, a question the agent asked in plain text, and
   text sitting unsent in a composer. The last may be the interface's own
