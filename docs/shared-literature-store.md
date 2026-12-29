@@ -6,15 +6,17 @@ worker. Each worker receives the whole metadata catalog and abstract objects.
 PDFs, full text, supplements and generic source artifacts download from the hub only when requested. A
 worker's new acquisitions upload to the hub on its next successful sync.
 
-This is a local object store replicated over existing SSH access. It does not
+The [research workflow](literature-workflow.md) uses a stable `literature` command
+and the configured Drive transport to register, publish and retrieve material.
+The store also supports a separately configured SSH transport. It does not
 mount a network filesystem, synchronize a live Zotero/SQLite database, replace
 an existing reference manager, or remove original downloads and caches. It
 does not discover publications or obtain publisher credentials. Existing
-acquisition tools continue to retrieve and validate source material before an
-explicit import.
+acquisition tools continue to retrieve and validate source material. The research
+workflow then registers the selected result and publishes it as part of acquisition.
 
-An optional [Google Drive transport](drive-literature-transfer.md) uses the same
-store format when machines cannot reach each other directly. It has separate
+The [Google Drive transport](drive-literature-transfer.md) uses the same store
+format when machines cannot reach each other directly. It has separate
 authentication, immutable runtime and scheduling, and can coexist with SSH.
 
 ## Identity and storage
@@ -104,14 +106,12 @@ Import only bytes already acquired under the applicable rights, and supply
 `--rights` explicitly. The original file remains:
 
 ```bash
-/usr/bin/python3 -B "$literature_release/literature_store.py" \
-  --root "$HOME/Literature" add-artifact acquisitions/example.json \
+"$HOME/.local/bin/literature" ingest-artifact acquisitions/example.json \
   --id source:example:Record42-json --media-type application/json \
   --rights unknown --source-url https://example.invalid/record/42 \
   --provenance-file private/example-provenance.json
 
-/usr/bin/python3 -B "$literature_release/literature_sync.py" \
-  --config "$literature_config" get \
+"$HOME/.local/bin/literature" get \
   --id source:example:Record42-json --kind artifact
 ```
 
@@ -264,42 +264,39 @@ activation or automatically stop a job.
 
 ## Daily commands
 
-Set `literature_release` to the exact release directory from the installation
-receipt and `literature_config` to its installed `config_path`. These are shell
-variables for the examples, not global environment changes. Use the actual
-configured data root in place of `"$HOME/Literature"` if it differs.
+Install the [stable research workflow](literature-workflow.md) after the Drive
+transport. Its private binding selects the reviewed transport and local root.
+These commands use Drive for synchronization and uncached reads without
+depending on the session's shell PATH or direct SSH connectivity.
 
 ```bash
-# Import a previously acquired and validated local PDF. The original remains.
-/usr/bin/python3 -B "$literature_release/literature_store.py" \
-  --root "$HOME/Literature" add acquisitions/example.pdf \
+# Register and publish a validated local PDF. The original remains.
+"$HOME/.local/bin/literature" ingest acquisitions/example.pdf \
   --id doi:10.1234/example --kind pdf --media-type application/pdf \
   --rights open-access --source-url https://example.invalid/article
 
 # Search the local catalog, including objects not downloaded here yet.
-/usr/bin/python3 -B "$literature_release/literature_store.py" \
-  --root "$HOME/Literature" list --id doi:10.1234/example
+"$HOME/.local/bin/literature" list --id doi:10.1234/example
 
 # Upload complete local additions, then refresh the catalog and abstracts.
-/usr/bin/python3 -B "$literature_release/literature_sync.py" \
-  --config "$literature_config" sync
+"$HOME/.local/bin/literature" sync
 
-# Fetch a PDF from the hub only if absent; print its verified local path.
-/usr/bin/python3 -B "$literature_release/literature_sync.py" \
-  --config "$literature_config" get --id doi:10.1234/example --kind pdf
+# Retrieve through Drive only if absent; return its verified local path.
+"$HOME/.local/bin/literature" get --id doi:10.1234/example --kind pdf
 
 # Verify local objects and enumerate catalog entries with missing objects.
-/usr/bin/python3 -B "$literature_release/literature_store.py" \
-  --root "$HOME/Literature" verify
+"$HOME/.local/bin/literature" verify
 ```
 
 For multiple content versions, repeat `get` with the selected `--sha256` from
 `list`. Use the printed object path with `open -a Preview <object-path>` for a
-PDF; the hash filename does not need a `.pdf` extension. The store module also
-has `get`, but it resolves local objects only and never downloads. Use the sync
-module's `get` for on-demand access. Keep an acquisition in its durable original
+PDF; the hash filename does not need a `.pdf` extension. The low-level store module
+also has `get`, which resolves local objects only. The stable workflow's `get`
+uses the configured Drive path for on-demand access. Keep an acquisition in its durable original
 location until its bytes and central copy have been verified; importing does
-not authorize cleanup.
+not authorize cleanup. Ingestion exits `2` when the local import persisted but
+publication is pending; keep the source and report that state. The recurring
+Drive job can retry it, or use `sync --record-sha256 HASH` for an explicit retry.
 
 ## Dedicated SSH service authorization
 
