@@ -44,6 +44,12 @@ from fleet_status import (
     read_json,
     selected_keys,
 )
+from fleet_usage import (
+    collect_usage_accounts,
+    default_usage_accounts,
+    normalize_usage_account,
+    parse_iso_utc,
+)
 from fleet_view import (
     CANONICAL_MECHS,
     GENERIC_TMUX_WINDOWS,
@@ -507,8 +513,28 @@ def _enrich_session(
     }
 
 
-def build_dashboard_payload(reports, duration_ms=0, refresh_seq=1, mode="live", role_overrides=None):
+def _snapshot_reference_time(reports, fallback_now):
+    latest = None
+    for report in reports or ():
+        obs = report.get("observed_at") if isinstance(report, dict) else None
+        dt_utc = parse_iso_utc(obs)
+        if dt_utc is None:
+            continue
+        if latest is None or dt_utc > latest:
+            latest = dt_utc
+    return latest or fallback_now
+
+
+def build_dashboard_payload(
+    reports,
+    duration_ms=0,
+    refresh_seq=1,
+    mode="live",
+    role_overrides=None,
+    usage_accounts=None,
+):
     now = datetime.now(timezone.utc)
+    usage_ref_now = _snapshot_reference_time(reports, now) if mode == "snapshot" else now
     host_cards = []
     sessions = []
     attention = []
@@ -808,6 +834,47 @@ def build_dashboard_payload(reports, duration_ms=0, refresh_seq=1, mode="live", 
 
     human_total_count = human_keystroke_count + human_message_count + human_pasted_count
 
+    normalized_usage = []
+    seen_usage_ids = set()
+    for raw_acc in (usage_accounts or [])[:16]:
+        norm_acc = normalize_usage_account(raw_acc, now=usage_ref_now)
+        if norm_acc is None or norm_acc["id"] in seen_usage_ids:
+            continue
+        seen_usage_ids.add(norm_acc["id"])
+        normalized_usage.append(norm_acc)
+        if norm_acc["status"] == "at_limit":
+            hit_labels = [
+                w["label"] + (" (resets " + w["resets_in_text"] + ")" if w.get("resets_in_text") else "")
+                for w in norm_acc.get("windows") or []
+                if w.get("at_limit")
+            ]
+            detail_txt = (
+                "🔴 " + ", ".join(hit_labels[:2])
+                if hit_labels
+                else ("🔴 " + (norm_acc.get("note") or "Usage or spend limit reached"))
+            )
+            prov_glyph = {"claude": "C", "agy": "A", "codex": "X"}.get(norm_acc["provider"], "?")
+            prov_short = {"claude": "Claude", "agy": "AGY", "codex": "Codex"}.get(norm_acc["provider"], "CLI")
+            prov_tone = {"claude": "purple", "agy": "blue", "codex": "teal"}.get(norm_acc["provider"], "slate")
+            attention.append({
+                "severity": "critical",
+                "kind": "account-usage-limit",
+                "host_key": None,
+                "usage_id": norm_acc["id"],
+                "mac": {"dot": "🔴", "glyph": prov_glyph, "short": prov_short, "tone": prov_tone, "detail": prov_short + " · " + norm_acc["label"]},
+                "title": "Usage limit · " + norm_acc["label"],
+                "detail": detail_txt,
+                "row_id": None,
+            })
+
+    usage_summary = {
+        "total": len(normalized_usage),
+        "at_limit": sum(1 for a in normalized_usage if a["status"] == "at_limit"),
+        "near_limit": sum(1 for a in normalized_usage if a["status"] == "near_limit"),
+        "stale": sum(1 for a in normalized_usage if a["status"] == "stale"),
+        "unavailable": sum(1 for a in normalized_usage if a["status"] in {"unavailable", "error"}),
+    }
+
     return {
         "schema_version": 1,
         "generated_at": now.isoformat(),
@@ -815,12 +882,14 @@ def build_dashboard_payload(reports, duration_ms=0, refresh_seq=1, mode="live", 
         "refresh_seq": refresh_seq,
         "duration_ms": duration_ms,
         "canonical_mechs": sorted(CANONICAL_MECHS.values()),
+        "usage_accounts": normalized_usage,
         "hosts": host_cards,
         "sessions": sessions,
         "stats": {
             "hosts_total": len(host_cards),
             "hosts_reachable": sum(1 for h in host_cards if h["reachable"]),
             "hosts_unreachable": sum(1 for h in host_cards if not h["reachable"]),
+            "usage_summary": usage_summary,
             "live_sessions": live_sessions_count,
             "cached_sessions": cached_sessions_count,
             "human_keystroke_count": human_keystroke_count,
@@ -854,7 +923,14 @@ def build_dashboard_payload(reports, duration_ms=0, refresh_seq=1, mode="live", 
     }
 
 
-def collect_dashboard_reports(config_path=None, snapshot_path=None, requested_hosts=(), all_hosts=True, use_cache=True):
+def collect_dashboard_reports(
+    config_path=None,
+    snapshot_path=None,
+    requested_hosts=(),
+    all_hosts=True,
+    use_cache=True,
+    include_usage=True,
+):
     if snapshot_path is not None:
         envelope = read_json(snapshot_path)
         if not isinstance(envelope, dict) or envelope.get("schema_version") != 1 or not isinstance(envelope.get("hosts"), dict):
@@ -869,7 +945,9 @@ def collect_dashboard_reports(config_path=None, snapshot_path=None, requested_ho
             if not isinstance(item, dict) or not isinstance(item.get("label", key), str):
                 raise ValueError("offline_host_invalid")
             reports.append(normalize_host(key, item.get("label", key), item.get("snapshot"), source="snapshot"))
-        return reports, {"mode": "snapshot", "role_overrides": None}
+        raw_usage = envelope.get("usage_accounts") if include_usage else []
+        snap_usage = raw_usage if isinstance(raw_usage, list) else []
+        return reports, {"mode": "snapshot", "role_overrides": None, "usage_accounts": snap_usage}
 
     config = load_config(config_path)
     keys = selected_keys(
@@ -879,13 +957,21 @@ def collect_dashboard_reports(config_path=None, snapshot_path=None, requested_ho
     state_dir = None if not use_cache else Path(config["resolved_state_dir"])
     overrides = config.get("role_overrides")
     aliases = config.get("aliases")
+    usage_specs = []
+    if include_usage:
+        if "usage_accounts" in config:
+            usage_specs = list(config["usage_accounts"])
+        elif os.environ.get("XMECHBAY_DISABLE_AUTO_USAGE") != "1":
+            usage_specs = default_usage_accounts()
     need_ts = any(
         config["hosts"][k].get("transport", "ssh") == "ssh"
         and config["hosts"][k].get("tailscale") is not False
         for k in keys
     )
     ts_status = discover_tailscale_status() if need_ts else None
-    with ThreadPoolExecutor(max_workers=min(4, len(keys))) as executor:
+    worker_count = min(5, len(keys) + (1 if usage_specs else 0))
+    with ThreadPoolExecutor(max_workers=max(1, worker_count)) as executor:
+        usage_future = executor.submit(collect_usage_accounts, usage_specs) if usage_specs else None
         futures = [
             executor.submit(
                 collect_host,
@@ -900,7 +986,8 @@ def collect_dashboard_reports(config_path=None, snapshot_path=None, requested_ho
             for key in keys
         ]
         reports = [future.result() for future in futures]
-    return reports, {"mode": "live", "role_overrides": overrides}
+        usage_results = usage_future.result() if usage_future is not None else []
+    return reports, {"mode": "live", "role_overrides": overrides, "usage_accounts": usage_results}
 
 
 DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
@@ -1227,6 +1314,156 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     padding: 4px 10px;
     font-size: 12px;
     flex: none;
+  }
+
+  /* Account usage, limits & resets top strip */
+  .usage-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 10px;
+    margin-bottom: 11px;
+  }
+  .usage-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 10px 13px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+  }
+  .usage-card.is-at-limit {
+    border-color: var(--tone-red-bd);
+    border-left: 4px solid #dc2626;
+  }
+  .usage-card.is-near-limit {
+    border-color: var(--tone-orange-bd);
+    border-left: 4px solid #ea580c;
+  }
+  .usage-card.is-stale {
+    border-color: var(--line-strong);
+  }
+  .usage-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .usage-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .usage-name {
+    font-weight: 760;
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+  .usage-plan {
+    font-size: 10.5px;
+    font-weight: 680;
+    padding: 1.5px 6px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    color: var(--muted);
+    border: 1px solid var(--line);
+  }
+  .usage-windows {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .usage-win {
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+  }
+  .usage-win-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .usage-win-label {
+    font-weight: 680;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .usage-win-stats {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    flex: none;
+    white-space: nowrap;
+  }
+  .usage-win-pct {
+    font-weight: 750;
+    color: var(--ink);
+  }
+  .usage-win-reset {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .usage-win-reset.is-elapsed {
+    font-style: italic;
+    color: var(--tone-slate-fg);
+  }
+  .usage-bar-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+  .usage-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.2s ease;
+  }
+  .usage-bar-fill.usage-green  { background: #16a34a; }
+  .usage-bar-fill.usage-yellow { background: #eab308; }
+  .usage-bar-fill.usage-orange { background: #ea580c; }
+  .usage-bar-fill.usage-red    { background: #dc2626; }
+  .usage-bar-fill.usage-slate  { background: #94a3b8; }
+  .usage-empty-note {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 4px 0;
+  }
+  .usage-credits {
+    font-size: 11.5px;
+    font-weight: 620;
+    color: var(--muted);
+    padding-top: 4px;
+    border-top: 1px solid var(--line);
+  }
+  .usage-credits.is-limit-reached {
+    color: var(--tone-red-fg);
+  }
+  .usage-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: auto;
+    padding-top: 4px;
+    border-top: 1px solid var(--line);
+  }
+  .usage-meta .is-stale-tag {
+    color: var(--tone-orange-fg);
+    font-weight: 680;
   }
 
   /* Needs Human Input top spotlight */
@@ -2215,6 +2452,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
   <div id="error-toast" class="error-toast" role="alert"></div>
 
+  <section id="usage-strip" class="usage-strip" style="display:none" aria-label="Account usage limits and resets"></section>
   <section id="human-input-banner" class="human-input-box is-clear" aria-label="Sessions needing human input"></section>
   <section id="host-cards" class="host-grid" aria-label="Mac host status cards"></section>
   <section id="fleet-rollup" class="rollup-strip" aria-label="Fleet summary counts"></section>
@@ -2262,7 +2500,10 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <span><b>Keys:</b> <code>i</code> Needs Input · <code>/</code> search · <code>r</code> Update</span>
     </div>
     <div class="legend-row">
-      <span><b>Observation contract:</b> <code>~</code> marks screen-reported text, never verified repository completion. <code>launch#</code> is shortened argv evidence; reconfirm current session ID before control. Clicking <b>Update</b> runs read-only probes only; clicking an <b>M1</b> session row switches local <code>Terminal.app</code> to that window and tab (zero input sent; non-M1 rows toggle details only).</span>
+      <span><b>Usage:</b> 🟢 &lt;60% · 🟡 60–84% · 🟠 85–99% · 🔴 100%/limit · 🟣 unlimited · 🔵 no quota summary · ⚪ stale/reset elapsed</span>
+    </div>
+    <div class="legend-row">
+      <span><b>Observation contract:</b> <code>~</code> marks screen-reported text, never verified repository completion. <code>launch#</code> is shortened argv evidence; reconfirm current session ID before control. Usage cards read local Claude <code>cachedUsageUtilization</code>, <code>agy usage --json</code>, and Codex <code>app-server</code>/rollout metadata (no credentials or model calls). Clicking <b>Update</b> runs read-only probes only; clicking an <b>M1</b> session row switches local <code>Terminal.app</code> to that window and tab (zero input sent; non-M1 rows toggle details only).</span>
     </div>
   </footer>
 </div>
@@ -2358,6 +2599,273 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     const d = new Date(isoText);
     if (Number.isNaN(d.getTime())) return String(isoText);
     return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+  }
+
+  function formatCountdownJs(seconds) {
+    if (typeof seconds !== "number" || !Number.isFinite(seconds)) return "";
+    const total = Math.floor(seconds);
+    if (total <= 0) return "reset elapsed";
+    if (total < 60) return "<1m";
+    const mins = Math.floor(total / 60);
+    if (mins < 60) return mins + "m";
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    if (hrs < 24) return hrs + "h" + (remM ? " " + remM + "m" : "");
+    const days = Math.floor(hrs / 24);
+    const remH = hrs % 24;
+    return days + "d" + (remH ? " " + remH + "h" : "");
+  }
+
+  function formatResetClock(isoText, useUtc) {
+    if (!isoText) return "";
+    const d = new Date(isoText);
+    if (Number.isNaN(d.getTime())) return "";
+    if (useUtc) {
+      return d.toISOString().slice(5, 16).replace("T", " ") + " UTC";
+    }
+    const nowMs = Date.now();
+    const diffMs = d.getTime() - nowMs;
+    const pad2 = function(n) { return n < 10 ? "0" + n : String(n); };
+    const hhmm = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    if (diffMs >= 0 && diffMs < 86400000 && d.getDate() === new Date(nowMs).getDate()) {
+      return hhmm;
+    }
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    return months[d.getMonth()] + " " + d.getDate() + " " + hhmm;
+  }
+
+  function renderUsageStrip() {
+    const strip = document.getElementById("usage-strip");
+    if (!strip) return;
+    const accounts = Array.isArray(payload.usage_accounts) ? payload.usage_accounts : [];
+    if (!accounts.length) {
+      strip.style.display = "none";
+      strip.replaceChildren();
+      return;
+    }
+    strip.style.display = "grid";
+    const isLiveClock = payload.mode === "live" && !STATIC_EXPORT && window.location.protocol !== "file:";
+    const providerMeta = {
+      claude: {dot: "🟣", glyph: "C", short: "Claude", tone: "purple"},
+      agy:    {dot: "🔵", glyph: "A", short: "AGY",    tone: "blue"},
+      codex:  {dot: "🟢", glyph: "X", short: "Codex",  tone: "teal"}
+    };
+    const statusDot = {
+      green: "🟢",
+      yellow: "🟡",
+      orange: "🟠",
+      red: "🔴",
+      teal: "🟣",
+      blue: "🔵",
+      slate: "⚪"
+    };
+    const sourceNames = {
+      cli_live: "Live CLI",
+      local_cache: "Local cache",
+      rollout_cache: "Rollout cache",
+      snapshot: "Snapshot",
+      unavailable: "Unavailable"
+    };
+
+    const cards = [];
+    for (const acc of accounts) {
+      const pMeta = providerMeta[acc.provider] || {dot: "⚫", glyph: "?", short: acc.provider || "?", tone: "slate"};
+      const wins = Array.isArray(acc.windows) ? acc.windows : [];
+      const evalWins = [];
+      for (const w of wins) {
+        let resetElapsed = Boolean(w.reset_elapsed);
+        let resetCountdown = w.resets_in_text || "";
+        if (isLiveClock && w.resets_at) {
+          const rMs = Date.parse(w.resets_at);
+          if (!Number.isNaN(rMs)) {
+            const remSec = Math.floor((rMs - Date.now()) / 1000);
+            if (remSec <= 0) {
+              resetElapsed = true;
+              resetCountdown = "reset elapsed";
+            } else {
+              resetElapsed = false;
+              resetCountdown = formatCountdownJs(remSec);
+            }
+          }
+        }
+        const hasPct = typeof w.used_pct === "number" && Number.isFinite(w.used_pct);
+        const pctVal = hasPct ? Math.max(0, Math.min(100, w.used_pct)) : 0;
+        const disabled = Boolean(w.disabled);
+        const wAtLimit = Boolean((w.at_limit || (hasPct && pctVal >= 100)) && !resetElapsed && !disabled);
+        let wTone = w.tone || "slate";
+        if (resetElapsed || disabled) wTone = "slate";
+        else if (wAtLimit) wTone = "red";
+        else if (hasPct) {
+          wTone = pctVal >= 100 ? "red" : (pctVal >= 85 ? "orange" : (pctVal >= 60 ? "yellow" : "green"));
+        }
+        evalWins.push({
+          raw: w,
+          resetElapsed: resetElapsed,
+          resetCountdown: resetCountdown,
+          hasPct: hasPct,
+          pctVal: pctVal,
+          disabled: disabled,
+          atLimit: wAtLimit,
+          tone: wTone
+        });
+      }
+
+      let effFreshness = acc.freshness || "unknown";
+      let obsAgeSec = null;
+      if (isLiveClock && acc.observed_at) {
+        const obsMs = Date.parse(acc.observed_at);
+        if (!Number.isNaN(obsMs)) {
+          obsAgeSec = Math.max(0, Math.floor((Date.now() - obsMs) / 1000));
+          if (obsAgeSec >= 3600) effFreshness = "stale";
+          else if (obsAgeSec >= 300) effFreshness = "aging";
+          else effFreshness = acc.source === "cli_live" ? "live" : "fresh";
+        }
+      }
+
+      let effStatus = acc.status || "unknown";
+      let effStatusLabel = acc.status_label || acc.status || "Unknown";
+      let effTone = acc.tone || "slate";
+      if (isLiveClock && acc.status !== "unavailable" && acc.status !== "error") {
+        const activeWins = evalWins.filter(function(ew) { return !ew.disabled && !ew.resetElapsed; });
+        const activePctVals = activeWins.filter(function(ew) { return ew.hasPct; }).map(function(ew) { return ew.pctVal; });
+        const accLimit = Boolean(acc.account_limit_reached) ||
+          activeWins.some(function(ew) { return ew.atLimit; }) ||
+          Boolean(acc.credits && acc.credits.limit_reached && evalWins.length === 0);
+        if (accLimit) {
+          effStatus = "at_limit"; effStatusLabel = "At Limit"; effTone = "red";
+        } else if (activePctVals.length > 0) {
+          const maxUsed = Math.max.apply(null, activePctVals);
+          if (maxUsed >= 85) { effStatus = "near_limit"; effStatusLabel = "Near Limit"; effTone = "orange"; }
+          else if (maxUsed >= 60) { effStatus = "ok"; effStatusLabel = "Moderate"; effTone = "yellow"; }
+          else if (effFreshness === "stale") { effStatus = "stale"; effStatusLabel = "Stale"; effTone = "slate"; }
+          else { effStatus = "ok"; effStatusLabel = "OK"; effTone = "green"; }
+        } else if (acc.credits && acc.credits.unlimited) {
+          effStatus = "unlimited"; effStatusLabel = "Unlimited"; effTone = "teal";
+        } else if (evalWins.length > 0 && evalWins.every(function(ew) { return ew.resetElapsed; })) {
+          effStatus = "stale"; effStatusLabel = "Reset Elapsed"; effTone = "slate";
+        } else if (effFreshness === "stale") {
+          effStatus = "stale"; effStatusLabel = "Stale"; effTone = "slate";
+        } else {
+          effStatus = "ok"; effStatusLabel = "OK"; effTone = "green";
+        }
+      }
+
+      const stDot = statusDot[effTone] || "⚫";
+      const stText = stDot + " " + effStatusLabel;
+
+      let cardCls = "usage-card";
+      if (effStatus === "at_limit") cardCls += " is-at-limit";
+      else if (effStatus === "near_limit") cardCls += " is-near-limit";
+      else if (effStatus === "stale") cardCls += " is-stale";
+      else if (effStatus === "unavailable" || effStatus === "error") cardCls += " is-unavailable";
+
+      const titleKids = [
+        renderSymPill({dot: pMeta.dot, glyph: pMeta.glyph, short: pMeta.short, tone: pMeta.tone, detail: pMeta.short + " CLI"}, false),
+        el("span", {className: "usage-name", text: acc.label || acc.id})
+      ];
+      if (acc.plan) {
+        titleKids.push(el("span", {className: "usage-plan", text: acc.plan}));
+      }
+      const head = el("div", {className: "usage-head"}, [
+        el("div", {className: "usage-title-wrap"}, titleKids),
+        el("span", {
+          className: "sym-pill tone-" + effTone,
+          title: acc.note || acc.error || stText,
+          text: stText
+        })
+      ]);
+
+      const bodyKids = [];
+      if (evalWins.length > 0) {
+        const winList = el("div", {className: "usage-windows"});
+        for (const ew of evalWins) {
+          const w = ew.raw;
+          const pctStr = ew.hasPct ? ((ew.pctVal === Math.floor(ew.pctVal) ? String(Math.floor(ew.pctVal)) : ew.pctVal.toFixed(1)) + "%") : "—";
+          const remStr = (typeof w.remaining_pct === "number" && Number.isFinite(w.remaining_pct))
+            ? ((w.remaining_pct === Math.floor(w.remaining_pct) ? String(Math.floor(w.remaining_pct)) : w.remaining_pct.toFixed(1)) + "% left")
+            : "";
+
+          const barWidth = ew.hasPct ? (ew.pctVal === 0 ? 0 : Math.min(100, Math.max(2, Math.round(ew.pctVal)))) : 0;
+          const resetClock = w.resets_at ? formatResetClock(w.resets_at, !isLiveClock) : "";
+          let resetLabel = "";
+          if (ew.resetElapsed) {
+            resetLabel = "reset elapsed";
+          } else if (ew.resetCountdown) {
+            resetLabel = "resets " + ew.resetCountdown + (resetClock ? " (" + resetClock + ")" : "");
+          } else if (resetClock) {
+            resetLabel = "resets " + resetClock;
+          }
+          const winTitle = w.label + ": " + (ew.hasPct ? (pctStr + " used") : "usage unknown") +
+            (remStr ? " (" + remStr + ")" : "") +
+            (w.resets_at ? " · resets " + formatUtc(w.resets_at) : "");
+
+          const meterTrack = ew.hasPct
+            ? el("div", {
+                className: "usage-bar-track",
+                role: "meter",
+                "aria-label": winTitle,
+                "aria-valuemin": "0",
+                "aria-valuemax": "100",
+                "aria-valuenow": String(ew.pctVal)
+              }, [
+                el("div", {className: "usage-bar-fill usage-" + ew.tone, style: "width:" + barWidth + "%"})
+              ])
+            : null;
+
+          winList.appendChild(el("div", {className: "usage-win", title: winTitle}, [
+            el("div", {className: "usage-win-top"}, [
+              el("span", {className: "usage-win-label", text: w.label}),
+              el("span", {className: "usage-win-stats"}, [
+                el("span", {className: "usage-win-pct", text: pctStr}),
+                resetLabel ? el("span", {className: "usage-win-reset" + (ew.resetElapsed ? " is-elapsed" : ""), text: resetLabel}) : null
+              ])
+            ]),
+            meterTrack
+          ]));
+        }
+        bodyKids.push(winList);
+      } else {
+        const emptyText = acc.note ||
+          (acc.credits && acc.credits.summary ? acc.credits.summary : "No usage limit buckets reported");
+        bodyKids.push(el("div", {className: "usage-empty-note", text: emptyText}));
+      }
+
+      const noteAlreadyCoversCredits = evalWins.length === 0 &&
+        acc.note &&
+        acc.credits &&
+        acc.credits.summary &&
+        acc.note.toLowerCase().includes(acc.credits.summary.toLowerCase());
+      if (acc.credits && acc.credits.summary && !noteAlreadyCoversCredits && (evalWins.length > 0 || acc.note)) {
+        bodyKids.push(el("div", {
+          className: "usage-credits" + (acc.credits.limit_reached ? " is-limit-reached" : ""),
+          text: acc.credits.summary
+        }));
+      }
+
+      const srcTxt = sourceNames[acc.source] || acc.source || "Unknown";
+      let ageLabel = "";
+      if (effFreshness === "live") {
+        const rel = isLiveClock && acc.observed_at ? relAge(acc.observed_at) : "";
+        ageLabel = rel && rel !== "just now" ? ("live · " + rel) : "live";
+      } else if (isLiveClock && acc.observed_at) {
+        ageLabel = (effFreshness === "stale" ? "stale · " : "") + "observed " + (relAge(acc.observed_at) || "just now");
+      } else if (acc.age_text) {
+        ageLabel = (effFreshness === "stale" ? "stale · " : "") + "observed " + acc.age_text + " ago";
+      }
+      const isStaleMeta = effFreshness === "stale";
+      const metaRight = (evalWins.length > 0 && acc.note) ? acc.note : (acc.error && effStatus === "error" ? acc.error : "");
+      const meta = el("div", {className: "usage-meta"}, [
+        el("span", {
+          className: isStaleMeta ? "is-stale-tag" : "",
+          title: acc.observed_at ? ("Observed " + formatUtc(acc.observed_at)) : "",
+          text: srcTxt + (ageLabel ? " · " + ageLabel : "")
+        }),
+        metaRight ? el("span", {text: metaRight}) : null
+      ]);
+
+      cards.push(el("article", {className: cardCls, id: "usage-card-" + acc.id, "data-usage-id": acc.id}, [head].concat(bodyKids, [meta])));
+    }
+    strip.replaceChildren.apply(strip, cards);
   }
 
   function humanInputCounts(forHostKey) {
@@ -2988,6 +3496,12 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         onClick: function() {
           if (item.row_id) {
             jumpToSessionRow(item.row_id);
+          } else if (item.kind === "account-usage-limit") {
+            const target = (item.usage_id ? document.getElementById("usage-card-" + item.usage_id) : null) ||
+              document.getElementById("usage-strip");
+            if (target && typeof target.scrollIntoView === "function") {
+              target.scrollIntoView({behavior: "smooth", block: "center"});
+            }
           }
         }
       }, [
@@ -3555,6 +4069,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
   function renderAll() {
     updateHeader();
+    renderUsageStrip();
     renderHumanInputBanner();
     renderHostCards();
     renderRollupAndAttention();
@@ -3965,8 +4480,13 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     }
   });
 
+  let usageTickCount = 0;
   setInterval(function() {
     updateHeader();
+    usageTickCount = (usageTickCount + 1) % 15;
+    if (usageTickCount === 0 && payload.mode === "live" && !STATIC_EXPORT && window.location.protocol !== "file:") {
+      renderUsageStrip();
+    }
     const cd = document.getElementById("autorefresh-countdown");
     if (autoIntervalSec > 0 && nextAutoAt > 0 && !STATIC_EXPORT) {
       const rem = Math.max(0, Math.ceil((nextAutoAt - Date.now()) / 1000));
@@ -4069,6 +4589,7 @@ class DashboardState:
                 refresh_seq=next_seq,
                 mode=meta.get("mode", "live"),
                 role_overrides=meta.get("role_overrides"),
+                usage_accounts=meta.get("usage_accounts"),
             )
             if self.snapshot_html_path is not None and meta.get("mode") == "live":
                 try:
@@ -4733,6 +5254,7 @@ def main(argv=None):
     parser.add_argument("--all", action="store_true", help="include all configured hosts (default when none specified)")
     parser.add_argument("--snapshot", type=Path, help="offline multi-host fixture; no SSH or caches")
     parser.add_argument("--no-cache", action="store_true", help="do not read/write comparison or fallback caches")
+    parser.add_argument("--no-usage", action="store_true", help="skip local CLI account usage and reset probes")
     parser.add_argument("--host", default="127.0.0.1", help="loopback bind address (or local Tailscale IP with --tailscale)")
     parser.add_argument("--tailscale", action="store_true", help="also serve over this Mac's Tailscale interface (no LAN wildcard)")
     parser.add_argument("--port", type=int, default=8765, help="TCP port on loopback/Tailscale (0 chooses an ephemeral port)")
@@ -4759,6 +5281,7 @@ def main(argv=None):
                 requested_hosts=args.hosts,
                 all_hosts=args.all or not args.hosts,
                 use_cache=not args.no_cache,
+                include_usage=not args.no_usage,
             )
 
         if args.export_html is not None:
@@ -4771,6 +5294,7 @@ def main(argv=None):
                 refresh_seq=1,
                 mode=meta.get("mode", "live"),
                 role_overrides=meta.get("role_overrides"),
+                usage_accounts=meta.get("usage_accounts"),
             )
             doc = render_dashboard_html(payload, csrf_token="", static_export=True)
             out_path = atomic_private_html(args.export_html, doc)

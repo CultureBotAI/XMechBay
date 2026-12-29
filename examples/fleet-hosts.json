@@ -25,5 +25,31 @@
     "b": "laptop-b"
   },
   "max_health_age_seconds": 120,
-  "state_dir": "fleet-status-state"
+  "state_dir": "fleet-status-state",
+  "usage_accounts": [
+    {
+      "id": "claude-work",
+      "label": "claude-work",
+      "provider": "claude",
+      "config_dir": "~/.claude-work"
+    },
+    {
+      "id": "claude-personal",
+      "label": "claude-personal",
+      "provider": "claude",
+      "config_file": "~/.claude.json",
+      "config_dir": "~/.claude"
+    },
+    {
+      "id": "agy-work",
+      "label": "agy-work",
+      "provider": "agy"
+    },
+    {
+      "id": "codex-work",
+      "label": "codex-work",
+      "provider": "codex",
+      "codex_home": "~/.codex"
+    }
+  ]
 }

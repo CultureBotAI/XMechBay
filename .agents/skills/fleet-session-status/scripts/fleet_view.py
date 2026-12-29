@@ -98,7 +98,7 @@ EXPLICIT_AGENT_ACTION = re.compile(
     re.I,
 )
 SLASH_COMMAND = re.compile(
-    r"/(?:quit|exit|resume|goal|btw|artifact|tasks|diff|model|help|context|status|continue|clear|compact|clean|ps|permissions|review)$"
+    r"/(?:quit|exit|resume|goal|btw|artifact|tasks|diff|model|help|context|status|continue|clear|compact|clean|ps|permissions|review|usage)$"
 )
 METRIC = re.compile(r"\b\d+(?:/\d+)?(?:\s+(?:completed|merged|open|reviewed|validated|passing|failed))*\s+(?:records?|PRs?|batches|goals?|cycles?|tests?|reviews?|Mechs?|repositories)\b", re.I)
 OPTIONAL_ABSENCE = {"tmux_executable_unavailable", "terminal_not_running"}
