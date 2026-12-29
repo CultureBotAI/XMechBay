@@ -282,6 +282,61 @@ class LiteratureWorkflowTests(unittest.TestCase):
         self.assertFalse((self.base / "worker" / ".literature-workflow").exists())
         self.assertFalse((self.base / "events.jsonl").exists())
 
+    def test_status_retries_atomic_drive_replacement_only(self):
+        directory = self.base / "worker" / ".drive-transfer"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / "status.json"
+        path.write_bytes(b'{"status":"old"}')
+        path.chmod(0o600)
+        previous = path.stat()
+        replacement = directory / "new"
+        replacement.write_bytes(b'{"status":"ok","private":"omit"}')
+        replacement.chmod(0o600)
+        fstat = os.fstat
+
+        def replace_after_open(fd):
+            info = fstat(fd)
+            if os.path.samestat(previous, info) and replacement.exists():
+                os.replace(replacement, path)
+            return info
+
+        args = self.workflow.parser().parse_args(["--config", str(self.paths["worker"]), "status"])
+        with mock.patch.object(os, "fstat", side_effect=replace_after_open):
+            result, code = self.workflow.execute(args)
+        self.assertEqual(code, 0)
+        self.assertFalse(replacement.exists())
+        self.assertEqual(result["last_drive_attempt"], {"status": "ok"})
+        self.assertFalse((self.base / "events.jsonl").exists())
+
+    def test_status_rejects_invalid_and_continuously_replaced_diagnostics(self):
+        directory = self.base / "worker" / ".drive-transfer"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / "status.json"
+        path.write_bytes(b"{}")
+        path.chmod(0o644)
+        args = self.workflow.parser().parse_args(["--config", str(self.paths["worker"]), "status"])
+        with self.assertRaises(self.workflow.WorkflowError):
+            self.workflow.execute(args)
+        path.chmod(0o600)
+        original = self.workflow.read_file
+        replacements = []
+
+        def unstable(candidate, *args, **kwargs):
+            if candidate != path:
+                return original(candidate, *args, **kwargs)
+            replacements.append(candidate)
+            self.assertLessEqual(len(replacements), 3)
+            other = directory / "new"
+            other.write_bytes(b"{}")
+            other.chmod(0o600)
+            os.replace(other, path)
+            raise self.workflow.WorkflowError("Replaced during read")
+
+        with mock.patch.object(self.workflow, "read_file", side_effect=unstable):
+            with self.assertRaises(self.workflow.WorkflowError):
+                self.workflow.execute(args)
+        self.assertEqual(len(replacements), 3)
+
     def test_invalid_arguments_exit_one_not_pending_and_never_echo_input(self):
         result = self.cli("worker", "--unapproved-command", "synthetic-secret-placeholder")
         self.assertEqual(result.returncode, 1)

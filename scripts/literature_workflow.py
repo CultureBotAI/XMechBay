@@ -389,6 +389,20 @@ def ingest(args, config, drive, module, store):
         return result, 2
 
 
+def read_drive_status(path):
+    """Retry only atomic replacements of the mutable Drive diagnostic."""
+    for attempt in range(3):
+        before = path.lstat()
+        try:
+            raw = read_file(path, MAX_CONFIG, 0o600)
+        except (FileNotFoundError, WorkflowError):
+            if (attempt == 2 or not stat.S_ISREG(before.st_mode)
+                    or os.path.samestat(before, path.lstat())):
+                raise
+            continue
+        return parsed(raw)
+
+
 def execute(args):
     _, config, drive, module = inspect_config(args.config)
     store = module.Store(config["root"])
@@ -426,7 +440,7 @@ def execute(args):
     drive_status = store.root / ".drive-transfer" / "status.json"
     if os.path.lexists(str(drive_status)):
         private_directory(drive_status.parent)
-        attempt = parsed(read_file(drive_status, MAX_CONFIG, 0o600))
+        attempt = read_drive_status(drive_status)
         if not isinstance(attempt, dict):
             raise WorkflowError("Invalid Drive status")
         result["last_drive_attempt"] = {key: attempt[key] for key in
