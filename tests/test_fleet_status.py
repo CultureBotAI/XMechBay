@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -667,6 +668,27 @@ class CommandTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "snapshot_process_invalid"):
             FLEET.validate_snapshot(unverified)
+
+    def test_a_command_that_timed_out_is_started_again_only_when_the_caller_allows_it(self):
+        host = {"host": "worker-a.example.invalid", "fallback_hosts": ["worker-b.example.invalid"]}
+        for allowed, attempts in ((True, 2), (False, 1)):
+            seen = []
+
+            def slow(command, **kwargs):
+                seen.append(command)
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+            with self.subTest(allowed=allowed), patch.object(FLEET.subprocess, "run", slow):
+                with self.assertRaisesRegex(RuntimeError, "ssh_probe_timed_out"):
+                    FLEET.run_ssh_command(host, "true", timeout=5, retry_after_timeout=allowed)
+                self.assertEqual(len(seen), attempts)
+
+    def test_an_unreachable_first_route_still_falls_back_when_timeouts_are_not_retried(self):
+        host = {"host": "worker-a.example.invalid", "fallback_hosts": ["worker-b.example.invalid"]}
+        results = [subprocess.CompletedProcess([], 255, b"", b"no route"), subprocess.CompletedProcess([], 0, b"ok", b"")]
+        with patch.object(FLEET.subprocess, "run", lambda command, **kwargs: results.pop(0)):
+            answer = FLEET.run_ssh_command(host, "true", timeout=5, retry_after_timeout=False)
+        self.assertEqual((answer[0], answer[2]), (b"ok", "worker-b.example.invalid"))
 
     def test_tailscale_peer_matching_fallback_and_host_key_alias_roaming(self):
         ts_self_ip = ".".join(["100", "74", "1", "10"])

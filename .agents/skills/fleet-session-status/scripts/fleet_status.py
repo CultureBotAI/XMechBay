@@ -263,7 +263,12 @@ def resolve_ssh_candidates(host_cfg):
     return candidates, peer_online
 
 
-def run_ssh_command(host_cfg, remote_cmd_str, input_bytes=None, timeout=60):
+def run_ssh_command(host_cfg, remote_cmd_str, input_bytes=None, timeout=60, retry_after_timeout=True):
+    """Run one command on a host by the first route that works.
+
+    A timeout can mean that the command is still running there. With
+    retry_after_timeout=False no second copy is started by another route.
+    """
     candidates, _ = resolve_ssh_candidates(host_cfg)
     if not candidates:
         raise RuntimeError("ssh_probe_unavailable")
@@ -284,6 +289,8 @@ def run_ssh_command(host_cfg, remote_cmd_str, input_bytes=None, timeout=60):
             )
         except subprocess.TimeoutExpired:
             saw_timeout = True
+            if not retry_after_timeout:
+                break
             continue
         except OSError:
             raise RuntimeError("ssh_probe_unavailable")
