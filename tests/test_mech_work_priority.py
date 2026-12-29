@@ -467,6 +467,112 @@ class DeriveTests(unittest.TestCase):
         self.assertEqual(replayed["hosts"]["laptop-b"]["sessions"], 1)
         self.assertTrue(any("laptop-b" in note and "as it was" in note for note in replayed["notes"]))
 
+    def test_run_files_with_inner_values_of_the_wrong_shape_are_unknown_not_a_crash(self):
+        # prs is not a list: that Mech's backlog is unknown, and discovery does not start blind.
+        issues = {
+            "SampleMech": {"repo": "example-org/SampleMech", "open_prs": 3, "open_issues": 1, "prs": 3},
+            "OtherMech": {"repo": "example-org/OtherMech", "open_prs": 1, "open_issues": 0, "prs": [pull(1)]},
+        }
+        inv = MWP.derive(RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path, None, config())
+        self.assertIsNone(inv["mechs"]["SampleMech"]["open_prs"])
+        self.assertTrue(any("SampleMech" in note and "unknown" in note for note in inv["notes"]))
+        self.assertEqual(kinds(inv, "SampleMech"), ["add_records"])
+        self.assertEqual(one(inv, "SampleMech", "add_records")["readiness"], "blocked")
+        self.assertEqual(kinds(inv, "OtherMech"), ["add_records", "merge_ready"])  # the other Mech is read as usual
+        # disk is not an object: the disk reading is unknown, the rest of the probe is kept.
+        resources = {"laptop-a": {"disk": "error: df failed", "cpus": 16, "loadavg": [4.0]}, "laptop-b": RESOURCES["laptop-b"]}
+        inv = MWP.derive(RunDir(self, sessions=[], issues={}, resources=resources).path, None, config())
+        self.assertIsNone(inv["hosts"]["laptop-a"]["disk_free_gib"])
+        self.assertEqual(inv["hosts"]["laptop-a"]["cpus"], 16)
+        self.assertEqual(inv["hosts"]["laptop-b"]["disk_free_gib"], 80.0)
+        # hosts or sessions is not a list: the file is not what fleet-ops writes.
+        for key, bad in (("hosts", 3), ("sessions", True), ("hosts", {"laptop-a": {}}), ("sessions", "none"), ("sessions", {})):
+            run = RunDir(self, sessions=[], issues={}, resources=RESOURCES).path
+            doc = json.loads((run / "sessions.json").read_text())
+            doc[key] = bad
+            (run / "sessions.json").write_text(json.dumps(doc))
+            inv = MWP.derive(run, None, config())
+            self.assertEqual(inv["coverage"]["sessions"], "unreadable", (key, bad))
+            self.assertIsNone(inv["hosts"]["laptop-a"]["reachable"], (key, bad))
+            self.assertIsNone(inv["hosts"]["laptop-a"]["sessions"], (key, bad))
+
+    def test_an_overlay_whose_lists_are_not_lists_is_an_input_error(self):
+        run = RunDir(self, sessions=[], issues={}, resources=RESOURCES).path
+        for key in ("items", "adjust", "drop"):
+            for bad in (3, True, "SampleMech", {"mech": "SampleMech"}, {}):
+                with self.assertRaises(MWP.InputError, msg=(key, bad)) as caught:
+                    MWP.derive(run, {key: bad}, config())
+                self.assertIn(key, str(caught.exception))
+        self.assertEqual(MWP.derive(run, {"items": None, "adjust": None, "drop": None}, config())["items"], [])
+
+    def cycle_run(self, gates, names, **extra):
+        issues = {name: {"repo": "example-org/%s" % name, "open_issues": 0, "open_prs": 0, "prs": []} for name in names}
+        run = RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path
+        if gates is not None:
+            view = {"schema_version": 1, "valid": True, "read_at": "2026-01-15T11:59:00Z", "gated_only": None, "mechs": gates}
+            view.update(extra)
+            (run / "cycle_status.json").write_text(json.dumps(view))
+        return run
+
+    def test_the_goal_cycle_gate_saved_with_the_run_blocks_the_discovery_it_pauses(self):
+        gates = {
+            "OpenMech": {"gated": True, "blocked": False, "discovery": True, "routing": "discovery allowed"},
+            "pausedmech": {"gated": True, "blocked": False, "discovery": False, "routing": "add_records paused; supervisor hold"},
+            "FreeMech": {"gated": False, "blocked": False, "discovery": False, "routing": "excluded (config)"},
+            "StuckMech": {"gated": True, "blocked": True, "discovery": False, "routing": "blocked: no_row"},
+        }
+        names = ("OpenMech", "PausedMech", "FreeMech", "StuckMech", "NewMech")
+        inv = MWP.derive(self.cycle_run(gates, names), None, config())
+        self.assertEqual(inv["coverage"]["cycle"], "ok")
+        self.assertEqual(one(inv, "OpenMech", "add_records")["readiness"], "ready")
+        self.assertEqual(one(inv, "FreeMech", "add_records")["readiness"], "ready")  # the gate leaves it alone
+        paused = one(inv, "PausedMech", "add_records")  # matched without case, as fleet-ops does
+        self.assertEqual(paused["readiness"], "blocked")
+        self.assertIn("goal-cycle gate", paused["blocked_by"])
+        self.assertIn("supervisor hold", paused["blocked_by"])
+        self.assertIn("no_row", one(inv, "StuckMech", "add_records")["blocked_by"])
+        # A Mech the gate does not know is not assumed open.
+        unknown = one(inv, "NewMech", "add_records")
+        self.assertEqual(unknown["readiness"], "blocked")
+        self.assertIn("no gate", unknown["blocked_by"])
+        # The gate is a reading of its own time, and a gate that blocks writer work is said aloud.
+        self.assertTrue(any("goal-cycle gate" in note and "2026-01-15T11:59:00Z" in note for note in inv["notes"]))
+        self.assertTrue(any("StuckMech" in note and "writer work" in note for note in inv["notes"]))
+        result = MWP.rank(inv, config())
+        actions = {row["mech"]: row["route"]["action"] for row in result["items"]}
+        self.assertEqual(actions["PausedMech"], "blocked")
+        self.assertEqual(actions["OpenMech"], "start")
+        # With cycle_gated_mechs set, a Mech outside the list is not gated.
+        scoped = MWP.derive(self.cycle_run(gates, names, gated_only=["openmech", "pausedmech", "stuckmech"]), None, config())
+        self.assertEqual(one(scoped, "NewMech", "add_records")["readiness"], "ready")
+
+    def test_a_run_without_a_goal_cycle_gate_is_ranked_as_before_and_a_broken_one_blocks_discovery(self):
+        names = ("OpenMech",)
+        plain = MWP.derive(self.cycle_run(None, names), None, config())
+        self.assertNotIn("cycle", plain["coverage"])
+        self.assertEqual(one(plain, "OpenMech", "add_records")["readiness"], "ready")
+        for broken in ("not json", "[]", '{"mechs": []}', '{"mechs": "OpenMech"}', "3"):
+            run = self.cycle_run(None, names)
+            (run / "cycle_status.json").write_text(broken)
+            inv = MWP.derive(run, None, config())
+            self.assertEqual(inv["coverage"]["cycle"], "unreadable", broken)
+            blocked = one(inv, "OpenMech", "add_records")
+            self.assertEqual(blocked["readiness"], "blocked", broken)
+            self.assertIn("could not be read", blocked["blocked_by"])
+            warnings = MWP.rank(inv, config())["warnings"]
+            self.assertTrue(any("cycle_status.json" in line and "unreadable" in line for line in warnings), broken)
+
+    def test_discovery_released_past_the_goal_cycle_gate_is_named_under_warnings(self):
+        gates = {"PausedMech": {"gated": True, "blocked": False, "discovery": False, "routing": "add_records paused; closure held"}}
+        run = self.cycle_run(gates, ("PausedMech",))
+        release = {"adjust": [{"mech": "PausedMech", "kind": "add_records", "set": {"readiness": "ready"}, "reason": "owner said go"}]}
+        inv = MWP.derive(run, release, config())
+        self.assertEqual(one(inv, "PausedMech", "add_records")["readiness"], "ready")  # the overlay is the owner's word
+        self.assertTrue(any("PausedMech" in note and "closure held" in note and "overlay" in note for note in inv["notes"]))
+        added = {"items": [item("PausedMech", "Search for new example records", "add_records")]}
+        inv = MWP.derive(run, added, config())
+        self.assertTrue(any("PausedMech" in note and "closure held" in note for note in inv["notes"]))
+
     def test_a_misspelled_key_in_an_overlay_rule_is_an_error_not_a_wider_rule(self):
         run = RunDir(self, sessions=[session("laptop-a", "SampleMech", "Working", stream="causal")], issues={}, resources=RESOURCES).path
         for overlay in (
@@ -719,6 +825,22 @@ class RankTests(unittest.TestCase):
         open_host = MWP.rank(inventory(work, hosts=hosts), cfg)
         self.assertEqual(routes(open_host)["Review green PRs"], ("steward", "laptop-b"))
 
+    def test_an_idle_session_is_not_reused_on_a_host_whose_ceiling_cannot_be_checked(self):
+        hosts = json.loads(json.dumps(HOST_FACTS))
+        hosts["laptop-b"]["sessions"] = None  # a partial inventory: the count is not a reading
+        mechs = {"AMech": {"sessions": {"laptop-b": {"idle": 1}}}}
+        work = [item("AMech", "Search the literature", "campaign", workload="api")]
+        result = MWP.rank(inventory(work, hosts=hosts, mechs=mechs), config())
+        self.assertEqual(routes(result)["Search the literature"], ("wait", "laptop-b"))
+        self.assertIn("session count unknown", result["items"][0]["route"]["why"])
+        self.assertEqual(result["hosts"]["laptop-b"]["starts"], 0)
+        # Without a ceiling there is nothing to check, and the idle session is reused.
+        cfg = config()
+        cfg["hosts"]["laptop-b"]["max_sessions"] = None
+        open_host = MWP.rank(inventory(work, hosts=hosts, mechs=mechs), cfg)
+        self.assertEqual(routes(open_host)["Search the literature"], ("start", "laptop-b"))
+        self.assertIn("reuses", open_host["items"][0]["route"]["why"])
+
     def test_kind_workload_moves_a_whole_kind_to_another_class_of_host(self):
         cfg = config(kind_workload={"merge_ready": "compute"})
         raw = item("AMech", "Review green PRs", "merge_ready")
@@ -970,6 +1092,12 @@ class ValidationTests(unittest.TestCase):
         fine = config(thresholds=None, held_mechs=None, mechs=None, derive_discovery=None, mech_profiles=None, kind_workload=None)
         self.assertEqual(MWP.rank(inventory([]), fine)["items"], [])
 
+    def test_a_pin_that_is_not_a_host_name_is_an_input_error_not_a_crash(self):
+        for bad in (["laptop-a"], {"laptop-a": True}, 3, True):
+            with self.assertRaises(MWP.InputError, msg=bad) as caught:
+                MWP.rank(inventory([]), config(mech_profiles={"AMech": {"host": bad}}))
+            self.assertIn("mech_profiles.AMech.host", str(caught.exception))
+
     def test_config_must_name_hosts_with_known_workloads(self):
         with self.assertRaises(MWP.InputError):
             MWP.rank(inventory([]), {"schema_version": 1, "hosts": {}})
@@ -1095,6 +1223,19 @@ class CliTests(unittest.TestCase):
         del sparse["coverage"]
         self.assertEqual(self.call("rank", "--config", cfg, "--items", self.write("sparse.json", sparse), "--out", self.tmp / "d")[0], 0)
 
+    def test_a_null_mech_entry_in_an_items_file_is_not_known_not_a_crash(self):
+        issues = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 2, "open_prs": 0, "prs": []}}
+        run = RunDir(self, sessions=[session("laptop-a", "SampleMech", "idle")], issues=issues, resources=RESOURCES).path
+        cfg = self.write("config.json", config())
+        items = self.tmp / "items.json"
+        self.assertEqual(self.call("derive", "--config", cfg, "--run", run, "--out", items)[0], 0)
+        sparse = json.loads(items.read_text())
+        sparse["mechs"]["SampleMech"] = None
+        code, _, err = self.call("rank", "--config", cfg, "--items", self.write("sparse.json", sparse), "--out", self.tmp / "out")
+        self.assertEqual((code, err), (0, ""))
+        saved = json.loads((self.tmp / "out/priority.json").read_text())
+        self.assertIn("SampleMech", {row["mech"] for row in saved["items"]})
+
     def test_derive_then_rank_from_the_saved_items_gives_the_same_plan(self):
         issues = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 2, "open_prs": 0, "prs": []}}
         run = RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path
@@ -1153,6 +1294,123 @@ class CliTests(unittest.TestCase):
         code, _, err = self.call("rank", "--config", self.write("config2.json", config()), "--run", self.tmp / "no-such-run")
         self.assertEqual(code, 2)
         self.assertIn("no-such-run", err)
+
+
+class WrongShapeTests(unittest.TestCase):
+    """One wrong value at a time, in every input document: a plan or a message, never a traceback."""
+
+    REPLACEMENTS = (None, 3, True, "text", [], {})
+
+    def documents(self):
+        cfg = config(
+            held_mechs=["DetachedMech"],
+            mechs=["SampleMech"],
+            mech_profiles={"IndexMech": {"workload": "data", "host": "laptop-a", "max_active": 1}},
+            max_active_per_mech=1,
+            thresholds={"issue_triage_p2": 100, "pr_backlog_blocks_discovery": 20},
+            kind_workload={"issue_triage": "light"},
+            derive_discovery=True,
+        )
+        cfg["hosts"]["laptop-a"].update(max_load_per_cpu=1.5, steward_sessions=1)
+        cfg["hosts"]["laptop-b"]["refuses"] = ["data"]
+        working = session("laptop-a", "SampleMech", "Working", stream="causal")
+        working.update(flags=[], stale_cached=False)
+        sessions = {
+            "schema_version": 1,
+            "generated_at": "2026-01-15T12:00:00Z",
+            "mode": "live",
+            "hosts": [host_row("laptop-a", 2), host_row("laptop-b", 1)],
+            "sessions": [working, session("laptop-b", "IndexMech", "idle"), session("laptop-b", "OtherMech", "APPROVAL", human="keystroke")],
+        }
+        issues = {
+            "SampleMech": {
+                "repo": "example-org/SampleMech", "open_prs": 3, "open_issues": 12,
+                "prs": [pull(1), pull(2, draft=True, checks="FAILURE", mergeable="CONFLICTING", review="CHANGES_REQUESTED"), pull(3, checks=None, mergeable="UNKNOWN")],
+            },
+            "IndexMech": {"repo": "example-org/IndexMech", "open_prs": 0, "open_issues": 0, "prs": []},
+            "BrokenMech": {"error": "query failed"},
+        }
+        overlay = {
+            "schema_version": 1,
+            "items": [
+                item("IndexMech", "Rebuild the example index", "campaign", workload="data", consequence="P1", state_host="laptop-a"),
+                item("SampleMech", "Publish local example commits", "protect_work", state_host="laptop-b"),
+            ],
+            "adjust": [{"mech": "SampleMech", "kind": "issue_triage", "set": {"consequence": "P2"}, "reason": "example"}],
+            "drop": [{"mech": "IndexMech", "kind": "add_records", "reason": "example"}],
+            "notes": ["example note"],
+        }
+        cycle = {
+            "schema_version": 1, "valid": True, "read_at": "2026-01-15T11:59:00Z", "gated_only": ["samplemech", "indexmech"],
+            "mechs": {
+                "SampleMech": {"gated": True, "blocked": False, "discovery": True, "routing": "discovery allowed"},
+                "IndexMech": {"gated": True, "blocked": True, "discovery": False, "routing": "blocked: no_row"},
+                "OtherMech": {"gated": False, "blocked": False, "discovery": False, "routing": "excluded (config)"},
+            },
+        }
+        return {"config": cfg, "sessions": sessions, "issues": issues, "resources": RESOURCES, "overlay": overlay, "cycle": cycle}
+
+    @staticmethod
+    def paths(value, path=()):
+        yield path
+        if isinstance(value, dict):
+            for key in value:
+                yield from WrongShapeTests.paths(value[key], path + (key,))
+        elif isinstance(value, list):
+            for index, inner in enumerate(value):
+                yield from WrongShapeTests.paths(inner, path + (index,))
+
+    @staticmethod
+    def replaced(doc, path, new):
+        if not path:
+            return new
+        doc = json.loads(json.dumps(doc))
+        target = doc
+        for step in path[:-1]:
+            target = target[step]
+        target[path[-1]] = new
+        return doc
+
+    def test_no_single_wrong_value_in_any_input_ends_in_a_traceback(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tmp = Path(temp.name)
+        run = tmp / "run"
+        run.mkdir()
+        files = {
+            "config": tmp / "config.json", "overlay": tmp / "overlay.json", "items": tmp / "items.json",
+            "sessions": run / "sessions.json", "issues": run / "issues.json", "resources": run / "resources.json",
+            "cycle": run / "cycle_status.json",
+        }
+        base = self.documents()
+        for name, doc in base.items():
+            files[name].write_text(json.dumps(doc))
+        base["items"] = MWP.derive(run, base["overlay"], base["config"])
+        files["items"].write_text(json.dumps(base["items"]))
+        from_run = ["rank", "--config", str(files["config"]), "--run", str(run), "--overlay", str(files["overlay"]), "--out", str(tmp / "out")]
+        from_items = ["rank", "--config", str(files["config"]), "--items", str(files["items"]), "--out", str(tmp / "out")]
+        tried = 0
+        for name, doc in base.items():
+            commands = [from_items] if name == "items" else [from_run, from_items] if name == "config" else [from_run]
+            for path in self.paths(doc):
+                old = doc
+                for step in path:
+                    old = old[step]
+                for new in self.REPLACEMENTS:
+                    if type(new) is type(old) and new == old:
+                        continue
+                    files[name].write_text(json.dumps(self.replaced(doc, path, new)))
+                    tried += 1
+                    for argv in commands:
+                        where = "%s %s = %s (%s)" % (name, ".".join(str(step) for step in path) or "(root)", json.dumps(new), argv[3])
+                        try:
+                            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                                code = MWP.main(argv)
+                        except Exception as error:  # the point of the test: nothing but an exit code leaves main
+                            self.fail("%s raised %s: %s" % (where, type(error).__name__, error))
+                        self.assertIn(code, (0, 2), where)
+            files[name].write_text(json.dumps(doc))
+        self.assertGreater(tried, 1500)
 
 
 class ExampleTests(unittest.TestCase):

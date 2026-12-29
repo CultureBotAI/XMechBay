@@ -71,7 +71,8 @@ defaults, and so does any other key written as `null`.
 key the script does not know, or a value of the wrong shape, is an input error
 that names the key: `hosts`, `mech_profiles`, `thresholds` and `kind_workload`
 are objects, `mechs` and `held_mechs` are lists of names (a bare string would
-be read letter by letter), and `derive_discovery` is `true` or `false`.
+be read letter by letter), `derive_discovery` is `true` or `false`, and a Mech
+profile's `host` is the name of a configured host.
 
 A Mech profile's workload applies to the Mech's own work (`in_flight`,
 `campaign`, `add_records`, `protect_work`, `stalled_goal`, `other`). Review,
@@ -103,6 +104,8 @@ Written per planning round. A synthetic example is in
 }
 ```
 
+- `items`, `adjust` and `drop` are lists. Anything else, an empty object
+  included, is an input error that names the key.
 - `items` adds work the run cannot see.
 - `adjust` changes derived items that match `mech` and `kind` (and
   `title_contains`, when given). `set` may change `title`, `consequence`,
@@ -177,7 +180,7 @@ From the run's backlog, per Mech:
 | failing checks or conflicts, without changes requested | `repair_prs`, weight = count |
 | green drafts without changes requested | `classify_drafts`, weight = count |
 | open issues | `issue_triage` (P2 at or above `issue_triage_p2`), weight = count |
-| always, unless the Mech is held or `derive_discovery` is false | `add_records`; blocked when the pull-request queue is at or above `pr_backlog_blocks_discovery`, or unknown |
+| always, unless the Mech is held or `derive_discovery` is false | `add_records`; blocked when the pull-request queue is at or above `pr_backlog_blocks_discovery`, or unknown, or when the run's goal-cycle gate pauses discovery for the Mech |
 
 Each pull request is counted in at most one row. Changes requested wins over
 failing checks or a conflict, because resolving the findings includes getting
@@ -186,9 +189,26 @@ or mergeability not computed yet) is named per Mech under Warnings; in a
 repository without checks that is every pull request, so read that warning.
 
 A run file that is missing, unreadable or not the object fleet-ops writes is
-reported as unknown coverage, never as an empty backlog. An `issues.json` with
+reported as unknown coverage, never as an empty backlog. That includes a
+`sessions.json` whose `hosts` or `sessions` is not a list. An `issues.json` with
 no Mech in it (what `observe --no-issues` writes) is coverage `empty`, with the
-same warning.
+same warning. A wrong shape further inside a file is unknown at the smallest
+scope that is true: a Mech whose `prs` is not a list has an unknown backlog,
+like a failed query, and a host whose `disk` is not an object has an unknown
+disk reading.
+
+`cycle_status.json` is optional. fleet-ops writes it only while a goal-cycle
+export is active, and a run without it is ranked with no gate. When the run
+has one, coverage gains `cycle` (`ok` or `unreadable`) and each Mech's gate is
+looked up the way fleet-ops does it: by name without case; a gate with
+`gated: false` leaves the Mech alone; when the file has a `gated_only` list, a
+Mech outside it is not gated; any other Mech without a gate is closed.
+Derived discovery is `blocked` unless the Mech's gate has `discovery: true`,
+and the gate's `routing` text is the reason. An unreadable file blocks
+derived discovery for every Mech and raises a warning. The gate is applied to
+derived discovery only. Discovery that the overlay releases or adds past the
+gate stays ready and is named under Warnings, and so is every Mech whose
+gate blocks all writer work.
 
 ## Actions in the plan
 
