@@ -67,6 +67,9 @@ STREAM_KINDS = frozenset(("campaign", "add_records", "other"))
 # applies to them. Pull-request and issue housekeeping keeps its own class.
 PROFILE_WORKLOAD_KINDS = frozenset(("in_flight", "campaign", "add_records", "protect_work", "stalled_goal", "other"))
 
+# Owner items that derive makes from a session row: the session still holds the Mech's stream.
+SESSION_OWNER_KINDS = frozenset(("answer_prompt", "stalled_goal"))
+
 PROMPT_WORDS = ("APPROVAL", "QUESTION", "SIGN-IN", "TRUST-PROMPT", "UPDATE-PROMPT")
 # Session states in which a person is being waited for, and states that could not be read.
 WAITING_STATES = ("prompt", "message", "draft")
@@ -295,6 +298,14 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
     # conflict: whoever resolves the findings has to get the checks green anyway.
     failing = [row for row in rows if row.get("checks") in ("FAILURE", "ERROR") and row not in changes]
     conflicting = [row for row in rows if row.get("mergeable") == "CONFLICTING" and row not in failing and row not in changes]
+    placed = {id(row) for pile in (ready, changes, drafts, failing, conflicting) for row in pile}
+    leftover = [row for row in rows if id(row) not in placed]
+    if leftover:
+        # Not green, not failing, not conflicting: GitHub has not said yet, or no checks ran.
+        notes.append(
+            "%s: %s in no item (checks pending or not run, or mergeability not computed yet): %s"
+            % (mech, plural(len(leftover), "open pull request is", "open pull requests are"), pr_numbers(leftover))
+        )
     if ready:
         items.append(
             {
@@ -370,33 +381,34 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
 def session_items(mech, host, state, row):
     label = str(row.get("stream_label") or row.get("agent") or "session")
     status = str(row.get("status") or "").strip() or "state unknown"
+    running_on, host = host or None, host or "a host the run did not name"
     evidence = "sessions.json: status '%s' on %s" % (status, host)
     if state == "prompt":
         return {
-            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": host,
+            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": running_on,
             "title": "Answer the %s prompt in %s on %s" % (status, label, host), "evidence": evidence,
         }
     if state == "message":
         return {
-            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": host,
+            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": running_on,
             "title": "Reply to the agent's question in %s on %s" % (label, host),
             "evidence": evidence + ", with a question from the agent waiting",
         }
     if state == "draft":
         return {
-            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": host,
+            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": running_on,
             "title": "Send or clear the unsent text in the composer of %s on %s" % (label, host),
             "evidence": evidence + ", with unsent composer text (it may be a suggestion, not a draft)",
         }
     if state == "stalled":
         return {
-            "mech": mech, "kind": "stalled_goal", "readiness": "needs_owner", "running_on": host,
+            "mech": mech, "kind": "stalled_goal", "readiness": "needs_owner", "running_on": running_on,
             "title": "Decide whether to resume %s on %s (%s)" % (label, host, status), "evidence": evidence,
         }
     if state == "working":
         timer = str(row.get("timer_text") or "").strip()
         return {
-            "mech": mech, "kind": "in_flight", "readiness": "in_progress", "running_on": host,
+            "mech": mech, "kind": "in_flight", "readiness": "in_progress", "running_on": running_on,
             "title": "%s: %s%s" % (label, status, " " + timer if timer else ""), "evidence": evidence,
         }
     return None
@@ -478,6 +490,15 @@ def derive(run_dir, overlay=None, config=None, replay=False):
     sessions_doc, sessions_state = read_run_file(run_dir, "sessions.json")
     issues_doc, issues_state = read_run_file(run_dir, "issues.json")
     resources_doc, resources_state = read_run_file(run_dir, "resources.json")
+    if sessions_state == "ok" and not isinstance(sessions_doc, dict):
+        sessions_state = "unreadable"
+    if resources_state == "ok" and not isinstance(resources_doc, dict):
+        resources_state = "unreadable"
+    if issues_state == "ok" and not isinstance(issues_doc, dict):
+        issues_state = "unreadable"
+    elif issues_state == "ok" and not issues_doc:
+        # fleet-ops `observe --no-issues` writes an empty object: the backlog was not collected.
+        issues_state = "empty"
     coverage = {"sessions": sessions_state, "issues": issues_state, "resources": resources_state}
 
     hosts = {}
@@ -490,6 +511,8 @@ def derive(run_dir, overlay=None, config=None, replay=False):
     for key in config.get("hosts") or {}:
         host_facts(key)
     saved_snapshot = isinstance(sessions_doc, dict) and sessions_doc.get("mode") == "snapshot"
+    # Hosts whose rows are an old reading. Their sessions count as busy, like cached rows.
+    not_current = set()
     if isinstance(sessions_doc, dict):
         for row in sessions_doc.get("hosts") or []:
             if isinstance(row, dict) and row.get("key"):
@@ -515,6 +538,7 @@ def derive(run_dir, overlay=None, config=None, replay=False):
                             % (key, "stale" if stale else "saved")
                         )
                     else:
+                        not_current.add(key)
                         facts["reachable"], facts["sessions"] = None, None
                         notes.append(
                             "%s: %s, so the host counts as not read (--replay ranks an old run as it was)"
@@ -550,8 +574,10 @@ def derive(run_dir, overlay=None, config=None, replay=False):
             if not isinstance(row, dict) or row.get("role") != "mech" or not row.get("project_label"):
                 continue
             host = str(row.get("host_key") or "")
-            # A cached row comes from a host that was not reached: what it says is not current.
-            state = "cached" if row.get("stale_cached") else classify_session(row)
+            # A cached row comes from a host that was not reached, and a row from a stale or
+            # saved snapshot is as old: what it says is not current. An old "idle" may be working.
+            old = host in not_current or (saved_snapshot and not replay)
+            state = "cached" if row.get("stale_cached") or old else classify_session(row)
             facts = mech_facts(row["project_label"])
             counts = facts["sessions"].setdefault(host, {})
             counts[state] = counts.get(state, 0) + 1
@@ -562,14 +588,15 @@ def derive(run_dir, overlay=None, config=None, replay=False):
         for host in sorted(mechs[name]["sessions"]):
             counts = mechs[name]["sessions"][host]
             if counts.get("cached"):
+                why = "its snapshot is not current" if host in not_current or (saved_snapshot and not replay) else "the host was not reached"
                 notes.append(
-                    "%s: %s on %s (the host was not reached); counted as busy until the host is read"
-                    % (name, plural(counts["cached"], "cached session row"), host)
+                    "%s: %s on %s (%s); counted as busy until the host is read"
+                    % (name, plural(counts["cached"], "cached session row"), host or "a host the run did not name", why)
                 )
             if counts.get("unknown"):
                 notes.append(
                     "%s: %s on %s in a state that could not be read; counted as busy until someone reads the screen"
-                    % (name, plural(counts["unknown"], "session"), host)
+                    % (name, plural(counts["unknown"], "session"), host or "a host the run did not name")
                 )
     for name in config.get("mechs") or []:
         mech_facts(name)
@@ -717,7 +744,8 @@ class Router:
         # lower-ranked stream of the same Mech does not start in front of it.
         self.waiting = {}
         for item in inventory.get("items") or []:
-            if item["readiness"] == "in_progress" or (item["readiness"] == "needs_owner" and item.get("running_on")):
+            from_session = item.get("running_on") or (item.get("source") == "derived" and item["kind"] in SESSION_OWNER_KINDS)
+            if item["readiness"] == "in_progress" or (item["readiness"] == "needs_owner" and from_session):
                 key = item["mech"].lower()
                 self.active[key] = self.active.get(key, 0) + 1
         for mech, facts in (inventory.get("mechs") or {}).items():

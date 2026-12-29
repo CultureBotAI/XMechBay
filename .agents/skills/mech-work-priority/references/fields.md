@@ -155,13 +155,18 @@ fleet-ops' own signals (`status`, `human_block_kind`, `flags`, `agent_message`,
 | working | `in_flight`, `in_progress`, `running_on` that host |
 | idle | no item; counted for the Mech, and it can take a new stream |
 | unknown (the screen could not be read) | no item; counted as busy for the Mech |
-| cached (a row kept from an unreachable host) | no item; counted as busy for the Mech, named under Warnings |
+| cached (a row kept from an unreachable host, or any row from a host whose snapshot is stale or saved, without `--replay`) | no item; counted as busy for the Mech, named under Warnings |
+
+A prompt or stalled goal holds its Mech's work stream whether or not the row
+names a host; the item then says "a host the run did not name".
 
 A host row gives a session count only when its `inventory_state` is
 `complete`. A partial inventory leaves the count unknown. A snapshot the run
 marks stale, or a run whose `sessions.json` says `"mode": "snapshot"` (read
 from a saved file, not live), leaves the count and reachability of the host
-unknown unless the plan is made with `--replay`.
+unknown unless the plan is made with `--replay`. The rows from such a host are
+as old as its snapshot, so they are read as cached: an old "idle" may be
+working now.
 
 From the run's backlog, per Mech:
 
@@ -174,12 +179,16 @@ From the run's backlog, per Mech:
 | open issues | `issue_triage` (P2 at or above `issue_triage_p2`), weight = count |
 | always, unless the Mech is held or `derive_discovery` is false | `add_records`; blocked when the pull-request queue is at or above `pr_backlog_blocks_discovery`, or unknown |
 
-Each pull request is counted in one row. Changes requested wins over failing
-checks or a conflict, because resolving the findings includes getting the
-checks green.
+Each pull request is counted in at most one row. Changes requested wins over
+failing checks or a conflict, because resolving the findings includes getting
+the checks green. A pull request that fits no row (checks pending or not run,
+or mergeability not computed yet) is named per Mech under Warnings; in a
+repository without checks that is every pull request, so read that warning.
 
-A run file that is missing or unreadable is reported as unknown coverage, never
-as an empty backlog.
+A run file that is missing, unreadable or not the object fleet-ops writes is
+reported as unknown coverage, never as an empty backlog. An `issues.json` with
+no Mech in it (what `observe --no-issues` writes) is coverage `empty`, with the
+same warning.
 
 ## Actions in the plan
 
