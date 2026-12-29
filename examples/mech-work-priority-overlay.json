@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "notes": "Synthetic overlay for the example run: judgement the run directory cannot show.",
+  "items": [
+    {
+      "mech": "ArchiveMech",
+      "title": "Publish 12 commits that exist only on laptop-a",
+      "kind": "protect_work",
+      "workload": "light",
+      "state_host": "laptop-a",
+      "evidence": "branch audit of the example checkout"
+    },
+    {
+      "mech": "IndexMech",
+      "title": "Rebuild the example evidence index",
+      "kind": "campaign",
+      "evidence": "the example index predates the current schema"
+    },
+    {
+      "mech": "DetachedMech",
+      "title": "Reattach the detached example worktree",
+      "kind": "maintenance",
+      "evidence": "example session with an unknown state"
+    }
+  ],
+  "adjust": [
+    {
+      "mech": "OtherMech",
+      "kind": "add_records",
+      "set": {
+        "title": "Search the literature for new example records",
+        "consequence": "P2"
+      },
+      "reason": "the example owner asked for more records this cycle"
+    }
+  ],
+  "drop": []
+}

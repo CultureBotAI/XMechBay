@@ -22,6 +22,7 @@ guide](docs/publication-migration.md) and install the local publication guard.
 | `session-status` | Read agent process and tmux inventory for an explicitly selected host |
 | `fleet-session-status` | Serve a local `127.0.0.1` HTML symbol dashboard (`scripts/fleet-dashboard.sh`) or render per-host Markdown/Excel session tables (`scripts/fleet-status.sh`) across local and SSH Macs |
 | `fleet-ops` | Observe sessions, host observability/port-watch health, host resources and every Mech's issue/PR backlog in one pass, rank findings, route each to the user, the responsible claw or XMechBay maintenance, prepare per-claw briefs and guarded dispatch commands, and synthesize systemic recommendations with non-duplicate GitHub issue drafts (`recommend`; [playbook](docs/fleet-operations-playbook.md)) |
+| `mech-work-priority` | Rank the next work for each Mech from a `fleet-ops` run plus a hand-written overlay, and route each ready item to the host that prefers its workload (compute, data, API or light), within each host's disk, load and session limits; writes a private plan and starts nothing |
 | `agy-permissions` | Inspect a supplied permission-policy file without modifying it |
 | `agent-infra-unify` | Audit and converge a repository's instruction files and skill trees to the layout every agent reads |
 | `scripts/agent_infra_audit.py` | Report, per checkout or user-level file set, whether Claude Code, Codex and Antigravity read the same instructions and skills |
@@ -38,7 +39,8 @@ guide](docs/publication-migration.md) and install the local publication guard.
 
 Python 3.10 or later is required for the general script suite; `fleet-session-status`
 (`fleet_collect.py`, `fleet_view.py`, `fleet_status.py`, `fleet_dashboard.py`),
-`fleet-ops` (`fleet_ops.py`, `host_resources_probe.py`), and the tmp-state guard
+`fleet-ops` (`fleet_ops.py`, `host_resources_probe.py`), `mech-work-priority`
+(`mech_work_priority.py`), and the tmp-state guard
 (`tmp_state_guard.py`, `install_tmp_state_guard.py`) also run on Python 3.9
 (stock macOS `/usr/bin/python3`) using the standard library alone. Optional
 `.xlsx` workbook export in `scripts/fleet-status.sh` uses `XlsxWriter`
@@ -66,6 +68,12 @@ bash scripts/fleet-status.sh --snapshot examples/fleet-snapshot.json
 python3 .agents/skills/fleet-ops/scripts/fleet_ops.py --config examples/fleet-ops.json \
   observe --snapshot examples/fleet-snapshot.json --resources-json examples/fleet-ops-resources.json \
   --issues-json examples/fleet-ops-issues.json --out .local/fleet-ops/runs/example
+
+# Rank the work in that example run and route it to the two example hosts.
+# --replay accepts the saved (stale) snapshot the example run was built from.
+python3 .agents/skills/mech-work-priority/scripts/mech_work_priority.py rank \
+  --config examples/mech-work-priority.json --run .local/fleet-ops/runs/example \
+  --overlay examples/mech-work-priority-overlay.json --replay
 
 bash scripts/fleet-dashboard.sh --snapshot examples/fleet-snapshot.json \
   --export-html /tmp/xmechbay-example-dashboard.html
