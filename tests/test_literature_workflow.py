@@ -308,16 +308,53 @@ class LiteratureWorkflowTests(unittest.TestCase):
         self.assertEqual(result["last_drive_attempt"], {"status": "ok"})
         self.assertFalse((self.base / "events.jsonl").exists())
 
-    def test_status_rejects_invalid_and_continuously_replaced_diagnostics(self):
+    def test_status_refuses_unsafe_file_on_first_read(self):
+        path = self.base / "status.json"
+        path.write_bytes(b"{}")
+        path.chmod(0o644)
+        link = self.base / "status-link"
+        link.symlink_to(path)
+        for candidate in (path, link):
+            with self.subTest(path=candidate), mock.patch.object(
+                    self.workflow, "read_file", wraps=self.workflow.read_file) as read:
+                with self.assertRaises(self.workflow.WorkflowError):
+                    self.workflow.read_drive_status(candidate)
+                read.assert_called_once_with(candidate, self.workflow.MAX_CONFIG, 0o600)
+
+    def test_status_preserves_original_error_without_safe_replacement(self):
+        for change in ("unchanged", "deleted", "symlink", "invalid-mode"):
+            with self.subTest(change=change):
+                path = self.base / change
+                path.write_bytes(b"{}")
+                path.chmod(0o600)
+                error = self.workflow.WorkflowError("Original read failure")
+
+                def fail(*args):
+                    if change == "deleted":
+                        path.unlink()
+                    elif change in ("symlink", "invalid-mode"):
+                        other = self.base / "new-diagnostic"
+                        if change == "symlink":
+                            other.symlink_to(self.source)
+                        else:
+                            other.write_bytes(b"{}")
+                            other.chmod(0o644)
+                        os.replace(other, path)
+                    raise error
+
+                with mock.patch.object(self.workflow, "read_file", side_effect=fail) as read:
+                    with self.assertRaises(self.workflow.WorkflowError) as raised:
+                        self.workflow.read_drive_status(path)
+                self.assertIs(raised.exception, error)
+                read.assert_called_once_with(path, self.workflow.MAX_CONFIG, 0o600)
+
+    def test_status_rejects_continuously_replaced_diagnostics(self):
         directory = self.base / "worker" / ".drive-transfer"
         directory.mkdir(mode=0o700, exist_ok=True)
         path = directory / "status.json"
         path.write_bytes(b"{}")
-        path.chmod(0o644)
-        args = self.workflow.parser().parse_args(["--config", str(self.paths["worker"]), "status"])
-        with self.assertRaises(self.workflow.WorkflowError):
-            self.workflow.execute(args)
         path.chmod(0o600)
+        args = self.workflow.parser().parse_args(["--config", str(self.paths["worker"]), "status"])
         original = self.workflow.read_file
         replacements = []
 

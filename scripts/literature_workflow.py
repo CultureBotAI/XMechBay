@@ -391,13 +391,22 @@ def ingest(args, config, drive, module, store):
 
 def read_drive_status(path):
     """Retry only atomic replacements of the mutable Drive diagnostic."""
+    def replaced(previous):
+        try:
+            current = path.lstat()
+        except OSError:
+            return False
+        return (not os.path.samestat(previous, current)
+                and all(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
+                        for info in (previous, current)))
+
     for attempt in range(3):
         before = path.lstat()
         try:
             raw = read_file(path, MAX_CONFIG, 0o600)
         except (FileNotFoundError, WorkflowError):
-            if (attempt == 2 or not stat.S_ISREG(before.st_mode)
-                    or os.path.samestat(before, path.lstat())):
+            if attempt == 2 or not replaced(before):
                 raise
             continue
         return parsed(raw)
