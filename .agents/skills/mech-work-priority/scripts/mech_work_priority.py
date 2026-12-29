@@ -25,6 +25,7 @@ Standard library only; runs on Python 3.9.
 import argparse
 import json
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -220,6 +221,14 @@ def normalize_item(raw, source, profiles, kind_workload=None):
     if workload not in WORKLOADS:
         raise InputError("item '%s' (%s): workload %r is not one of %s" % (title, mech, workload, ", ".join(WORKLOADS)))
     blocked_by = str(raw.get("blocked_by") or "").strip() or None
+    if blocked_by and readiness == "ready":
+        # Something stands in the way, so the work is not ready: route nothing past a named blocker.
+        if raw.get("readiness"):
+            raise InputError(
+                "item '%s' (%s) says ready and names a blocker in blocked_by: set readiness to blocked or remove blocked_by"
+                % (title, mech)
+            )
+        readiness = "blocked"
     if readiness == "blocked" and not blocked_by:
         raise InputError("item '%s' (%s) is blocked: say what blocks it in blocked_by" % (title, mech))
     weight = raw.get("weight")
@@ -282,8 +291,10 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
     changes = [row for row in rows if row.get("review") == "CHANGES_REQUESTED"]
     ready = [row for row in rows if is_green(row) and not row.get("draft") and row not in changes]
     drafts = [row for row in rows if is_green(row) and row.get("draft") and row not in changes]
-    failing = [row for row in rows if row.get("checks") in ("FAILURE", "ERROR")]
-    conflicting = [row for row in rows if row.get("mergeable") == "CONFLICTING" and row not in failing]
+    # One pile per pull request. Changes requested wins over failing checks or a
+    # conflict: whoever resolves the findings has to get the checks green anyway.
+    failing = [row for row in rows if row.get("checks") in ("FAILURE", "ERROR") and row not in changes]
+    conflicting = [row for row in rows if row.get("mergeable") == "CONFLICTING" and row not in failing and row not in changes]
     if ready:
         items.append(
             {
@@ -426,6 +437,13 @@ def apply_overlay(items, overlay, profiles, kind_workload, names, notes):
             if matches(item, rule):
                 merged = dict(item)
                 merged.update(changes)
+                names_blocker = bool(str(changes.get("blocked_by") or "").strip())
+                if names_blocker and "readiness" not in changes and item["readiness"] == "ready":
+                    # The rule says what stands in the way of a derived item: that blocks it.
+                    merged["readiness"] = "blocked"
+                elif changes.get("readiness") not in (None, "blocked") and "blocked_by" not in changes:
+                    # The rule moves the item out of blocked, so the blocker it inherited no longer applies.
+                    merged["blocked_by"] = None
                 if changes.get("workload"):
                     merged["workload_from"] = "item"
                 items[index] = normalize_item(merged, item["source"], profiles, kind_workload)
@@ -451,10 +469,8 @@ def derive(run_dir, overlay=None, config=None, replay=False):
     if not run_dir.is_dir():
         raise InputError("run directory not found: %s" % run_dir)
     thresholds = dict(DEFAULT_THRESHOLDS)
-    for key, value in (config.get("thresholds") or {}).items():
-        if key not in DEFAULT_THRESHOLDS or number(value) is None:
-            raise InputError("config thresholds: %s must be a number under one of %s" % (key, ", ".join(DEFAULT_THRESHOLDS)))
-        thresholds[key] = value
+    thresholds.update(config.get("thresholds") or {})
+    derive_discovery = config.get("derive_discovery") is not False
     profiles = config.get("mech_profiles") or {}
     kind_workload = check_kind_workload(config.get("kind_workload") or {})
     held = {str(name).lower() for name in config.get("held_mechs") or []}
@@ -473,6 +489,7 @@ def derive(run_dir, overlay=None, config=None, replay=False):
 
     for key in config.get("hosts") or {}:
         host_facts(key)
+    saved_snapshot = isinstance(sessions_doc, dict) and sessions_doc.get("mode") == "snapshot"
     if isinstance(sessions_doc, dict):
         for row in sessions_doc.get("hosts") or []:
             if isinstance(row, dict) and row.get("key"):
@@ -488,12 +505,21 @@ def derive(run_dir, overlay=None, config=None, replay=False):
                         "%s: the session inventory is %s, so its session count is unknown and sessions there may be missing from this plan"
                         % (key, state or "not stated")
                     )
-                if row.get("snapshot_stale") is True:
+                # fleet-ops calls a host observation live only when the run was not
+                # read from a saved snapshot and the host's own snapshot is not stale.
+                stale = bool(row.get("snapshot_stale"))
+                if stale or saved_snapshot:
                     if replay:
-                        notes.append("%s: stale session snapshot accepted (--replay): the plan shows this host as it was, not as it is" % key)
+                        notes.append(
+                            "%s: %s session snapshot accepted (--replay): the plan shows this host as it was, not as it is"
+                            % (key, "stale" if stale else "saved")
+                        )
                     else:
                         facts["reachable"], facts["sessions"] = None, None
-                        notes.append("%s: the session snapshot is stale, so the host counts as not read (--replay ranks an old run as it was)" % key)
+                        notes.append(
+                            "%s: %s, so the host counts as not read (--replay ranks an old run as it was)"
+                            % (key, "the session snapshot is stale" if stale else "the run was read from a saved snapshot, not live")
+                        )
     if isinstance(resources_doc, dict):
         for key, probe in resources_doc.items():
             if not isinstance(probe, dict):
@@ -515,7 +541,7 @@ def derive(run_dir, overlay=None, config=None, replay=False):
             facts = mech_facts(mech)
             derived, open_prs, open_issues, repo = backlog_items(
                 canonical(names, mech), issues_doc[mech], thresholds,
-                bool(config.get("derive_discovery", True)) and str(mech).lower() not in held, notes,
+                derive_discovery and str(mech).lower() not in held, notes,
             )
             facts.update(repo=repo, open_prs=open_prs, open_issues=open_issues)
             items.extend(normalize_item(row, "derived", profiles, kind_workload) for row in derived)
@@ -581,9 +607,23 @@ def check_keys(where, mapping, allowed):
 
 
 def check_config_keys(config):
+    """Key names and value shapes, for derive and rank alike. `null` means "not set" everywhere."""
     if not isinstance(config, dict):
         raise InputError("the config must be an object")
     check_keys("config", config, CONFIG_KEYS)
+    for key in ("hosts", "mech_profiles", "thresholds", "kind_workload"):
+        if config.get(key) is not None and not isinstance(config[key], dict):
+            raise InputError("config %s must be an object" % key)
+    for key in ("mechs", "held_mechs"):
+        names = config.get(key)
+        # A bare string would be read letter by letter, and the Mech meant would not be held.
+        if names is not None and (not isinstance(names, list) or any(not isinstance(name, str) or not name.strip() for name in names)):
+            raise InputError("config %s must be a list of Mech names" % key)
+    for key, value in (config.get("thresholds") or {}).items():
+        if key not in DEFAULT_THRESHOLDS or number(value) is None:
+            raise InputError("config thresholds: %s must be a number under one of %s" % (key, ", ".join(DEFAULT_THRESHOLDS)))
+    if config.get("derive_discovery") is not None and not isinstance(config["derive_discovery"], bool):
+        raise InputError("config derive_discovery must be true or false")
     hosts = config.get("hosts")
     for key, host in (hosts.items() if isinstance(hosts, dict) else ()):
         if isinstance(host, dict):
@@ -627,8 +667,6 @@ def validate_config(config):
     check_kind_workload(config.get("kind_workload") or {})
     if config.get("max_active_per_mech") is not None and number(config["max_active_per_mech"]) is None:
         raise InputError("config max_active_per_mech must be a number")
-    if not isinstance(config.get("held_mechs") or [], list):
-        raise InputError("config held_mechs must be a list")
 
 
 def sort_key(item):
@@ -675,6 +713,9 @@ class Router:
         # host), by a prompt or stalled goal that still holds its session, and
         # by any session that could not be read: unknown is not idle.
         self.active, self.unread = {}, {}
+        # Streams this plan could not place yet. Each keeps its Mech's place, so a
+        # lower-ranked stream of the same Mech does not start in front of it.
+        self.waiting = {}
         for item in inventory.get("items") or []:
             if item["readiness"] == "in_progress" or (item["readiness"] == "needs_owner" and item.get("running_on")):
                 key = item["mech"].lower()
@@ -805,8 +846,20 @@ class Router:
         stream = item["kind"] in STREAM_KINDS
         limit = self.max_active(item["mech"])
         active = self.active.get(mech_key, 0)
-        if stream and active >= limit:
-            why = "%s already active for this Mech (limit %d)" % (plural(active, "work stream is", "work streams are"), limit)
+        waiting = self.waiting.get(mech_key, 0)
+        if stream and active + waiting >= limit:
+            parts = []
+            if active:
+                parts.append("%s already active" % plural(active, "work stream is", "work streams are"))
+            if waiting:
+                parts.append(
+                    "%s waiting for a host and %s place"
+                    % (plural(waiting, "higher-ranked work stream is", "higher-ranked work streams are"), "keeps its" if waiting == 1 else "keep their")
+                )
+            if parts:
+                why = "%s for this Mech (limit %d)" % (" and ".join(parts), limit)
+            else:
+                why = "the config allows this Mech %s at a time" % plural(limit, "work stream")
             unread = self.unread.get(mech_key, 0)
             if unread:
                 why += "; %s of them could not be read and %s as busy" % (plural(unread, "session"), "counts" if unread == 1 else "count")
@@ -825,6 +878,8 @@ class Router:
             if refusals:
                 note += "; spillover, because " + "; ".join(refusals)
             return decision("start" if stream else "steward", host, reason + note)
+        if stream:
+            self.waiting[mech_key] = waiting + 1
         return decision("wait", found[0][0], "; ".join(refusals))
 
     def closed_gates(self, host):
@@ -1137,13 +1192,20 @@ def write_private(path, text):
 
 
 def private_dir(path):
+    """Create the output directory at 0700, or use an existing one as it is.
+
+    Returns the path and whether other accounts can list it. A directory the
+    script did not create keeps its mode: it may be the reader's own folder.
+    The files written into it are 0600 either way.
+    """
     path = Path(path)
     if not path.exists():
         path.mkdir(parents=True, mode=0o700)
         os.chmod(str(path), 0o700)
-    elif not path.is_dir():
+        return path, False
+    if not path.is_dir():
         raise InputError("output path exists and is not a directory: %s" % path)
-    return path
+    return path, bool(stat.S_IMODE(path.stat().st_mode) & 0o077)
 
 
 def load_inventory(args, config):
@@ -1194,13 +1256,15 @@ def command_rank(args):
         target = Path(args.run) / "priority"
     else:
         raise InputError("--out is required with --items")
-    target = private_dir(target)
+    target, listable = private_dir(target)
     write_private(target / "items.json", json.dumps(inventory, indent=1) + "\n")
     write_private(target / "priority.json", json.dumps(result, indent=1) + "\n")
     write_private(target / "PRIORITY.md", report)
     counts = {action: sum(1 for item in result["items"] if item["route"]["action"] == action) for action in ACTIONS}
     print(", ".join("%d %s" % (counts[action], action) for action in ACTIONS if counts[action]) or "no items")
     print("%s; report: %s" % (plural(len(result["warnings"]), "warning"), target / "PRIORITY.md"))
+    if listable:
+        print("note: %s already existed and other accounts can list it; the files in it are private (0600)" % target)
     return 0
 
 

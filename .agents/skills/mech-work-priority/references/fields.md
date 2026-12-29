@@ -65,7 +65,13 @@ A limit that is set but cannot be checked closes the gate: a host with a disk
 floor and an unknown disk reading takes nothing. A limit that is not set is not
 checked. Set the limits you mean to enforce. A limit written as `null` is not
 set: `max_active`, `max_active_per_mech` and `steward_sessions` then take their
-defaults.
+defaults, and so does any other key written as `null`.
+
+`derive` and `rank` check the config the same way before reading anything. A
+key the script does not know, or a value of the wrong shape, is an input error
+that names the key: `hosts`, `mech_profiles`, `thresholds` and `kind_workload`
+are objects, `mechs` and `held_mechs` are lists of names (a bare string would
+be read letter by letter), and `derive_discovery` is `true` or `false`.
 
 A Mech profile's workload applies to the Mech's own work (`in_flight`,
 `campaign`, `add_records`, `protect_work`, `stalled_goal`, `other`). Review,
@@ -101,7 +107,10 @@ Written per planning round. A synthetic example is in
 - `adjust` changes derived items that match `mech` and `kind` (and
   `title_contains`, when given). `set` may change `title`, `consequence`,
   `readiness`, `workload`, `state_host`, `host`, `blocked_by`, `evidence` and
-  `weight`. `reason` is for the reader.
+  `weight`. `reason` is for the reader. Setting `blocked_by` alone blocks a
+  ready item. Setting a `readiness` other than `blocked` clears the blocker the
+  item had, so `{"readiness": "ready"}` releases derived discovery. Setting
+  `readiness: ready` together with `blocked_by` is an input error.
 - `drop` removes derived items that match `mech` and `kind` (and
   `title_contains`).
 - A rule may hold only `mech`, `kind`, `title_contains` and `reason` (and `set`
@@ -124,7 +133,7 @@ Written per planning round. A synthetic example is in
 | `state_host` | no | the host that holds the item's local state; ready work is routed there |
 | `running_on` | no | the host where it runs now (for `in_progress` items) |
 | `host` | no | force a host, overriding every preference |
-| `blocked_by` | when blocked | what stands in the way, in words the owner can act on |
+| `blocked_by` | when blocked | what stands in the way, in words the owner can act on; on its own it makes a ready item `blocked` |
 | `evidence` | no | where the claim comes from and when it was last checked |
 | `weight` | no | how much work it holds (pull requests, issues); larger goes first among equals |
 
@@ -149,8 +158,10 @@ fleet-ops' own signals (`status`, `human_block_kind`, `flags`, `agent_message`,
 | cached (a row kept from an unreachable host) | no item; counted as busy for the Mech, named under Warnings |
 
 A host row gives a session count only when its `inventory_state` is
-`complete`. A partial inventory, or a snapshot the run marks stale, leaves the
-count and reachability unknown unless the plan is made with `--replay`.
+`complete`. A partial inventory leaves the count unknown. A snapshot the run
+marks stale, or a run whose `sessions.json` says `"mode": "snapshot"` (read
+from a saved file, not live), leaves the count and reachability of the host
+unknown unless the plan is made with `--replay`.
 
 From the run's backlog, per Mech:
 
@@ -158,10 +169,14 @@ From the run's backlog, per Mech:
 |---|---|
 | green, mergeable, non-draft pull requests without changes requested | `merge_ready`, weight = count |
 | pull requests with changes requested | `resolve_findings`, weight = count |
-| failing checks or conflicts | `repair_prs`, weight = count |
+| failing checks or conflicts, without changes requested | `repair_prs`, weight = count |
 | green drafts without changes requested | `classify_drafts`, weight = count |
 | open issues | `issue_triage` (P2 at or above `issue_triage_p2`), weight = count |
 | always, unless the Mech is held or `derive_discovery` is false | `add_records`; blocked when the pull-request queue is at or above `pr_backlog_blocks_discovery`, or unknown |
+
+Each pull request is counted in one row. Changes requested wins over failing
+checks or a conflict, because resolving the findings includes getting the
+checks green.
 
 A run file that is missing or unreadable is reported as unknown coverage, never
 as an empty backlog.
@@ -173,9 +188,9 @@ as an empty backlog.
 | `owner` | a decision for the owner; takes no host capacity |
 | `start` | a work stream that can start on the named host now |
 | `steward` | joins the named host's steward queue |
-| `wait` | the right host is known but a gate is closed or it is full |
+| `wait` | the right host is known but a gate is closed or it is full; a waiting work stream keeps its Mech's place |
 | `running` | a session is doing it now |
-| `next` | ready, but the Mech already runs its limit of work streams |
+| `next` | ready, but the Mech's limit of work streams is taken by streams that run or wait for a host |
 | `blocked` | `blocked_by` says why |
 | `held` | the Mech is held in the config |
 | `unroutable` | no configured host accepts it (an unknown `state_host`, or every host refuses the workload) |
@@ -187,12 +202,15 @@ mech_work_priority.py rank   --config CONFIG (--run RUN [--replay] | --items FIL
 mech_work_priority.py derive --run RUN [--replay] [--config CONFIG] [--overlay OVERLAY] --out FILE
 ```
 
-`--replay` accepts a session snapshot the run marks stale and ranks the run as
-it was. The plan carries a "Replay" line and `priority.json` has
-`"replay": true`. It applies while deriving, so it is an error with `--items`.
+`--replay` accepts a session snapshot the run marks stale, or a run read from a
+saved snapshot, and ranks the run as it was. The plan carries a "Replay" line
+and `priority.json` has `"replay": true`. It applies while deriving, so it is
+an error with `--items`.
 
-`rank` writes three private files (directory 0700, files 0600) to `--out`, by
-default `<run>/priority/`:
+`rank` writes three private files (0600) to `--out`, by default
+`<run>/priority/`. It creates that directory at 0700. A directory that already
+exists keeps its mode, and the script prints a note when other accounts can
+list it:
 
 - `PRIORITY.md`: the plan to read.
 - `priority.json`: the same plan as data (`items` with `id`, `route.action`,

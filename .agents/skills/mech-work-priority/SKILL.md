@@ -25,9 +25,11 @@ Use it after an observation, not instead of one. The inputs are:
    check the `Observed` line and re-observe if it is more than an hour or two
    old, or after anything large changed (a host restarted, disk freed). A host
    whose session snapshot the run marks stale counts as not read, so nothing
-   new is routed to it. `--replay` accepts the stale snapshot and ranks the run
-   as it was; the plan then says so at the top. Use it to study an old run or
-   the synthetic example, never to decide what to start now.
+   new is routed to it. The same holds for every host of a run that fleet-ops
+   read from a saved snapshot (`observe --snapshot`) and not live. `--replay`
+   accepts such a snapshot and ranks the run as it was; the plan then says so
+   at the top. Use it to study an old run or the synthetic example, never to
+   decide what to start now.
 2. **Write the overlay.** Add what only you know: owner decisions that are
    pending, campaigns that are planned but not started, commits that exist on
    one machine only, holds, and corrections to the derived items. Give every
@@ -43,9 +45,11 @@ Use it after an observation, not instead of one. The inputs are:
    ```
 
    It writes `PRIORITY.md`, `priority.json` and `items.json` under
-   `<run>/priority/` (private: directory 0700, files 0600) and prints the
-   action counts. Exit 2 means an input was wrong; nothing is written, and the
-   message names the field.
+   `<run>/priority/` (private: files 0600, in a directory it creates at 0700)
+   and prints the action counts. An output directory that already exists keeps
+   its mode; the script prints a note when other accounts can list it. Exit 2
+   means an input was wrong; nothing is written, and the message names the
+   field.
 4. **Read the plan critically before showing it.** The script orders and
    routes; it does not know whether a count is stale, whether two items are the
    same work, or whether a "ready" item has a blocker nobody recorded. Check
@@ -150,7 +154,11 @@ Two kinds of ready work use sessions differently:
   host). An unread session may be working, so it is counted as busy and the
   plan says how many were counted that way. If you know that session is gone,
   raise `max_active` for that Mech in the config so a stream can start anyway,
-  and say why in your proposal.
+  and say why in your proposal. A stream that has to `wait` for a host also
+  keeps its Mech's place: a lower-ranked stream of the same Mech shows as
+  `next` and does not start on another host in front of it. If the
+  lower-ranked work should go first, say so in the overlay (raise its
+  consequence, or block the waiting item with the reason).
 - **Steward work** (everything else: review, repair, triage, publishing
   at-risk commits, cleanup) joins the host's **steward queue**. One steward
   session per host (`steward_sessions`, default 1; 0 when an existing
@@ -175,7 +183,8 @@ what is blocked, held or unroutable; warnings. Before presenting it, check:
   a repository; a Mech with more is larger than its weight says.
 - **`ready` is a claim.** A derived item is ready only as far as the run can
   see. Add `blocked_by` for anything you know stands in the way (an owner
-  hold, a failing dependency, a missing credential).
+  hold, a failing dependency, a missing credential). Naming a blocker is
+  enough: the item becomes `blocked` and is routed nowhere.
 - **Authority is not capacity.** Routing review to a host says it has room,
   not that it may merge. Say in the proposal who merges.
 - **Cached session rows from an unreachable host are kept against their

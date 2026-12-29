@@ -288,6 +288,77 @@ class DeriveTests(unittest.TestCase):
         self.assertIn("changes requested", findings["title"])
         self.assertNotIn("classify_drafts", kinds(inv, "SampleMech"))
 
+    def test_a_pull_request_is_counted_in_one_pile_even_when_two_things_are_wrong_with_it(self):
+        prs = [
+            pull(1, review="CHANGES_REQUESTED", checks="FAILURE"),
+            pull(2, checks="FAILURE"),
+            pull(3, review="CHANGES_REQUESTED", mergeable="CONFLICTING"),
+            pull(4, mergeable="CONFLICTING"),
+        ]
+        issues = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 0, "open_prs": 4, "prs": prs}}
+        inv = MWP.derive(RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path, None, config())
+        findings, repair = one(inv, "SampleMech", "resolve_findings"), one(inv, "SampleMech", "repair_prs")
+        # The reviewer's findings come first: whoever resolves them has to get the checks green anyway.
+        self.assertEqual((findings["weight"], repair["weight"]), (2, 2))
+        self.assertIn("#1", findings["evidence"])
+        self.assertIn("#3", findings["evidence"])
+        self.assertNotIn("#1", repair["evidence"])
+        self.assertNotIn("#3", repair["evidence"])
+        self.assertIn("1 with failing checks, 1 conflicting", repair["title"])
+
+    def test_a_run_built_from_a_saved_snapshot_is_not_a_current_reading(self):
+        # fleet-ops `observe --snapshot` records mode "snapshot"; a fresh fixture is not marked stale host by host.
+        run = RunDir(self, sessions=[], issues={}, resources=RESOURCES).path
+        doc = json.loads((run / "sessions.json").read_text())
+        doc["mode"] = "snapshot"
+        (run / "sessions.json").write_text(json.dumps(doc))
+        inv = MWP.derive(run, None, config())
+        for key in ("laptop-a", "laptop-b"):
+            self.assertIsNone(inv["hosts"][key]["reachable"], key)
+            self.assertIsNone(inv["hosts"][key]["sessions"], key)
+        self.assertTrue(any("snapshot" in note and "--replay" in note for note in inv["notes"]))
+        replayed = MWP.derive(run, None, config(), replay=True)
+        self.assertIs(replayed["hosts"]["laptop-a"]["reachable"], True)
+        self.assertEqual(replayed["hosts"]["laptop-b"]["sessions"], 1)
+        self.assertTrue(any("as it was" in note for note in replayed["notes"]))
+
+    def test_derive_rejects_a_config_of_the_wrong_shape_before_reading_the_run(self):
+        run = RunDir(self, sessions=[], issues={}, resources=RESOURCES).path
+        broken = (
+            ("thresholds", config(thresholds=[100, 20])),
+            ("held_mechs", config(held_mechs="DetachedMech")),
+            ("mechs", config(mechs="FooMech")),
+            ("mechs", config(mechs=["FooMech", 7])),
+            ("hosts", {"schema_version": 1, "hosts": ["laptop-a"]}),
+            ("mech_profiles", config(mech_profiles=["AMech"])),
+            ("derive_discovery", config(derive_discovery="no")),
+        )
+        for word, bad in broken:
+            with self.assertRaises(MWP.InputError, msg=word) as caught:
+                MWP.derive(run, None, bad)
+            self.assertIn(word, str(caught.exception))
+
+    def test_an_overlay_rule_that_names_a_blocker_blocks_the_item_and_one_that_clears_it_unblocks(self):
+        issues = {
+            "SampleMech": {"repo": "example-org/SampleMech", "open_issues": 0, "open_prs": 1, "prs": [pull(1)]},
+            "BusyMech": {"repo": "example-org/BusyMech", "open_issues": 0, "open_prs": 30, "prs": [pull(n) for n in range(1, 31)]},
+        }
+        overlay = {
+            "adjust": [
+                {"mech": "SampleMech", "kind": "merge_ready", "set": {"blocked_by": "the owner has not approved merging"}},
+                {"mech": "BusyMech", "kind": "add_records", "set": {"readiness": "ready"}, "reason": "the queue is being drained"},
+            ]
+        }
+        inv = MWP.derive(RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path, overlay, config())
+        held = one(inv, "SampleMech", "merge_ready")
+        self.assertEqual((held["readiness"], held["blocked_by"]), ("blocked", "the owner has not approved merging"))
+        freed = one(inv, "BusyMech", "add_records")
+        self.assertEqual((freed["readiness"], freed["blocked_by"]), ("ready", None))
+        contradiction = {"adjust": [{"mech": "SampleMech", "kind": "merge_ready", "set": {"readiness": "ready", "blocked_by": "x"}}]}
+        with self.assertRaises(MWP.InputError) as caught:
+            MWP.derive(RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path, contradiction, config())
+        self.assertIn("blocked_by", str(caught.exception))
+
     def test_agent_questions_and_unsent_drafts_reach_the_owner_with_their_own_wording(self):
         asking = dict(session("laptop-a", "SampleMech", "idle", stream="curation"), agent_message="Shall I push?")
         drafted = dict(session("laptop-b", "OtherMech", "Working", stream="search"), is_pasted_prompt=True)
@@ -484,6 +555,36 @@ class RankTests(unittest.TestCase):
         self.assertEqual(got["Literature search"], ("start", "laptop-b"))
         self.assertEqual(got["Second"], ("start", "laptop-a"))
         self.assertTrue(any("AMech" in warning and "one writer per branch" in warning for warning in wider["warnings"]))
+
+    def test_a_waiting_stream_keeps_its_mech_s_place_ahead_of_lower_ranked_streams(self):
+        hosts = json.loads(json.dumps(HOST_FACTS))
+        hosts["laptop-a"]["disk_free_gib"] = 30.0  # below the 100 GiB floor for data work
+        strict = config()
+        strict["hosts"]["laptop-b"]["refuses"] = ["data"]
+        work = [
+            item("AMech", "Rebuild the evidence store", "campaign", workload="data", consequence="P1"),
+            item("AMech", "Literature search", "add_records", workload="api", consequence="P2"),
+            item("BMech", "Other search", "add_records", workload="api", consequence="P3"),
+        ]
+        result = MWP.rank(inventory(work, hosts=hosts), strict)
+        got = routes(result)
+        self.assertEqual(got["Rebuild the evidence store"], ("wait", "laptop-a"))
+        # Starting the lower-ranked stream would take the Mech's one place and leave the P1 work behind it.
+        self.assertEqual(got["Literature search"], ("next", None))
+        why = {row["title"]: row["route"]["why"] for row in result["items"]}["Literature search"]
+        self.assertIn("waiting for a host", why)
+        self.assertNotIn("already active", why)
+        self.assertEqual(got["Other search"], ("start", "laptop-b"))  # another Mech is not held back
+        strict["mech_profiles"] = {"AMech": {"max_active": 2}}
+        wider = routes(MWP.rank(inventory(work, hosts=hosts), strict))
+        self.assertEqual(wider["Rebuild the evidence store"], ("wait", "laptop-a"))
+        self.assertEqual(wider["Literature search"], ("start", "laptop-b"))
+
+    def test_a_limit_of_zero_streams_starts_nothing_and_says_why(self):
+        work = [item("AMech", "Literature search", "add_records", workload="api")]
+        result = MWP.rank(inventory(work), config(mech_profiles={"AMech": {"max_active": 0}}))
+        self.assertEqual(routes(result)["Literature search"], ("next", None))
+        self.assertIn("0 work streams at a time", result["items"][0]["route"]["why"])
 
     def test_steward_work_shares_one_session_per_host_and_ignores_the_stream_limit(self):
         hosts = json.loads(json.dumps(HOST_FACTS))
@@ -705,6 +806,37 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(MWP.InputError):
             MWP.normalize_item({"mech": "AMech", "kind": "campaign"}, "overlay", {})
 
+    def test_an_item_that_names_a_blocker_is_blocked_and_cannot_also_say_ready(self):
+        named = MWP.normalize_item(item("AMech", "Thing", "campaign", blocked_by="waiting for the schema release"), "overlay", {})
+        self.assertEqual((named["readiness"], named["blocked_by"]), ("blocked", "waiting for the schema release"))
+        result = MWP.rank(inventory([item("AMech", "Thing", "campaign", blocked_by="waiting for the schema release")]), config())
+        self.assertEqual(routes(result)["Thing"], ("blocked", None))
+        self.assertEqual([facts["starts"] for facts in result["hosts"].values()], [0, 0])
+        with self.assertRaises(MWP.InputError) as caught:
+            MWP.normalize_item(item("AMech", "Thing", "campaign", readiness="ready", blocked_by="x"), "overlay", {})
+        self.assertIn("blocked_by", str(caught.exception))
+        # A blocker written on work that is running or with the owner is a note, not a change of state.
+        running = MWP.normalize_item(
+            item("AMech", "Thing", "in_flight", readiness="in_progress", running_on="laptop-a", blocked_by="slow"), "overlay", {}
+        )
+        self.assertEqual(running["readiness"], "in_progress")
+
+    def test_config_values_of_the_wrong_shape_are_input_errors_not_crashes(self):
+        broken = (
+            ("thresholds", config(thresholds=[100, 20])),
+            ("thresholds", config(thresholds={"issue_triage_p2": "many"})),
+            ("held_mechs", config(held_mechs="DetachedMech")),
+            ("held_mechs", config(held_mechs=["AMech", None])),
+            ("mechs", config(mechs="FooMech")),
+            ("derive_discovery", config(derive_discovery=1)),
+        )
+        for word, bad in broken:
+            with self.assertRaises(MWP.InputError, msg=word) as caught:
+                MWP.rank(inventory([]), bad)
+            self.assertIn(word, str(caught.exception))
+        fine = config(thresholds=None, held_mechs=None, mechs=None, derive_discovery=None, mech_profiles=None, kind_workload=None)
+        self.assertEqual(MWP.rank(inventory([]), fine)["items"], [])
+
     def test_config_must_name_hosts_with_known_workloads(self):
         with self.assertRaises(MWP.InputError):
             MWP.rank(inventory([]), {"schema_version": 1, "hosts": {}})
@@ -766,6 +898,28 @@ class CliTests(unittest.TestCase):
         got = routes(saved)
         self.assertEqual(got["Review 1 green pull request for merge"], ("steward", "laptop-b"))
         self.assertEqual(got["Add evidence-backed records (discovery)"], ("next", None))  # the Mech is busy
+
+    def test_an_existing_output_directory_keeps_its_mode_and_the_files_in_it_are_private(self):
+        run = RunDir(self, sessions=[], issues={}, resources=RESOURCES).path
+        shared = self.tmp / "shared"
+        shared.mkdir()
+        shared.chmod(0o755)
+        code, out, err = self.call("rank", "--config", self.write("config.json", config()), "--run", run, "--out", shared)
+        self.assertEqual((code, err), (0, ""))
+        # The script does not change a directory it did not create; what it writes there is still 0600.
+        self.assertEqual(stat.S_IMODE(shared.stat().st_mode), 0o755)
+        for name in ("PRIORITY.md", "priority.json", "items.json"):
+            self.assertEqual(stat.S_IMODE((shared / name).stat().st_mode), 0o600, name)
+        self.assertIn("other accounts can list", out)
+        self.assertIn(str(shared), out)
+
+    def test_derive_checks_the_config_like_rank_does(self):
+        run = RunDir(self, sessions=[], issues={}, resources=RESOURCES).path
+        bad = self.write("bad.json", config(thresholds=[100, 20]))
+        code, _, err = self.call("derive", "--run", run, "--config", bad, "--out", self.tmp / "items.json")
+        self.assertEqual(code, 2)
+        self.assertIn("thresholds", err)
+        self.assertFalse((self.tmp / "items.json").exists())
 
     def test_derive_then_rank_from_the_saved_items_gives_the_same_plan(self):
         issues = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 2, "open_prs": 0, "prs": []}}
