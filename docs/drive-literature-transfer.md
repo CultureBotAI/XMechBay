@@ -364,6 +364,38 @@ exactly those two files. Defaults bound each object to 256 MiB, the catalog to
 Large collections need an explicitly reviewed protocol extension; an incomplete
 transfer is not reported as a complete catalog.
 
+### Qualify a receive-only schedule
+
+Choose this path when publication requires separate approval. Keep the old
+job definition and configuration backed up. Plan first, then unload the
+idle old job and retain its plist outside the automatic loading directory
+before preparation. Use the same installation root throughout.
+
+```bash
+/usr/bin/python3 -E -s -B scripts/install_literature_drive.py \
+  --config private/drive-binding.json --receive-limit 1
+/usr/bin/python3 -E -s -B scripts/install_literature_drive.py \
+  --config private/drive-binding.json --receive-limit 1 --prepare
+```
+
+Set `drive_release` and `drive_config` from the preparation receipt. Run
+the exact candidate once with the intended job environment and lock.
+
+```bash
+/usr/bin/python3 -E -s -B "$drive_release/literature_drive_transfer.py" \
+  --config "$drive_config" receive --limit 1
+```
+
+Check the incoming-only receipt, the new local record, any required
+abstract, the unchanged remote cache head and zero uploads. A settled
+snapshot with no incoming work cannot demonstrate an import. After approval,
+use the same installer command with `--receive-limit 1 --apply` in place of
+preparation. Verify the loaded arguments and the first scheduled receipt.
+Stop here for a receive-only installation. The following publishing examples
+and the separate checkpoint trial helper can write to the remote library.
+
+### Qualify a publishing schedule
+
 ```bash
 # Read-only validation and plan.
 /usr/bin/python3 -E -s -B scripts/install_literature_drive.py \
