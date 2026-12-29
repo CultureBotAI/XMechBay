@@ -29,7 +29,7 @@ python3 "$S" --all                          # every configured host
 python3 "$S" laptop-a                       # one host (key or alias)
 python3 "$S" --all --repo '^example-org/'   # only repositories matching this pattern
 python3 "$S" --all --folder laptop-a=~/work/ExampleClaw   # also check a folder no session is in
-python3 "$S" --only-folders --folder laptop-a=~/work/ExampleClaw   # that folder alone
+python3 "$S" --only-folders --folder laptop-a=~/work/ExampleClaw   # that folder alone, no session looked for
 python3 "$S" --all --json                   # the full report, for another program
 
 # Offline preview with fictional data: no SSH, no network.
@@ -38,9 +38,10 @@ python3 "$S" --snapshot examples/session-freshness-snapshot.json \
 ```
 
 Exit status: `0` every host was read and every folder determined; `2` the
-report is incomplete (a host was not reached, or a folder could not be
-compared), so read the "not reached" and "Not determined" lines before using
-it; `1` bad input. The offline preview exits `2` on purpose: one of its hosts
+report is incomplete (a host was not reached, its list of sessions could not
+be read, or a folder could not be read or compared), so read the "not
+reached", "unknown" and "Not determined" lines before using it; `1` bad
+input. The offline preview exits `2` on purpose: one of its hosts
 is unreachable.
 
 Keep a real report private. It names real folders, branches and commit
@@ -63,17 +64,19 @@ One table per host, one row per folder a session uses.
 | Column | Meaning |
 |---|---|
 | Session | Agent, terminal and the first characters of its session identifier. `(recent command)` marks a folder the session is not standing in but named in a command in its own log during the last two hours (`--log-hours`); sessions often work in a worktree somewhere else. A row labelled `(named folder)` is one you asked for with `--folder` that no session uses. |
-| Behind main | Commits on GitHub's main that the folder's commit does not have. This is the number that matters. `at most N` means the folder's commit is not on GitHub and its history joins GitHub's in several places; the count is an upper bound. |
+| Behind main | Commits on GitHub's main that the folder's commit does not have. This is the number that matters. When the folder's commit was never pushed, the count starts at the pushed commit its unpushed work begins from. `at most N` marks a count that can be too high: there are several such commits, or GitHub has none of them and the count starts at the merge base with the folder's old copy of main. |
 | Ahead of main | Commits the folder has that main does not, as GitHub sees it. `not on GitHub` means the commit was never pushed, so GitHub cannot say; look at Unpushed. |
 | Unpushed | Commits in the folder that none of its remote-tracking branches contain, by the folder's own records. |
-| Uncommitted | Changed tracked files and untracked files (ignored files are not counted). |
+| Uncommitted | Changed tracked files and untracked files. Ignored files and changes inside a submodule are not counted. |
 | By its own last fetch | What the folder itself would tell you: behind its cached copy of main, and how long ago anything was fetched. When this says "behind 0" and Behind main says 21, the folder is not wrong, it is old. |
 
-A `?` is a value that could not be read. It is never shown as `0`. A folder
-that could not be compared at all appears under **Not determined** with the
-reason (no GitHub origin, no commit yet, the commit is not on GitHub and no
-pushed ancestor is known, the branch shares no history with main, or GitHub
-refused the request).
+A `?` is a value that could not be read. It is never shown as `0`, and a line
+under the table gives the reason. A folder that could not be compared at all
+appears under **Not determined** with the reason (Git could not read it, it
+no longer exists, no GitHub origin, no commit yet, the commit is not on GitHub
+and no pushed ancestor is known, the branch shares no history with main, or
+GitHub refused the request). So does a session whose working folder could not
+be read.
 
 **What main has that these folders lack** follows the tables: per repository,
 where main is now, then each distinct starting point with the folders that sit
@@ -84,24 +87,37 @@ session writing records may not care about a website change, but it does care
 about a new validation rule or records added in the area it is working on.
 
 A host that was not reached is listed as not reached. Its sessions are
-unknown, not absent.
+unknown, not absent. The same holds for a host whose process list could not be
+read. "No open agent session was found" appears only when the list was read
+and held none. With `--repo`, sessions that work only in other repositories
+are counted in a line of their own.
+
+Control and text-direction characters in paths, branches and commit subjects
+are shown as `�`, so a report cannot change a terminal or hide what it says.
 
 ## What it does in a session's folder, exactly
 
 The owner of a session has to be able to trust this, so the guarantees are
 narrow and tested.
 
-- **Git:** only `rev-parse`, `symbolic-ref` (reading form), `config --get`,
-  `rev-list`, `merge-base`, `status` and `ls-files`. The script's one Git
-  wrapper refuses every other subcommand. Each call runs with
-  `--no-optional-locks`, `protocol.allow=never` and `core.fsmonitor=false`,
-  and with `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1` and
-  `GIT_TERMINAL_PROMPT=0`: no index refresh is written, and no transport of
-  any kind can start, so there is no fetch, not even a lazy one in a partial
-  clone. The tests take a real repository, read it, and require every byte of
-  the folder and of its `.git` directory to be unchanged.
-- **Processes:** `ps` to find agent processes that have a terminal, and
-  `lsof` for a process's working directory and open log file.
+- **Git:** only `rev-parse`, `symbolic-ref` (reading form), `config` (one
+  value, or the names of the configured filters), `rev-list`, `merge-base`,
+  `status` and `ls-files`. The script's one Git wrapper refuses every other
+  subcommand. Each call runs with `--no-optional-locks`,
+  `protocol.allow=never` and `core.fsmonitor=false`, and with
+  `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1` and `GIT_TERMINAL_PROMPT=0`;
+  no other `GIT_` variable is passed on. No index refresh is written, and no
+  transport of any kind can start, so there is no fetch, not even a lazy one
+  in a partial clone. The tests take a real repository, read it, and require
+  every byte of the folder and of its `.git` directory to be unchanged.
+- **No program of the repository:** `git status` would run a content filter
+  the repository uses (Git LFS, for example), and such a filter can write into
+  the folder. Where a tracked file uses a configured filter, `git status` is
+  not run and the changed files are shown as `?`. Submodules are not entered.
+- **Processes:** `ps`, with arguments, to find agent processes that have a
+  terminal, and `lsof` for a process's working directory and open log file.
+  Arguments are looked at on the host and not sent. Service processes such as
+  an MCP or app server are not sessions.
 - **Logs:** the last 4 MB of each session's own log, searched for folder
   names in recent commands. Nothing else from a log leaves the host: no
   prompt, no output, no command text.
@@ -112,12 +128,9 @@ narrow and tested.
   remote address never travels.
 - **Other hosts** receive this one script on standard input over the SSH
   route `fleet-session-status` already uses. Nothing is installed or left
-  behind.
-
-One thing it cannot promise: `git status` may run a content filter that the
-repository itself configured (Git LFS, for example) to decide whether a file
-really changed. That is the repository's own program reading a file; this
-script starts no filter of its own.
+  behind. The copy starts no further program after a deadline that lies
+  before the end of the wait (`--timeout`), so a slow host answers with what it
+  has read, marked incomplete, and no second copy is started beside it.
 
 ## Limits
 
