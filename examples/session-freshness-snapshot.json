@@ -52,6 +52,8 @@
             "unpushed": 0,
             "pushed_ancestors": [],
             "pushed_ancestors_truncated": false,
+            "unpushed_roots": [],
+            "unpushed_roots_truncated": false,
             "uncommitted_tracked": 0,
             "untracked": 0,
             "last_fetch_age_seconds": 172800,
@@ -70,6 +72,8 @@
             "unpushed": 0,
             "pushed_ancestors": [],
             "pushed_ancestors_truncated": false,
+            "unpushed_roots": [],
+            "unpushed_roots_truncated": false,
             "uncommitted_tracked": 2,
             "untracked": 1,
             "last_fetch_age_seconds": 3600,
@@ -125,6 +129,10 @@
               "6666666666666666666666666666666666666666"
             ],
             "pushed_ancestors_truncated": false,
+            "unpushed_roots": [
+              "4444444444444444444444444444444444444444"
+            ],
+            "unpushed_roots_truncated": false,
             "uncommitted_tracked": 0,
             "untracked": 0,
             "last_fetch_age_seconds": 950400,

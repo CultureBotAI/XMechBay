@@ -20,11 +20,11 @@ from datetime import datetime, timezone
 import glob
 import html
 import json
-import math
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -58,11 +58,16 @@ AGENTS = ("codex", "claude", "agy")
 RUNTIMES = ("node", "nodejs", "bash", "zsh", "sh")
 LAUNCHERS = {"codex-work": "codex", "codex-personal": "codex", "claude-work": "claude", "claude-personal": "claude"}
 SERVICES = ("app-server", "app-server-daemon", "remote-control", "mic-serve", "mcp")
+SERVICE_ACTIONS = ("serve", "start", "run", "proxy", "daemon")
 SOURCES = ("cwd", "log", "named")
 SESSION_STATES = ("read", "partial", "failed", "not_requested")
 COUNTS = ("behind_cached", "ahead_cached", "unpushed", "uncommitted_tracked", "untracked")
 MAX_COUNT = 10 ** 9
 MAX_AGE_SECONDS = 10 ** 10
+# What Git says of a folder that no repository holds. With a path after it, "not a git repository" means the opposite:
+# a linked worktree whose repository was moved or deleted.
+NO_REPOSITORY = re.compile(r"not a git repository \(or any (?:of the parent directories|parent up to mount point)")
+NO_WORK_TREE = "this operation must be run in a work tree"  # a bare repository, or a path inside a .git directory
 FILTER_KEYS = r"^filter\..*\.(clean|process)$"
 FILTER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -172,6 +177,7 @@ def empty_facts(path, problem=None):
         "path": tilde(path), "problem": problem, "repo": None, "branch": None, "head": None,
         "main_ref": None, "cached_main": None, "merge_base": None, "behind_cached": None, "ahead_cached": None,
         "unpushed": None, "pushed_ancestors": [], "pushed_ancestors_truncated": False,
+        "unpushed_roots": None, "unpushed_roots_truncated": False,
         "uncommitted_tracked": None, "untracked": None, "last_fetch_age_seconds": None, "errors": [],
     }
 
@@ -198,18 +204,24 @@ def filtered_files(top):
 
 
 def folder_facts(path, untracked_timeout=20):
-    """Read-only facts about the repository holding path, or None if there is none.
+    """Read-only facts about the work tree holding path, or None if there is none.
 
     A folder that could not be read is not a folder without a repository: it comes back
     with `problem` set and everything else unknown.
     """
     path = os.path.expanduser(path)
-    if not os.path.isdir(path):
+    try:
+        if not stat.S_ISDIR(os.stat(path).st_mode):
+            return empty_facts(path, "folder_missing")
+    except (FileNotFoundError, NotADirectoryError):
         return empty_facts(path, "folder_missing")
+    except OSError:
+        return empty_facts(path, "folder_unreadable")
     status, output, trouble = run_full(git_argv(path, "rev-parse", "--show-toplevel"), timeout=10, env=git_env())
     top = first_line(output) if status == 0 else None
     if not top:
-        return None if status == 128 and "not a git repository" in trouble else empty_facts(path, "folder_unreadable")
+        nothing_here = status == 128 and (NO_REPOSITORY.search(trouble) or NO_WORK_TREE in trouble)
+        return None if nothing_here else empty_facts(path, "folder_unreadable")
     if top.rstrip("/") == os.path.expanduser("~").rstrip("/"):
         return None
     facts = empty_facts(top)
@@ -239,10 +251,19 @@ def folder_facts(path, untracked_timeout=20):
         facts["unpushed"] = count(run_git(top, "rev-list", "--count", "HEAD", "--not", "--remotes", timeout=40))
         if facts["unpushed"] is None:
             errors.append("unpushed_count_failed")
-        elif facts["unpushed"]:
+        elif not facts["unpushed"]:
+            facts["unpushed_roots"] = []
+        else:
             listing = run_git(top, "rev-list", "--boundary", "HEAD", "--not", "--remotes", timeout=40)
             ancestors = [line[1:] for line in (listing or "").splitlines() if line.startswith("-") and SHA.fullmatch(line[1:])]
             facts["pushed_ancestors"], facts["pushed_ancestors_truncated"] = ancestors[:3], len(ancestors) > 3
+            # "Unpushed" is this folder's own view: a push to an address, or from a single-branch clone, leaves no
+            # remote-tracking branch. GitHub can be asked about the oldest of these commits: without them it has none.
+            listing = run_git(top, "rev-list", "--topo-order", "--parents", "HEAD", "--not", "--remotes", timeout=40)
+            family = {line.split()[0]: line.split()[1:] for line in (listing or "").splitlines() if line.strip()}
+            roots = [item for item, parents in family.items() if not any(parent in family for parent in parents)]
+            if roots and all(SHA.fullmatch(item) for item in roots):
+                facts["unpushed_roots"], facts["unpushed_roots_truncated"] = roots[:3], len(roots) > 3
     filtered = filtered_files(top)
     # Submodules are not entered: each is a repository of its own, with filters of its own.
     status = None if filtered is not False else run_git(
@@ -296,7 +317,7 @@ def agent_kind(command):
 
 
 def identify(command, arguments):
-    """(agent, native, first word after the agent's own name) of one process, or None if it is no agent.
+    """(agent, native, the words after the agent's own name) of one process, or None if it is no agent.
 
     The rules are those of fleet_collect.py in fleet-session-status. `native` is False for
     a launcher: Node or a shell running an agent's script. Arguments stay on the host.
@@ -304,7 +325,7 @@ def identify(command, arguments):
     agent = agent_kind(command)
     if agent:
         rest = arguments[len(command):] if arguments.startswith(command) else arguments.partition(" ")[2]
-        return agent, True, (rest.split() or [""])[0]
+        return agent, True, rest.split()
     words = arguments.split()
     if os.path.basename(command.strip()).lstrip("-") not in RUNTIMES or len(words) < 2:
         return None
@@ -315,7 +336,21 @@ def identify(command, arguments):
         agent = "codex"
     else:
         agent = LAUNCHERS.get(name, name)
-    return (agent, False, words[2] if len(words) > 2 else "") if agent in AGENTS else None
+    return (agent, False, words[2:]) if agent in AGENTS else None
+
+
+def is_service(words):
+    """Whether an agent's arguments start a service instead of a session.
+
+    A process listing does not show quotes, so an opening prompt such as "mcp server keeps
+    failing" looks like a subcommand at first. Only options, each with at most one value,
+    may follow a service's name. In doubt it is a session: a row too many can be seen.
+    """
+    if not words or words[0] not in SERVICES:
+        return False
+    rest = words[2:] if len(words) > 1 and words[1] in SERVICE_ACTIONS else words[1:]
+    option = [len(word) > 1 and word.startswith("-") for word in rest]
+    return all(option[index] or index > 0 and option[index - 1] for index in range(len(rest)))
 
 
 def parse_ps(listing, arguments):
@@ -338,10 +373,10 @@ def parse_ps(listing, arguments):
         pid = int(parts[0])
         parents[pid] = int(parts[1])
         known = identify(parts[3], said.get(pid, ""))
-        if known is None or parts[2] in ("??", "?", "-") or known[2] in SERVICES:
+        if known is None or parts[2] in ("??", "?", "-") or is_service(known[2]):
             continue
         rows[pid] = {"pid": pid, "ppid": int(parts[1]), "tty": parts[2], "agent": known[0], "native": known[1],
-                     "first": known[2], "args": said.get(pid, "")}
+                     "first": (known[2] or [""])[0], "args": said.get(pid, "")}
 
     def above(row):
         """Agent rows of the same kind on the same terminal among this process's ancestors, nearest first."""
@@ -543,15 +578,16 @@ def validate_collection(data):
         for name in ("head", "cached_main", "merge_base"):
             if folder.get(name) is not None and not (isinstance(folder[name], str) and SHA.fullmatch(folder[name])):
                 fail()
-        ancestors = folder.get("pushed_ancestors", [])
-        if (not isinstance(ancestors, list) or len(ancestors) > 8
-                or not all(isinstance(item, str) and SHA.fullmatch(item) for item in ancestors)):
-            fail()
+        for name in ("pushed_ancestors", "unpushed_roots"):
+            commits = folder.get(name)
+            if commits is not None and (not isinstance(commits, list) or len(commits) > 8
+                                        or not all(isinstance(item, str) and SHA.fullmatch(item) for item in commits)):
+                fail()
         for name in COUNTS:
             if folder.get(name) is not None and (type(folder[name]) is not int or not 0 <= folder[name] <= MAX_COUNT):
                 fail()
         age = folder.get("last_fetch_age_seconds")
-        if age is not None and (type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age <= MAX_AGE_SECONDS):
+        if age is not None and (type(age) not in (int, float) or not 0 <= age <= MAX_AGE_SECONDS):  # also NaN and infinity
             fail()
         notes = folder.get("errors", [])
         if not isinstance(notes, list) or len(notes) > 20 or not all(plain(item, 200) for item in notes):
@@ -671,6 +707,13 @@ class GitHub:
         answer = self.get("repos/%s/commits/%s" % (repo, sha), JQ_COMMIT)
         return isinstance(answer, dict) and answer.get("sha") == sha
 
+    def has_none(self, repo, commits):
+        """Whether GitHub is known to hold none of these commits; False if it has one or did not answer."""
+        try:
+            return not any(self.has_commit(repo, item) for item in commits)
+        except ApiError:
+            return False
+
     def compare(self, repo, base, tip, page=None):
         """What tip has beyond base, or None if GitHub does not have base."""
         if base == tip:
@@ -717,12 +760,15 @@ def assess(folder, github, max_commits=8):
             return result
         if answer is None:
             # HEAD's history is its unpushed commits plus the history of the pushed commits they start from. With one
-            # such commit, what main has beyond it is exactly what the folder lacks; with several, the smallest count
-            # is still too high by whatever only the others hold. The merge base with the folder's old copy of main
-            # misses pushed work that main has taken in since, so it is the last resort and never exact.
+            # such commit, what main has beyond it is exactly what the folder lacks, provided GitHub has none of the
+            # commits the folder calls unpushed (main could hold them). With several, the smallest count is still too
+            # high by whatever only the others hold. The merge base with the folder's old copy of main misses pushed
+            # work that main has taken in since, so it is the last resort and never exact.
             ancestors = folder.get("pushed_ancestors") or []
             tried = [("pushed-ancestor", item, github.compare(repo, item, tip)) for item in ancestors]
-            exact = len(ancestors) == 1 and not folder.get("pushed_ancestors_truncated")
+            roots = folder.get("unpushed_roots")
+            exact = (len(ancestors) == 1 and not folder.get("pushed_ancestors_truncated")
+                     and bool(roots) and not folder.get("unpushed_roots_truncated") and github.has_none(repo, roots))
             if not any(item[2] for item in tried) and folder.get("merge_base"):
                 tried.append(("merge-base", folder["merge_base"], github.compare(repo, folder["merge_base"], tip)))
                 exact = False
@@ -755,7 +801,7 @@ def build_report(hosts, github, repo_pattern=None, max_commits=8):
     """Join each host's collection with GitHub's answers. hosts: [{key, label, collection | error}]."""
     pattern = re.compile(repo_pattern) if repo_pattern else None
     summary = {"sessions": 0, "folders": 0, "current": 0, "behind": 0, "unknown": 0, "hosts_not_reached": 0, "skipped": 0,
-               "sessions_skipped": 0, "sessions_unread": 0, "hosts_sessions_unknown": 0}
+               "sessions_skipped": 0, "sessions_unread": 0, "hosts_sessions_unknown": 0, "hosts_cut_off": 0}
     report_hosts, pending = [], {}
     for host in hosts:
         entry = {"key": host["key"], "label": host.get("label", host["key"])}
@@ -773,14 +819,15 @@ def build_report(hosts, github, repo_pattern=None, max_commits=8):
                 continue
             folders.append(dict(folder))
             key = (folder.get("repo"), folder.get("problem"), folder.get("head"), folder.get("merge_base"),
-                   tuple(folder.get("pushed_ancestors") or ()), bool(folder.get("pushed_ancestors_truncated")))
+                   tuple(folder.get("pushed_ancestors") or ()), bool(folder.get("pushed_ancestors_truncated")),
+                   tuple(folder.get("unpushed_roots") or ()), bool(folder.get("unpushed_roots_truncated")))
             pending.setdefault(key, []).append(folders[-1])
         kept = {folder["path"] for folder in folders}
         sessions, left_out = [], 0
         for session in collection["sessions"]:
             used = [item for item in session.get("folders", []) if item["path"] in kept]
-            if session.get("folders") and not used:
-                left_out += 1  # every folder of this session is outside the pattern
+            if session.get("folders") and not used and session.get("cwd") is not None:
+                left_out += 1  # every folder of this session is outside the pattern, the one it works in included
                 continue
             sessions.append(dict(session, folders=used))
         state = collection.get("sessions_state", "read")
@@ -791,6 +838,7 @@ def build_report(hosts, github, repo_pattern=None, max_commits=8):
         summary["sessions_skipped"] += left_out
         summary["sessions_unread"] += sum(1 for session in sessions if session.get("cwd") is None)
         summary["hosts_sessions_unknown"] += state in ("failed", "partial")
+        summary["hosts_cut_off"] += "deadline_reached" in entry["errors"]
         summary["folders"] += len(folders)
         report_hosts.append(entry)
     keys = list(pending)
@@ -806,7 +854,8 @@ def build_report(hosts, github, repo_pattern=None, max_commits=8):
 
 def incomplete(report):
     """Whether something the report should cover could not be read."""
-    return any(report["summary"][name] for name in ("hosts_not_reached", "unknown", "sessions_unread", "hosts_sessions_unknown"))
+    return any(report["summary"][name] for name in (
+        "hosts_not_reached", "unknown", "sessions_unread", "hosts_sessions_unknown", "hosts_cut_off"))
 
 
 # ------------------------------------------------------------ report
@@ -914,6 +963,8 @@ def render(report):
         lines.append("%d host(s) not reached; their sessions are unknown, not absent." % summary["hosts_not_reached"])
     if summary["hosts_sessions_unknown"]:
         lines.append("On %d host(s) the list of sessions could not be read completely." % summary["hosts_sessions_unknown"])
+    if summary["hosts_cut_off"]:
+        lines.append("%d host(s) ran out of time before everything was read." % summary["hosts_cut_off"])
     if summary["skipped"]:
         lines.append("%d folder(s) of repositories outside the chosen pattern were left out." % summary["skipped"])
     header = ["Session", "Folder", "Repository", "Branch", "HEAD", "Behind main", "Ahead of main", "Unpushed",
@@ -975,7 +1026,7 @@ def render(report):
         lines += ["", "\"not on GitHub\": the folder's commit has not been pushed, so \"behind\" is counted from the pushed "
                   "commit its unpushed work starts from. \"at most\" marks a count that can be too high: there are several "
                   "such commits, or GitHub has none of them and the count starts at the merge base with the folder's old "
-                  "copy of main."]
+                  "copy of main, or GitHub has some of the work the folder calls unpushed (or could not say)."]
     lines += ["", "## What main has that these folders lack", ""]
     if not behind:
         lines.append("No compared folder is behind.")
