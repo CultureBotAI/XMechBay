@@ -243,6 +243,34 @@ class DriveInstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Loaded job differs"):
             self.install()
 
+    def test_receive_schedule_requires_cache_and_exact_prepared_argv(self):
+        with self.assertRaisesRegex(ValueError, "Receive limit"):
+            installer.build_plan(self.input, self.root, self.home, receive_limit=1)
+        self.config.update(node="example-cache", role="cache", hub="example-hub", peers=[])
+        self.write_config()
+        for limit in (0, -1, 101, True, 2.5, "4"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "Receive limit"):
+                installer.build_plan(self.input, self.root, self.home, receive_limit=limit)
+        with self.assertRaisesRegex(ValueError, "Receive limit"):
+            installer.build_plan(self.input, self.root, self.home, receive_limit=1, publish_limit=1)
+        with mock.patch.object(installer.Path, "home", return_value=self.home), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            code = installer.main(["--config", str(self.input), "--root", str(self.root), "--receive-limit", "1"])
+        self.assertEqual(code, 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["plist"]["ProgramArguments"][-3:], ["receive", "--limit", "1"])
+        self.assertNotIn("publish_limit", plan)
+        sync, content, _, _ = installer.build_plan(self.input, self.root, self.home)
+        self.launchd = FakeLaunchd(plan)
+        self.install(plan, content, prepare=True)
+        with self.assertRaisesRegex(RuntimeError, "Prepared installation differs"):
+            self.install(sync, content)
+        self.assertEqual(self.install(plan, content)["action"], "installed")
+        self.assertEqual(self.install(plan, content)["action"], "unchanged")
+        self.launchd.plan = sync
+        with self.assertRaisesRegex(RuntimeError, "receive-only arguments"):
+            self.install(plan, content)
+
     def test_publish_limit_requires_an_integer_within_the_runtime_bound(self):
         for value in (0, -1, 101, True, 1.5, "5"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Publish limit"):
