@@ -673,6 +673,9 @@ def validate_config(config):
             values = host.get(field) or []
             if not isinstance(values, list) or any(value not in WORKLOADS for value in values):
                 raise InputError("config hosts.%s.%s must list workloads from %s" % (key, field, ", ".join(WORKLOADS)))
+        clash = [value for value in host.get("prefers") or [] if value in (host.get("refuses") or [])]
+        if clash:
+            raise InputError("config hosts.%s both prefers and refuses %s work: keep it in one list" % (key, " and ".join(clash)))
         for field in ("max_sessions", "min_free_gib", "max_load_per_cpu", "steward_sessions"):
             if host.get(field) is not None and number(host[field]) is None:
                 raise InputError("config hosts.%s.%s must be a number" % (key, field))
@@ -761,6 +764,9 @@ class Router:
         value = profile_for(self.profiles, mech).get("max_active")
         return self.default_active if value is None else value
 
+    def refused(self, host, workload):
+        return workload in (self.hosts_config[host].get("refuses") or [])
+
     def candidates(self, item):
         """Hosts to try, in order, each with the reason it is on the list."""
         workload = item["workload"]
@@ -768,9 +774,23 @@ class Router:
             if item.get(field):
                 if item[field] not in self.hosts_config:
                     return [], "%s '%s' is not a configured host" % (field, item[field])
+                # `refuses` means never. An explicit host on the item is the one
+                # deliberate override, and work that exists only on a host is
+                # published from it; both are named under Warnings. Any other
+                # local state on a refusing host is a contradiction to resolve.
+                if field == "state_host" and item["kind"] != "protect_work" and self.refused(item[field], workload):
+                    return [], (
+                        "its local state is on %s, which refuses %s work: move the state, or change the workload or the host's refuses list"
+                        % (item[field], workload)
+                    )
                 return [(item[field], reason)], None
         pinned = profile_for(self.profiles, item["mech"]).get("host")
         if pinned:
+            if self.refused(pinned, workload):
+                return [], (
+                    "the Mech is pinned to %s in mech_profiles, which refuses %s work: change the pin, the workload or the host's refuses list"
+                    % (pinned, workload)
+                )
             return [(pinned, "the Mech is pinned to this host in mech_profiles")], None
         order = list(self.hosts_config)
         preferred = [key for key in order if workload in (self.hosts_config[key].get("prefers") or [])]
@@ -994,7 +1014,17 @@ def rank(inventory, config):
             warnings.append("%s cannot be routed: %s" % (label, item["route"]["why"]))
         if item["workload"] == "unclassified" and action in ("start", "steward", "wait", "next", "unroutable"):
             warnings.append("%s has an unclassified workload: set compute, data, api or light in the overlay" % label)
-        if action in ("start", "steward", "wait") and host and (item.get("state_host") or item.get("host")):
+        refused = action in ("start", "steward", "wait") and host and router.refused(host, item["workload"])
+        if refused:
+            # Only an explicit host, or publishing work that exists only there, gets this far.
+            warnings.append(
+                "%s is routed to %s, which refuses %s work, because %s"
+                % (
+                    label, host, item["workload"],
+                    "the overlay names that host for it" if item.get("host") else "the work exists only there and has to be published from it",
+                )
+            )
+        elif action in ("start", "steward", "wait") and host and (item.get("state_host") or item.get("host")):
             prefers = hosts_config[host].get("prefers") or []
             better = [key for key in hosts_config if key != host and item["workload"] in (hosts_config[key].get("prefers") or [])]
             if item["workload"] not in prefers and better:

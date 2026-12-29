@@ -44,7 +44,7 @@ order written, so list the first choice for a workload first.
 |---|---|---|
 | `hosts.<key>.prefers` | workloads this host is the first choice for | none |
 | `hosts.<key>.takes_slack` | accept any workload it does not refuse when no preferring host has room | false |
-| `hosts.<key>.refuses` | workloads never sent here, even as slack | none |
+| `hosts.<key>.refuses` | workloads never sent here: not as slack, not by a Mech's pin and not for local state. Only an item's own `host`, or `protect_work` on its `state_host`, goes there anyway, with a warning. A workload cannot also be in `prefers` | none |
 | `hosts.<key>.max_sessions` | ceiling on agent sessions of every kind on the host | no ceiling |
 | `hosts.<key>.steward_sessions` | sessions reserved for the steward queue; 0 when an existing supervisor works it | 1 |
 | `hosts.<key>.min_free_gib` | disk floor for any work | none |
@@ -52,7 +52,7 @@ order written, so list the first choice for a workload first.
 | `hosts.<key>.max_load_per_cpu` | one-minute load divided by CPUs above which nothing new starts | none |
 | `held_mechs` | Mechs that get no new work | none |
 | `mech_profiles.<Mech>.workload` | workload of the Mech's own subject-matter work | the kind's default |
-| `mech_profiles.<Mech>.host` | pin the Mech's work to one host | none |
+| `mech_profiles.<Mech>.host` | pin the Mech's work to one host; work the host refuses becomes `unroutable` | none |
 | `mech_profiles.<Mech>.max_active` | work streams this Mech may run at once | `max_active_per_mech` |
 | `max_active_per_mech` | work streams one Mech may run at once | 1 |
 | `kind_workload` | move a whole kind to another workload, e.g. `{"merge_ready": "compute"}` to send review to the compute host | the ladder's defaults |
@@ -130,9 +130,9 @@ Written per planning round. A synthetic example is in
 | `consequence` | no | `P0` to `P3` or `unranked`; defaults to the kind's level |
 | `readiness` | no | `ready` (default), `in_progress`, `needs_owner`, `blocked` |
 | `workload` | no | `compute`, `data`, `api`, `light`, `unclassified` |
-| `state_host` | no | the host that holds the item's local state; ready work is routed there |
+| `state_host` | no | the host that holds the item's local state; ready work is routed there, unless the host refuses the workload (then `unroutable`, except `protect_work`) |
 | `running_on` | no | the host where it runs now (for `in_progress` items) |
-| `host` | no | force a host, overriding every preference |
+| `host` | no | force a host, overriding every preference and the host's `refuses` list (named under Warnings) |
 | `blocked_by` | when blocked | what stands in the way, in words the owner can act on; on its own it makes a ready item `blocked` |
 | `evidence` | no | where the claim comes from and when it was last checked |
 | `weight` | no | how much work it holds (pull requests, issues); larger goes first among equals |
@@ -202,7 +202,7 @@ same warning.
 | `next` | ready, but the Mech's limit of work streams is taken by streams that run or wait for a host |
 | `blocked` | `blocked_by` says why |
 | `held` | the Mech is held in the config |
-| `unroutable` | no configured host accepts it (an unknown `state_host`, or every host refuses the workload) |
+| `unroutable` | no configured host accepts it: an unknown `state_host`, every host refuses the workload, or the Mech's pin or the item's `state_host` names a host that refuses it |
 
 ## Commands and outputs
 
