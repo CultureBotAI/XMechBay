@@ -202,7 +202,10 @@ export is active, and a run without it is ranked with no gate. When the run
 has one, coverage gains `cycle` (`ok` or `unreadable`) and each Mech's gate is
 looked up the way fleet-ops does it: by name without case; a gate with
 `gated: false` leaves the Mech alone; when the file has a `gated_only` list, a
-Mech outside it is not gated; any other Mech without a gate is closed.
+Mech outside it is not gated; any other Mech without a gate is closed. One
+gate that is off still pauses discovery: `routing: "held (config)"` is what
+fleet-ops writes for a Mech its own config holds. Such a Mech is named under
+Warnings when this config's `held_mechs` does not list it.
 Derived discovery is `blocked` unless the Mech's gate has `discovery: true`,
 and the gate's `routing` text is the reason. An unreadable file blocks
 derived discovery for every Mech and raises a warning. The gate is applied to

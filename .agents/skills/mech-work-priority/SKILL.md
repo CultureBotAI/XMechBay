@@ -181,15 +181,19 @@ Two kinds of ready work use sessions differently:
 Held Mechs (`held_mechs`) get no new work: their ready items show as `held`.
 Decisions that belong to the owner still reach the owner, and a session found
 working on a held Mech raises a warning rather than being hidden. This list
-is the skill's own. fleet-ops keeps a `held_mechs` list in its own config and
-does not save it with the run, so write the same Mechs in both.
+is the skill's own. fleet-ops keeps a `held_mechs` list in its own config,
+and a run records it only inside the goal-cycle gate (below), so write the
+same Mechs in both lists.
 
 When a goal-cycle export is active, `fleet-ops observe` saves each Mech's
 gate in the run as `cycle_status.json`, and this skill reads it. Derived
 discovery that the gate pauses is `blocked`, with the gate's own words as the
 reason. A Mech the gate does not know is paused too, and a file that cannot
-be read pauses derived discovery for every Mech. A run without the file is
-ranked as before, because fleet-ops writes none when no export is active.
+be read pauses derived discovery for every Mech. A Mech that fleet-ops' own
+config holds is paused as well, and when it is missing from this skill's
+`held_mechs` Warnings asks for it to be added, because only its discovery is
+stopped here. A run without the file is ranked as before, because fleet-ops
+writes none when no export is active.
 Only discovery is gated here: a gate that blocks all writer work for a Mech
 is named under Warnings, and that Mech's other items still have to be
 checked against the fleet-ops plan.
