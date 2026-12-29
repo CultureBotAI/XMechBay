@@ -304,6 +304,18 @@ class Store:
         sha256 = _digest(sha256)
         return self.root / "objects" / "sha256" / sha256[:2] / sha256
 
+    def has_object_file(self, sha256: str) -> bool:
+        """Check for an ordinary object file for queue discovery; do not verify its bytes."""
+        path = self._object_location(sha256)
+        try:
+            _directories(path.parent, missing_error=True)
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise StoreError("file must be regular, without links")
+        return True
+
     def object_path(self, sha256: str) -> Path:
         """Return the local object only after rehashing all of its bytes."""
         path = self._object_location(sha256)
