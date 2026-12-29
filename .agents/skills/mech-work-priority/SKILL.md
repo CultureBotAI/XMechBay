@@ -14,7 +14,7 @@ Use it after an observation, not instead of one. The inputs are:
 
 | Input | What it carries | Who writes it |
 |---|---|---|
-| A fleet-ops run directory | sessions, backlog per Mech, host resources | `fleet_ops.py observe` |
+| A fleet-ops run directory | sessions, backlog per Mech, host resources, and the goal-cycle gates when the run has them | `fleet_ops.py observe` |
 | A config | hosts, what each prefers, limits, held Mechs | the operator, once |
 | An overlay (optional) | judgement the run cannot see | you, per planning round |
 
@@ -145,7 +145,9 @@ A host's session count is a reading only when the run's inventory of that host
 is complete. A partial inventory or a stale snapshot leaves the count unknown,
 and a host with a session ceiling and an unknown count takes nothing, not
 even steward work for a supervisor that is supposed to be there already
-(`steward_sessions: 0`).
+(`steward_sessions: 0`), and not a work stream that would reuse the Mech's
+idle session there: a count that is unknown also means sessions may be
+missing from the plan, so the Mech may not be idle.
 
 One exception: `protect_work` routed to its `state_host` is not held back by
 that host's disk floor or load limit, only by reachability and the session
@@ -178,7 +180,19 @@ Two kinds of ready work use sessions differently:
 
 Held Mechs (`held_mechs`) get no new work: their ready items show as `held`.
 Decisions that belong to the owner still reach the owner, and a session found
-working on a held Mech raises a warning rather than being hidden.
+working on a held Mech raises a warning rather than being hidden. This list
+is the skill's own. fleet-ops keeps a `held_mechs` list in its own config and
+does not save it with the run, so write the same Mechs in both.
+
+When a goal-cycle export is active, `fleet-ops observe` saves each Mech's
+gate in the run as `cycle_status.json`, and this skill reads it. Derived
+discovery that the gate pauses is `blocked`, with the gate's own words as the
+reason. A Mech the gate does not know is paused too, and a file that cannot
+be read pauses derived discovery for every Mech. A run without the file is
+ranked as before, because fleet-ops writes none when no export is active.
+Only discovery is gated here: a gate that blocks all writer work for a Mech
+is named under Warnings, and that Mech's other items still have to be
+checked against the fleet-ops plan.
 
 ## Reading the plan
 
@@ -210,6 +224,11 @@ what is blocked, held or unroutable; warnings. Before presenting it, check:
 - **No backlog is not an empty backlog.** A run made with `--no-issues` has
   coverage `issues empty` and a warning; the plan then holds session and
   overlay items only.
+- **The goal-cycle gate is a reading of its own time.** Discovery that the
+  gate allowed shows as `start`, and Warnings says when the gate was read.
+  fleet-ops refreshes the gate before it dispatches discovery, so do not
+  start discovery from this plan alone. An overlay that releases or adds
+  discovery past the gate keeps your word and is named under Warnings.
 - **Three kinds of waiting reach the owner**, each with its own wording: a
   prompt that takes a keystroke, a question the agent asked in plain text, and
   text sitting unsent in a composer. The last may be the interface's own

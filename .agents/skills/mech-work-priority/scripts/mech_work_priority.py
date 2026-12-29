@@ -7,7 +7,8 @@ each machine gets the kind of work it is good at.
 
 Inputs:
   --run DIR       a fleet-ops run directory (sessions.json, issues.json,
-                  resources.json); a missing file is reported as unknown
+                  resources.json); a missing file is reported as unknown.
+                  cycle_status.json is read when the run has one
   --items FILE    an items file written earlier by `derive`, instead of --run
   --overlay FILE  judgement the run cannot show: extra items, adjustments to
                   derived items, and derived items to drop
@@ -276,8 +277,13 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
     """Items one Mech's pull-request and issue backlog implies."""
     items = []
     failed = not isinstance(entry, dict) or bool(entry.get("error"))
-    if failed:
-        notes.append("%s: the backlog query failed, so its pull requests and issues are unknown" % mech)
+    # Not what fleet-ops writes: nothing in the entry is trusted, least of all as an empty queue.
+    misshapen = not failed and entry.get("prs") is not None and not isinstance(entry["prs"], list)
+    if failed or misshapen:
+        notes.append(
+            "%s: %s, so its pull requests and issues are unknown"
+            % (mech, "the backlog query failed" if failed else "the pull requests in its backlog entry are not a list")
+        )
         open_prs = open_issues = None
         rows = []
     else:
@@ -378,6 +384,46 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
     return items, open_prs, open_issues, (None if failed else entry.get("repo"))
 
 
+CYCLE_FILE = "cycle_status.json"
+
+
+def read_cycle_gates(run_dir):
+    """The goal-cycle gates fleet-ops saved with the run, as (state, view).
+
+    fleet-ops writes the file only while a goal-cycle export is active, so
+    'missing' means no gate applies. 'unreadable' closes discovery for every Mech.
+    """
+    view, state = read_run_file(run_dir, CYCLE_FILE)
+    if state == "ok" and not (isinstance(view, dict) and isinstance(view.get("mechs"), dict)):
+        return "unreadable", None
+    return state, view
+
+
+def cycle_gate(view, mech):
+    """One Mech's gate, looked up the way fleet-ops does. None when the gate leaves the Mech alone."""
+    key = str(mech).casefold()
+    for name, gate in view["mechs"].items():
+        if isinstance(name, str) and name.casefold() == key and isinstance(gate, dict):
+            return gate if gate.get("gated") else None
+    gated_only = view.get("gated_only")
+    if isinstance(gated_only, list) and key not in gated_only:
+        return None
+    # A Mech the export does not know is not assumed open.
+    return {"blocked": True, "discovery": False, "routing": "no gate for this Mech in the run's goal-cycle export"}
+
+
+def discovery_pause(state, view, mech):
+    """Why the run's goal-cycle gate keeps this Mech from discovery, or None when it does not."""
+    if state == "missing":
+        return None
+    if state != "ok":
+        return "the goal-cycle gate saved with the run (%s) could not be read" % CYCLE_FILE
+    gate = cycle_gate(view, mech)
+    if gate is None or gate.get("discovery") is True:
+        return None
+    return "the goal-cycle gate saved with the run pauses discovery (%s)" % (str(gate.get("routing") or "").strip() or "no reason given")
+
+
 def session_items(mech, host, state, row):
     label = str(row.get("stream_label") or row.get("agent") or "session")
     status = str(row.get("status") or "").strip() or "state unknown"
@@ -428,6 +474,9 @@ def apply_overlay(items, overlay, profiles, kind_workload, names, notes):
     unknown = sorted(set(overlay) - {"schema_version", "items", "adjust", "drop", "notes"})
     if unknown:
         raise InputError("overlay has unknown key(s): %s" % ", ".join(unknown))
+    for key in ("items", "adjust", "drop"):
+        if overlay.get(key) is not None and not isinstance(overlay[key], list):
+            raise InputError("overlay %s must be a list" % key)
     for rule in overlay.get("drop") or []:
         if not isinstance(rule, dict) or not rule.get("mech") or rule.get("kind") not in KINDS:
             raise InputError("overlay drop needs mech and a known kind: %r" % (rule,))
@@ -490,8 +539,12 @@ def derive(run_dir, overlay=None, config=None, replay=False):
     sessions_doc, sessions_state = read_run_file(run_dir, "sessions.json")
     issues_doc, issues_state = read_run_file(run_dir, "issues.json")
     resources_doc, resources_state = read_run_file(run_dir, "resources.json")
-    if sessions_state == "ok" and not isinstance(sessions_doc, dict):
-        sessions_state = "unreadable"
+    if sessions_state == "ok" and not (
+        isinstance(sessions_doc, dict)
+        and all(sessions_doc.get(key) is None or isinstance(sessions_doc[key], list) for key in ("hosts", "sessions"))
+    ):
+        # Not the object fleet-ops writes: nothing in it is read, and nothing is read as empty.
+        sessions_state, sessions_doc = "unreadable", None
     if resources_state == "ok" and not isinstance(resources_doc, dict):
         resources_state = "unreadable"
     if issues_state == "ok" and not isinstance(issues_doc, dict):
@@ -500,6 +553,9 @@ def derive(run_dir, overlay=None, config=None, replay=False):
         # fleet-ops `observe --no-issues` writes an empty object: the backlog was not collected.
         issues_state = "empty"
     coverage = {"sessions": sessions_state, "issues": issues_state, "resources": resources_state}
+    cycle_state, cycle_view = read_cycle_gates(run_dir)
+    if cycle_state != "missing":
+        coverage["cycle"] = cycle_state
 
     hosts = {}
 
@@ -549,7 +605,8 @@ def derive(run_dir, overlay=None, config=None, replay=False):
             if not isinstance(probe, dict):
                 continue
             facts = host_facts(key)
-            facts["disk_free_gib"] = number((probe.get("disk") or {}).get("free_gib"))
+            disk = probe.get("disk")
+            facts["disk_free_gib"] = number(disk.get("free_gib")) if isinstance(disk, dict) else None
             facts["cpus"] = number(probe.get("cpus"))
             load = probe.get("loadavg")
             facts["load_1m"] = number(load[0]) if isinstance(load, list) and load else None
@@ -568,6 +625,10 @@ def derive(run_dir, overlay=None, config=None, replay=False):
                 derive_discovery and str(mech).lower() not in held, notes,
             )
             facts.update(repo=repo, open_prs=open_prs, open_issues=open_issues)
+            paused = discovery_pause(cycle_state, cycle_view, mech)
+            for row in derived:
+                if paused and row["kind"] == "add_records" and row.get("readiness") in (None, "ready"):
+                    row.update(readiness="blocked", blocked_by=paused)
             items.extend(normalize_item(row, "derived", profiles, kind_workload) for row in derived)
     if isinstance(sessions_doc, dict):
         for row in sessions_doc.get("sessions") or []:
@@ -606,6 +667,33 @@ def derive(run_dir, overlay=None, config=None, replay=False):
             mech_facts(item["mech"])
     for item in items:
         item["mech"] = canonical(names, item["mech"])
+    if cycle_state != "missing":
+        allowed = []
+        for item in items:
+            if item["kind"] != "add_records" or item["readiness"] != "ready":
+                continue
+            paused = discovery_pause(cycle_state, cycle_view, item["mech"])
+            if paused:
+                # Only the overlay can make such an item ready: the owner's word stands, and is said aloud.
+                notes.append(
+                    "%s: \"%s\" is ready in this plan although %s: the overlay released or added it, so check it against the fleet-ops plan before starting it"
+                    % (item["mech"], item["title"], paused)
+                )
+            elif cycle_gate(cycle_view, item["mech"]) is not None and item["mech"] not in allowed:
+                allowed.append(item["mech"])
+        if allowed:
+            read_at = cycle_view.get("read_at")
+            notes.append(
+                "discovery for %s is allowed by the goal-cycle gate saved with the run, read at %s: that is a reading of its own time, and fleet-ops refreshes the gate before it dispatches discovery"
+                % (listed(allowed), read_at if isinstance(read_at, str) and read_at else "a time the file does not state")
+            )
+        if cycle_state == "ok":
+            stuck = [name for name in sorted(mechs, key=str.lower) if (cycle_gate(cycle_view, name) or {}).get("blocked")]
+            if stuck:
+                notes.append(
+                    "the goal-cycle gate saved with the run blocks new writer work for %s; this plan applies that gate to discovery only, so check %s other items against the fleet-ops plan"
+                    % (listed(stuck), "its" if len(stuck) == 1 else "their")
+                )
     observed = sessions_doc.get("generated_at") if isinstance(sessions_doc, dict) else None
     return {
         "schema_version": SCHEMA_VERSION,
@@ -690,8 +778,11 @@ def validate_config(config):
             raise InputError("config mech_profiles.%s must be an object" % name)
         if profile.get("workload") is not None and profile["workload"] not in WORKLOADS:
             raise InputError("config mech_profiles.%s.workload must be one of %s" % (name, ", ".join(WORKLOADS)))
-        if profile.get("host") is not None and profile["host"] not in hosts:
-            raise InputError("config mech_profiles.%s.host '%s' is not a configured host" % (name, profile["host"]))
+        pin = profile.get("host")
+        if pin is not None and not isinstance(pin, str):
+            raise InputError("config mech_profiles.%s.host must be the name of a configured host" % name)
+        if pin is not None and pin not in hosts:
+            raise InputError("config mech_profiles.%s.host '%s' is not a configured host" % (name, pin))
         if profile.get("max_active") is not None and number(profile["max_active"]) is None:
             raise InputError("config mech_profiles.%s.max_active must be a number" % name)
     check_kind_workload(config.get("kind_workload") or {})
@@ -735,8 +826,9 @@ class Router:
         self.steward_items = {key: 0 for key in self.hosts_config}
         self.steward_reserved = {key: None for key in self.hosts_config}
         self.idle = {}
+        # A Mech entry may be null in an items file: nothing is known about it.
         for mech, facts in (inventory.get("mechs") or {}).items():
-            for host, counts in (facts.get("sessions") or {}).items():
+            for host, counts in ((facts or {}).get("sessions") or {}).items():
                 if counts.get("idle"):
                     self.idle[(host, mech.lower())] = counts["idle"]
         # A stream is occupied by work in progress (with or without a known
@@ -753,7 +845,9 @@ class Router:
                 self.active[key] = self.active.get(key, 0) + 1
         for mech, facts in (inventory.get("mechs") or {}).items():
             unread = sum(
-                number(counts.get(state)) or 0 for counts in (facts.get("sessions") or {}).values() for state in UNREAD_STATES
+                number(counts.get(state)) or 0
+                for counts in ((facts or {}).get("sessions") or {}).values()
+                for state in UNREAD_STATES
             )
             if unread:
                 key = mech.lower()
@@ -863,6 +957,11 @@ class Router:
         mech_key = item["mech"].lower()
         if stream:
             if self.idle.get((host, mech_key), 0) > 0:
+                # Reusing an idle session adds none, but a ceiling that cannot be checked still closes
+                # the host: a count that is unknown also means sessions there may be missing from the plan.
+                closed = self.room(host, 0)
+                if closed:
+                    return closed, ""
                 self.idle[(host, mech_key)] -= 1
                 self.starts[host] += 1
                 return None, "; reuses the Mech's idle session there"
@@ -980,10 +1079,12 @@ def rank(inventory, config):
         "sessions": "session states and host session counts are unknown",
         "issues": "pull request and issue backlogs are unknown",
         "resources": "host disk and load are unknown",
+        "cycle": "the goal-cycle gate is unknown, so derived discovery is blocked for every Mech",
     }
-    for name in ("sessions", "issues", "resources"):
+    for name in ("sessions", "issues", "resources", "cycle"):
         if coverage.get(name) not in (None, "ok"):
-            warnings.append("%s.json was %s in the run: %s" % (name, coverage[name], explain[name]))
+            file_name = CYCLE_FILE if name == "cycle" else name + ".json"
+            warnings.append("%s was %s in the run: %s" % (file_name, coverage[name], explain[name]))
     warnings.extend(inventory.get("notes") or [])
     for index, item in enumerate(items, 1):
         item["id"] = "W%03d" % index
