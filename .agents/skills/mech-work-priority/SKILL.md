@@ -23,7 +23,11 @@ Use it after an observation, not instead of one. The inputs are:
 1. **Observe.** Run `fleet-ops` `observe` (see that skill) and note the run
    directory. A plan built from an old run routes work to hosts as they were;
    check the `Observed` line and re-observe if it is more than an hour or two
-   old, or after anything large changed (a host restarted, disk freed).
+   old, or after anything large changed (a host restarted, disk freed). A host
+   whose session snapshot the run marks stale counts as not read, so nothing
+   new is routed to it. `--replay` accepts the stale snapshot and ranks the run
+   as it was; the plan then says so at the top. Use it to study an old run or
+   the synthetic example, never to decide what to start now.
 2. **Write the overlay.** Add what only you know: owner decisions that are
    pending, campaigns that are planned but not started, commits that exist on
    one machine only, holds, and corrections to the derived items. Give every
@@ -60,8 +64,11 @@ python3 .agents/skills/fleet-ops/scripts/fleet_ops.py --config examples/fleet-op
   --issues-json examples/fleet-ops-issues.json --out .local/fleet-ops/runs/example
 python3 .agents/skills/mech-work-priority/scripts/mech_work_priority.py rank \
   --config examples/mech-work-priority.json --run .local/fleet-ops/runs/example \
-  --overlay examples/mech-work-priority-overlay.json
+  --overlay examples/mech-work-priority-overlay.json --replay
 ```
+
+The example run is built from a saved snapshot, which fleet-ops marks stale;
+`--replay` is what lets it be ranked.
 
 ## How the order is decided
 
@@ -79,7 +86,7 @@ Items sort by, in turn:
    | 2 | `protect_work` | P1 | commits or data that exist in one place only |
    | 3 | `stalled_goal` | P2 | a paused, stalled or usage-limited goal |
    | 4 | `in_flight` | P2 | work a session is doing now |
-   | 5 | `resolve_findings` | P2 | review findings on an open change |
+   | 5 | `resolve_findings` | P2 | pull requests with changes requested |
    | 6 | `merge_ready` | P2 | green pull requests awaiting review |
    | 7 | `repair_prs` | P2 | failing checks and conflicts |
    | 8 | `campaign` | P2 | a planned multi-session goal, not started |
@@ -121,12 +128,29 @@ below `max_load_per_cpu`, and a free session slot. If the first choice fails
 and another host passes, the item spills over and the plan says why. If none
 passes, the item **waits** on its first choice with the reason.
 
+A host's session count is a reading only when the run's inventory of that host
+is complete. A partial inventory or a stale snapshot leaves the count unknown,
+and a host with a session ceiling and an unknown count takes nothing.
+
+One exception: `protect_work` routed to its `state_host` is not held back by
+that host's disk floor or load limit, only by reachability and the session
+ceiling. Publishing commits that exist in one place is how a full disk stops
+being dangerous, so the gate that protects the host must not block it. The
+plan says when it applied the exception.
+
 Two kinds of ready work use sessions differently:
 
 - **Work streams** (`campaign`, `add_records`, `other`) need a session of
   their own on the Mech's branch. A Mech runs `max_active_per_mech` streams at
   a time (default 1); the rest appear under "Next for a Mech that is already
   busy". A stream reuses the Mech's idle session on that host when there is one.
+  What counts against the limit: work in progress (with or without a known
+  host), a session waiting for a person, and any session of the Mech that
+  could not be read (an unknown screen, or a cached row from an unreachable
+  host). An unread session may be working, so it is counted as busy and the
+  plan says how many were counted that way. If you know that session is gone,
+  raise `max_active` for that Mech in the config so a stream can start anyway,
+  and say why in your proposal.
 - **Steward work** (everything else: review, repair, triage, publishing
   at-risk commits, cleanup) joins the host's **steward queue**. One steward
   session per host (`steward_sessions`, default 1; 0 when an existing
@@ -154,11 +178,22 @@ what is blocked, held or unroutable; warnings. Before presenting it, check:
   hold, a failing dependency, a missing credential).
 - **Authority is not capacity.** Routing review to a host says it has room,
   not that it may merge. Say in the proposal who merges.
-- **Cached session rows from an unreachable host are skipped** and counted
-  under Warnings; a Mech whose only row is cached shows as having no session,
-  which may be wrong. Check the host.
+- **Cached session rows from an unreachable host are kept against their
+  Mech** as sessions that could not be read. They produce no work item, they
+  count as busy, and Warnings names the Mech. Check the host before moving
+  that Mech's work elsewhere.
+- **Three kinds of waiting reach the owner**, each with its own wording: a
+  prompt that takes a keystroke, a question the agent asked in plain text, and
+  text sitting unsent in a composer. The last may be the interface's own
+  suggestion and not something a person typed; read the screen before calling
+  it a draft.
+- **Changes requested is not ready.** A green pull request with changes
+  requested is counted under `resolve_findings`, not `merge_ready`, the same
+  way fleet-ops leaves it out of its ready set.
 - **Overlay rules that matched nothing** are listed under Warnings: usually
-  the backlog moved and the rule is out of date. Remove or fix them.
+  the backlog moved and the rule is out of date. Remove or fix them. A rule
+  with a misspelled key is an input error, because a missing `title_contains`
+  would otherwise make the rule match everything.
 - **A session working on a held Mech**, or one Mech with work streams on two
   hosts, is flagged under Warnings. Report it; do not resolve it yourself.
 
@@ -174,7 +209,8 @@ item's workload in the overlay. Then rank again.
 - It does not decide for the owner. `needs_owner` items are listed for the
   owner with their evidence; put your recommendation in the proposal.
 - It does not observe. Without a current fleet-ops run it has nothing true to
-  rank; with `--items` it ranks a saved list as it was.
+  rank; with `--items` it ranks a saved list as it was, under the config you
+  give it now.
 - It keeps real plans out of Git: configs with real hosts, overlays and the
   `priority/` output belong in ignored local storage. The files under
   `examples/` are synthetic.
