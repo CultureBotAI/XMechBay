@@ -546,6 +546,30 @@ class DeriveTests(unittest.TestCase):
         scoped = MWP.derive(self.cycle_run(gates, names, gated_only=["openmech", "pausedmech", "stuckmech"]), None, config())
         self.assertEqual(one(scoped, "NewMech", "add_records")["readiness"], "ready")
 
+    def test_a_mech_that_fleet_ops_holds_gets_no_derived_discovery(self):
+        # fleet-ops switches the gate off for a Mech its own config holds, and says so in the routing text.
+        gates = {
+            "HeldMech": {"gated": False, "blocked": False, "discovery": False, "routing": "held (config)"},
+            "FreeMech": {"gated": False, "blocked": False, "discovery": False, "routing": "excluded (config)"},
+        }
+        run = self.cycle_run(gates, ("HeldMech", "FreeMech"))
+        inv = MWP.derive(run, None, config())
+        held = one(inv, "HeldMech", "add_records")
+        self.assertEqual(held["readiness"], "blocked")
+        self.assertIn("fleet-ops holds", held["blocked_by"])
+        self.assertTrue(any("HeldMech" in note and "held_mechs" in note for note in inv["notes"]))
+        self.assertEqual(one(inv, "FreeMech", "add_records")["readiness"], "ready")
+        self.assertFalse(any("FreeMech" in note for note in inv["notes"]))
+        actions = {row["mech"]: row["route"]["action"] for row in MWP.rank(inv, config())["items"]}
+        self.assertEqual(actions, {"HeldMech": "blocked", "FreeMech": "start"})
+        # Held in both lists: this skill's own hold applies and there is nothing to add.
+        both = MWP.derive(run, None, config(held_mechs=["heldmech"]))
+        self.assertEqual(kinds(both, "HeldMech"), [])
+        self.assertFalse(any("HeldMech" in note for note in both["notes"]))
+        # The overlay cannot quietly add discovery for it either.
+        added = MWP.derive(run, {"items": [item("HeldMech", "Search for new example records", "add_records")]}, config())
+        self.assertTrue(any("HeldMech" in note and "fleet-ops holds" in note and "overlay" in note for note in added["notes"]))
+
     def test_a_run_without_a_goal_cycle_gate_is_ranked_as_before_and_a_broken_one_blocks_discovery(self):
         names = ("OpenMech",)
         plain = MWP.derive(self.cycle_run(None, names), None, config())
@@ -1451,6 +1475,19 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(one(inv, "SampleMech", "in_flight")["running_on"], "laptop-a")
         self.assertIn("1 green", one(inv, "SampleMech", "merge_ready")["title"])
         self.assertIn("3 of 30", one(inv, "SampleMech", "merge_ready")["evidence"])
+
+    def test_the_gate_fleet_ops_writes_for_a_mech_it_holds_is_the_one_this_skill_reads_as_a_hold(self):
+        ops = sys.modules["fleet_ops"]
+        ops_config = ops.load_config(self.tmp / "fleet-ops.json")
+        ops_config["held_mechs"] = ["OtherMech"]
+        view = ops.build_cycle_view({"valid": False, "error": {"code": "example"}}, ops_config, ["OtherMech", "SampleMech"], {})
+        self.assertIs(view["mechs"]["OtherMech"]["gated"], False)
+        self.assertEqual(view["mechs"]["OtherMech"]["routing"], MWP.FLEET_OPS_HELD)
+        (self.run_dir / "cycle_status.json").write_text(json.dumps(view))
+        inv = MWP.derive(self.run_dir, None, {}, replay=True)
+        self.assertEqual(inv["coverage"]["cycle"], "ok")
+        self.assertIn("fleet-ops holds", one(inv, "OtherMech", "add_records")["blocked_by"])
+        self.assertTrue(any("OtherMech" in note and "held_mechs" in note for note in inv["notes"]))
 
     def test_shipped_config_and_overlay_rank_without_input_errors(self):
         out = self.tmp / "priority"

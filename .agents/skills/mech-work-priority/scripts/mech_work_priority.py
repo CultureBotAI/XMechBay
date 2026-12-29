@@ -385,6 +385,9 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
 
 
 CYCLE_FILE = "cycle_status.json"
+# What fleet-ops writes as the routing of a Mech its own config holds. It switches the gate off
+# for that Mech (`gated: false`) because the hold already stops the Mech's work there.
+FLEET_OPS_HELD = "held (config)"
 
 
 def read_cycle_gates(run_dir):
@@ -412,12 +415,23 @@ def cycle_gate(view, mech):
     return {"blocked": True, "discovery": False, "routing": "no gate for this Mech in the run's goal-cycle export"}
 
 
+def held_by_fleet_ops(view, mech):
+    """True when the run's gate is off for this Mech because fleet-ops' own config holds it."""
+    key = str(mech).casefold()
+    for name, gate in view["mechs"].items():
+        if isinstance(name, str) and name.casefold() == key and isinstance(gate, dict):
+            return not gate.get("gated") and gate.get("routing") == FLEET_OPS_HELD
+    return False
+
+
 def discovery_pause(state, view, mech):
     """Why the run's goal-cycle gate keeps this Mech from discovery, or None when it does not."""
     if state == "missing":
         return None
     if state != "ok":
         return "the goal-cycle gate saved with the run (%s) could not be read" % CYCLE_FILE
+    if held_by_fleet_ops(view, mech):
+        return "fleet-ops holds this Mech in its own config, as the goal-cycle gate saved with the run records"
     gate = cycle_gate(view, mech)
     if gate is None or gate.get("discovery") is True:
         return None
@@ -688,6 +702,12 @@ def derive(run_dir, overlay=None, config=None, replay=False):
                 % (listed(allowed), read_at if isinstance(read_at, str) and read_at else "a time the file does not state")
             )
         if cycle_state == "ok":
+            only_there = [name for name in sorted(mechs, key=str.lower) if name.lower() not in held and held_by_fleet_ops(cycle_view, name)]
+            if only_there:
+                notes.append(
+                    "%s: held in fleet-ops' config but not in this config's held_mechs. Derived discovery is blocked here and %s other items are not held: add %s to held_mechs"
+                    % (listed(only_there), "its" if len(only_there) == 1 else "their", "it" if len(only_there) == 1 else "them")
+                )
             stuck = [name for name in sorted(mechs, key=str.lower) if (cycle_gate(cycle_view, name) or {}).get("blocked")]
             if stuck:
                 notes.append(
