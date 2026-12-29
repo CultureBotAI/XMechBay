@@ -83,8 +83,11 @@ explicitly prepared provenance file has this exact shape:
 
 All fields are required, with empty strings allowed for unknown dataset/version
 or summary. `provider` is nonempty and at most 80 characters; dataset/version
-are at most 200 each, and summary at most 1000. Non-null source timestamps must
-be UTC `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`. The request method is `GET`, `POST` or
+are at most 200 each, and summary at most 1000. Acquisition time and non-null
+source timestamps use UTC `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`. The optional fraction
+has one to six digits. Validation preserves the original precision and bytes.
+Check legacy catalogs for other timestamp formats before upgrading readers.
+The request method is `GET`, `POST` or
 `LOCAL`. The optional body digest is 64 lowercase SHA-256 hex characters; it
 records the digest of a caller-selected public request body, never the body
 itself. `LOCAL` requires empty parameters and a null body digest.
@@ -149,8 +152,9 @@ Run byte/time limits and minimum free space further bound transfers. Full
 catalog replication therefore has a finite capacity: a larger catalog requires
 a separately reviewed protocol extension, not a silent partial view. These
 limits do not automatically shrink or delete existing data. Local imports do
-not impose the transport object limit; an oversized local acquisition remains
-private and retained but cannot synchronize until handled by an explicit policy.
+not impose the transport object limit. A hub can share metadata for an oversized
+PDF and verify its local copy on replay. The size limit still prevents transfer
+of the PDF itself.
 
 ## Private configuration
 

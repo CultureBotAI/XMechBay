@@ -280,11 +280,11 @@ class Peer:
 
 def ensure_local(store, peer, record, available, maxbytes):
     sha, size = record["object_sha256"], record["size_bytes"]
-    if size > maxbytes:
-        raise ValueError("Object exceeds configured size limit")
     if not present(store, sha):
         if sha not in available:
             return False
+        if size > maxbytes:
+            raise ValueError("Object exceeds configured size limit")
         path = peer.read_object(sha, size)
         if path.stat().st_size != size or not present(store, sha):
             raise ValueError("Downloaded object failed persistence verification")

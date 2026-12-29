@@ -214,6 +214,30 @@ class LiteratureSyncTests(unittest.TestCase):
         self.assertEqual(self.worker.object_path(abstract["object_sha256"]).read_bytes(), b"Synthetic abstract.\n")
         self.assert_missing(self.worker, hub_pdf)
 
+    def test_oversized_hub_pdf_allows_metadata_replay_without_transfer(self):
+        record = self.add(self.hub, "pdf", b"Large local PDF")
+        peer = LocalPeer(self.hub, self.worker)
+        for _ in range(2):
+            result = sync_module.sync_pair(self.hub, peer, "hub", maxbytes=4)
+            self.assertEqual(result["status"], "ok")
+        self.assertEqual(peer.events, [("write-records", False)])
+        self.assertEqual(self.worker.records(), self.hub.records())
+        self.assert_missing(self.worker, record)
+        self.assertEqual(self.hub.object_path(record["object_sha256"]).read_bytes(), b"Large local PDF")
+
+    def test_oversized_remote_payload_refused_only_when_transfer_needed(self):
+        record = self.add(self.worker, "pdf", b"Remote PDF")
+        peer = LocalPeer(self.hub, self.worker)
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            sync_module.sync_pair(self.hub, peer, "hub", maxbytes=4)
+        self.assertEqual(peer.events, [])
+        self.assert_missing(self.hub, record)
+        self.assertEqual(self.hub.records(), {})
+        self.worker.object_path(record["object_sha256"]).unlink()
+        result = sync_module.sync_pair(self.hub, peer, "hub", maxbytes=4)
+        self.assertEqual(result["catalog_received"], 0)
+        self.assertEqual(self.hub.records(), {})
+
     def test_incomplete_worker_catalog_does_not_become_central_acquisition(self):
         source = Store(self.base / "third-source")
         record = self.add(source, "pdf", b"Only catalog is replicated")

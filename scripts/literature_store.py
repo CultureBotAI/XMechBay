@@ -118,16 +118,17 @@ def _public_text(value: Any, name: str, limit: int, empty: bool = True) -> str:
     return value
 
 
-def _optional_utc(value: Any, name: str) -> None:
-    if value is None:
-        return
+def _validate_utc(value: Any, name: str) -> None:
     value = _text(value, name, 40, empty=False)
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", value):
-        raise StoreError("invalid UTC retrieval/source timestamp")
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,6})?Z", value, re.ASCII)
+    if not match:
+        raise StoreError("invalid UTC timestamp for " + name)
     try:
-        datetime.fromisoformat(value[:-1] + "+00:00")
+        # The grammar validates the fraction and UTC marker. Only parse the
+        # whole seconds, which behave identically on Python 3.9 and 3.11.
+        datetime.fromisoformat(match.group(1))
     except ValueError:
-        raise StoreError("invalid UTC retrieval/source timestamp") from None
+        raise StoreError("invalid UTC timestamp for " + name) from None
 
 
 def validate_provenance(provenance: Any) -> None:
@@ -137,7 +138,8 @@ def validate_provenance(provenance: Any) -> None:
     for field in ("dataset", "dataset_version"):
         _public_text(provenance[field], field, 200)
     for field in ("retrieved_at", "source_modified_at"):
-        _optional_utc(provenance[field], field)
+        if provenance[field] is not None:
+            _validate_utc(provenance[field], field)
     request = provenance["request"]
     if not isinstance(request, dict) or set(request) != _REQUEST_FIELDS:
         raise StoreError("unexpected public request descriptor fields")
@@ -203,13 +205,7 @@ def validate_record(record: Dict[str, Any]) -> None:
         for field, limit in (("source_url", 8192), ("title", 16384), ("license", 4096)):
             _public_text(record[field], field, limit)
         validate_provenance(record["provenance"])
-    timestamp = _text(record["acquired_at"], "acquired_at", 40, empty=False)
-    try:
-        if not timestamp.endswith("Z"):
-            raise ValueError("not UTC")
-        datetime.fromisoformat(timestamp[:-1] + "+00:00")
-    except ValueError as exc:
-        raise StoreError("acquired_at must be an ISO 8601 UTC timestamp ending Z") from exc
+    _validate_utc(record["acquired_at"], "acquired_at")
     if len(canonical_bytes(record)) > MAX_RECORD_BYTES:
         raise StoreError("record exceeds size bound")
 

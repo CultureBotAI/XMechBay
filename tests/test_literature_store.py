@@ -44,6 +44,14 @@ class LiteratureStoreTests(unittest.TestCase):
         args.update(overrides)
         return self.store.import_file(**args)
 
+    def test_acquisition_requires_portable_extended_utc(self):
+        for value in ("20260102T030405Z", "2026-01-02 03:04:05Z", "2026-02-30T00:00:00Z",
+                      "2026-01-02T03:04:05.1234567Z", "2026-01-02T03:04:05+00:00"):
+            with self.subTest(value=value), self.assertRaises(StoreError):
+                self.add(acquired_at=value)
+        self.store.init()
+        self.assertEqual(self.store.records(), {})
+
     def test_one_import_canary_persists_and_resolves_exact_bytes(self):
         record = self.add(identifiers=["PMID:000123"])
         expected = self.source.read_bytes()
@@ -464,6 +472,20 @@ class ArtifactStoreTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaises(StoreError):
                 self.add(provenance=bad)
             self.assertFalse(self.store.root.exists())
+
+    def test_fractional_utc_preserves_original_bytes_at_every_precision(self):
+        for width in range(1, 7):
+            with self.subTest(width=width):
+                stamp = "2026-01-02T03:04:05." + "123450"[:width] + "Z"
+                provenance = self.provenance()
+                provenance.update(retrieved_at=stamp, source_modified_at=stamp)
+                record = self.add(acquired_at=stamp, provenance=provenance)
+                self.assertEqual(record["acquired_at"], stamp)
+                self.assertEqual(record["provenance"], provenance)
+                raw = store_module.canonical_bytes(record)
+                digest = hashlib.sha256(raw).hexdigest()
+                self.assertEqual((self.store.root / "records" / (digest + ".json")).read_bytes(), raw)
+                self.assertEqual(self.store.records()[digest], record)
 
     def test_retrieval_timestamp_and_request_descriptor_remain_explicit(self):
         provenance = self.provenance()
