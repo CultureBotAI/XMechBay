@@ -63,7 +63,9 @@ order written, so list the first choice for a workload first.
 
 A limit that is set but cannot be checked closes the gate: a host with a disk
 floor and an unknown disk reading takes nothing. A limit that is not set is not
-checked. Set the limits you mean to enforce.
+checked. Set the limits you mean to enforce. A limit written as `null` is not
+set: `max_active`, `max_active_per_mech` and `steward_sessions` then take their
+defaults.
 
 A Mech profile's workload applies to the Mech's own work (`in_flight`,
 `campaign`, `add_records`, `protect_work`, `stalled_goal`, `other`). Review,
@@ -102,6 +104,9 @@ Written per planning round. A synthetic example is in
   `weight`. `reason` is for the reader.
 - `drop` removes derived items that match `mech` and `kind` (and
   `title_contains`).
+- A rule may hold only `mech`, `kind`, `title_contains` and `reason` (and `set`
+  in `adjust`). Any other key is an input error: a misspelled `title_contains`
+  would silently widen the rule to every item of that kind.
 - Rules run in the order drop, adjust, add. A rule that matches nothing is
   listed under the plan's Warnings: the backlog has usually moved and the rule
   is stale.
@@ -128,23 +133,33 @@ a screen read with its time. "Not re-checked today" is useful evidence too.
 
 ## Derived items
 
-From the run's sessions (rows with role `mech` only; cached rows from an
-unreachable host are skipped and counted under Warnings):
+From the run's sessions (rows with role `mech` only). The states follow
+fleet-ops' own signals (`status`, `human_block_kind`, `flags`, `agent_message`,
+`is_pasted_prompt`), so the two reports agree on what waits for a person:
 
 | Session state | Item |
 |---|---|
-| an approval, question, sign-in, trust or update prompt | `answer_prompt`, `needs_owner` |
+| an approval, question, sign-in, trust or update prompt | `answer_prompt`, `needs_owner`: "Answer the … prompt" |
+| a question the agent asked in plain text | `answer_prompt`, `needs_owner`: "Reply to the agent's question" |
+| unsent text in the composer | `answer_prompt`, `needs_owner`: "Send or clear the unsent text" |
 | goal paused, stalled or at a usage limit | `stalled_goal`, `needs_owner` |
 | working | `in_flight`, `in_progress`, `running_on` that host |
-| idle or unknown | no item; counted for the Mech, and an idle session can take a new stream |
+| idle | no item; counted for the Mech, and it can take a new stream |
+| unknown (the screen could not be read) | no item; counted as busy for the Mech |
+| cached (a row kept from an unreachable host) | no item; counted as busy for the Mech, named under Warnings |
+
+A host row gives a session count only when its `inventory_state` is
+`complete`. A partial inventory, or a snapshot the run marks stale, leaves the
+count and reachability unknown unless the plan is made with `--replay`.
 
 From the run's backlog, per Mech:
 
 | Backlog | Item |
 |---|---|
-| green, mergeable, non-draft pull requests | `merge_ready`, weight = count |
+| green, mergeable, non-draft pull requests without changes requested | `merge_ready`, weight = count |
+| pull requests with changes requested | `resolve_findings`, weight = count |
 | failing checks or conflicts | `repair_prs`, weight = count |
-| green drafts | `classify_drafts`, weight = count |
+| green drafts without changes requested | `classify_drafts`, weight = count |
 | open issues | `issue_triage` (P2 at or above `issue_triage_p2`), weight = count |
 | always, unless the Mech is held or `derive_discovery` is false | `add_records`; blocked when the pull-request queue is at or above `pr_backlog_blocks_discovery`, or unknown |
 
@@ -168,9 +183,13 @@ as an empty backlog.
 ## Commands and outputs
 
 ```text
-mech_work_priority.py rank   --config CONFIG (--run RUN | --items FILE) [--overlay OVERLAY] [--out DIR]
-mech_work_priority.py derive --run RUN [--config CONFIG] [--overlay OVERLAY] --out FILE
+mech_work_priority.py rank   --config CONFIG (--run RUN [--replay] | --items FILE) [--overlay OVERLAY] [--out DIR]
+mech_work_priority.py derive --run RUN [--replay] [--config CONFIG] [--overlay OVERLAY] --out FILE
 ```
+
+`--replay` accepts a session snapshot the run marks stale and ranks the run as
+it was. The plan carries a "Replay" line and `priority.json` has
+`"replay": true`. It applies while deriving, so it is an error with `--items`.
 
 `rank` writes three private files (directory 0700, files 0600) to `--out`, by
 default `<run>/priority/`:
@@ -179,7 +198,11 @@ default `<run>/priority/`:
 - `priority.json`: the same plan as data (`items` with `id`, `route.action`,
   `route.host`, `route.why`; `hosts`; `mechs`; `coverage`; `warnings`).
 - `items.json`: the inventory before routing, which `rank --items` accepts.
-  Use it to re-rank the same observation under a different config.
+  Use it to re-rank the same observation under a different config. Each item
+  records whether its workload was written on the item or filled from a
+  default (`workload_from`); a defaulted workload is resolved again under the
+  config in use, so a changed Mech profile or `kind_workload` takes effect,
+  while a workload written on the item is kept.
 
 `derive` writes the inventory alone. Exit 0 on success; exit 2 with a message
 naming the field when an input is wrong, with nothing written.

@@ -70,9 +70,10 @@ python3 .agents/skills/fleet-ops/scripts/fleet_ops.py --config examples/fleet-op
   --issues-json examples/fleet-ops-issues.json --out .local/fleet-ops/runs/example
 
 # Rank the work in that example run and route it to the two example hosts.
+# --replay accepts the saved (stale) snapshot the example run was built from.
 python3 .agents/skills/mech-work-priority/scripts/mech_work_priority.py rank \
   --config examples/mech-work-priority.json --run .local/fleet-ops/runs/example \
-  --overlay examples/mech-work-priority-overlay.json
+  --overlay examples/mech-work-priority-overlay.json --replay
 
 bash scripts/fleet-dashboard.sh --snapshot examples/fleet-snapshot.json \
   --export-html /tmp/xmechbay-example-dashboard.html

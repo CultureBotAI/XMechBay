@@ -67,6 +67,10 @@ STREAM_KINDS = frozenset(("campaign", "add_records", "other"))
 PROFILE_WORKLOAD_KINDS = frozenset(("in_flight", "campaign", "add_records", "protect_work", "stalled_goal", "other"))
 
 PROMPT_WORDS = ("APPROVAL", "QUESTION", "SIGN-IN", "TRUST-PROMPT", "UPDATE-PROMPT")
+# Session states in which a person is being waited for, and states that could not be read.
+WAITING_STATES = ("prompt", "message", "draft")
+UNREAD_STATES = ("unknown", "cached")
+SESSION_STATES = ("working",) + WAITING_STATES + ("stalled", "idle") + UNREAD_STATES
 DEFAULT_THRESHOLDS = {
     # An issue queue this long is a P2 triage item; shorter queues are P3.
     "issue_triage_p2": 100,
@@ -77,6 +81,9 @@ ITEM_FIELDS = (
     "mech", "title", "kind", "consequence", "readiness", "workload",
     "state_host", "running_on", "host", "blocked_by", "evidence", "weight",
 )
+# Written by this script into items.json and accepted back from it.
+INTERNAL_FIELDS = frozenset(("source", "id", "route", "reason", "workload_from"))
+RULE_KEYS = ("mech", "kind", "title_contains", "reason")
 ADJUSTABLE = ("title", "consequence", "readiness", "workload", "state_host", "host", "blocked_by", "evidence", "weight")
 ACTIONS = ("owner", "start", "steward", "wait", "running", "next", "blocked", "held", "unroutable")
 CONFIG_KEYS = (
@@ -136,15 +143,24 @@ def listed(words):
 
 
 def classify_session(row):
-    """Read one session row's state: prompt, stalled, working, idle or unknown.
+    """Read one session row's state: prompt, message, draft, stalled, working, idle or unknown.
 
-    A visible prompt wins over everything else on the screen, because input sent
-    to a prompting session answers the prompt; a paused or usage-limited goal is
-    not working even if the screen still shows a timer.
+    The first three mean a person is being waited for, and use the same signals
+    as fleet-ops: a keystroke prompt, a question the agent asked in text, and
+    unsent text in the composer. They win over everything else on the screen,
+    because input sent to such a session answers the prompt or joins the draft.
+    A paused or usage-limited goal is not working even if a timer still shows.
     """
     status = str(row.get("status") or "")
-    if row.get("human_block_kind") or any(word in status.upper() for word in PROMPT_WORDS):
+    kind = row.get("human_block_kind")
+    flags = row.get("flags")
+    flags = {flag for flag in flags if isinstance(flag, str)} if isinstance(flags, (list, tuple)) else set()
+    if status.startswith(PROMPT_WORDS) or kind in ("keystroke", "prompt") or "subagent-approval" in flags:
         return "prompt"
+    if kind == "agent_message" or "agent-message" in flags or str(row.get("agent_message") or "").strip():
+        return "message"
+    if kind in ("draft", "pasted_prompt") or row.get("is_pasted_prompt") or flags & {"draft", "pasted-prompt"}:
+        return "draft"
     lower = status.lower()
     if "stalled" in lower or "paused" in lower or "usage limit" in lower:
         return "stalled"
@@ -173,7 +189,7 @@ def normalize_item(raw, source, profiles, kind_workload=None):
     """Validate one item and fill its defaults. Raises InputError naming the bad field."""
     if not isinstance(raw, dict):
         raise InputError("an item must be an object, got %r" % (raw,))
-    unknown = sorted(set(raw) - set(ITEM_FIELDS) - {"source", "id", "route", "reason"})
+    unknown = sorted(set(raw) - set(ITEM_FIELDS) - INTERNAL_FIELDS)
     if unknown:
         raise InputError("item has unknown field(s) %s; allowed: %s" % (", ".join(unknown), ", ".join(ITEM_FIELDS)))
     mech = str(raw.get("mech") or "").strip()
@@ -194,7 +210,10 @@ def normalize_item(raw, source, profiles, kind_workload=None):
     if readiness not in READINESS:
         raise InputError("item '%s' (%s): readiness %r is not one of %s" % (title, mech, readiness, ", ".join(READINESS)))
     workload = raw.get("workload")
-    if not workload:
+    # A workload filled from a default is resolved again when a saved items file
+    # is ranked under another config; one written on the item is kept.
+    defaulted = not workload or raw.get("workload_from") == "default"
+    if defaulted:
         # The Mech's own subject matter follows the Mech; housekeeping follows its kind.
         profile_workload = profile_for(profiles, mech).get("workload") if kind in PROFILE_WORKLOAD_KINDS else None
         workload = profile_workload or (kind_workload or {}).get(kind) or KIND_WORKLOAD[kind] or "unclassified"
@@ -213,6 +232,7 @@ def normalize_item(raw, source, profiles, kind_workload=None):
         "consequence": consequence,
         "readiness": readiness,
         "workload": workload,
+        "workload_from": "default" if defaulted else "item",
         "state_host": raw.get("state_host") or None,
         "running_on": raw.get("running_on") or None,
         "host": raw.get("host") or None,
@@ -258,8 +278,10 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
     def is_green(row):
         return row.get("checks") == "SUCCESS" and row.get("mergeable") == "MERGEABLE"
 
-    ready = [row for row in rows if is_green(row) and not row.get("draft")]
-    drafts = [row for row in rows if is_green(row) and row.get("draft")]
+    # A reviewer asked for changes: green checks do not make it ready, and it is not an idle draft.
+    changes = [row for row in rows if row.get("review") == "CHANGES_REQUESTED"]
+    ready = [row for row in rows if is_green(row) and not row.get("draft") and row not in changes]
+    drafts = [row for row in rows if is_green(row) and row.get("draft") and row not in changes]
     failing = [row for row in rows if row.get("checks") in ("FAILURE", "ERROR")]
     conflicting = [row for row in rows if row.get("mergeable") == "CONFLICTING" and row not in failing]
     if ready:
@@ -270,6 +292,16 @@ def backlog_items(mech, entry, thresholds, derive_discovery, notes):
                 "title": "Review %s for merge" % plural(len(ready), "green pull request"),
                 "evidence": "issues.json: %s%s" % (pr_numbers(ready), scope),
                 "weight": len(ready),
+            }
+        )
+    if changes:
+        items.append(
+            {
+                "mech": mech,
+                "kind": "resolve_findings",
+                "title": "Resolve review findings on %s (changes requested)" % plural(len(changes), "pull request"),
+                "evidence": "issues.json: %s%s" % (pr_numbers(changes), scope),
+                "weight": len(changes),
             }
         )
     if failing or conflicting:
@@ -333,6 +365,18 @@ def session_items(mech, host, state, row):
             "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": host,
             "title": "Answer the %s prompt in %s on %s" % (status, label, host), "evidence": evidence,
         }
+    if state == "message":
+        return {
+            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": host,
+            "title": "Reply to the agent's question in %s on %s" % (label, host),
+            "evidence": evidence + ", with a question from the agent waiting",
+        }
+    if state == "draft":
+        return {
+            "mech": mech, "kind": "answer_prompt", "readiness": "needs_owner", "running_on": host,
+            "title": "Send or clear the unsent text in the composer of %s on %s" % (label, host),
+            "evidence": evidence + ", with unsent composer text (it may be a suggestion, not a draft)",
+        }
     if state == "stalled":
         return {
             "mech": mech, "kind": "stalled_goal", "readiness": "needs_owner", "running_on": host,
@@ -364,6 +408,7 @@ def apply_overlay(items, overlay, profiles, kind_workload, names, notes):
     for rule in overlay.get("drop") or []:
         if not isinstance(rule, dict) or not rule.get("mech") or rule.get("kind") not in KINDS:
             raise InputError("overlay drop needs mech and a known kind: %r" % (rule,))
+        check_keys("overlay drop rule for %s" % rule["mech"], rule, RULE_KEYS)
         kept = [item for item in items if not matches(item, rule)]
         if len(kept) == len(items):
             notes.append("overlay drop for %s/%s matched nothing" % (rule["mech"], rule["kind"]))
@@ -372,6 +417,7 @@ def apply_overlay(items, overlay, profiles, kind_workload, names, notes):
         changes = rule.get("set") if isinstance(rule, dict) else None
         if not isinstance(rule, dict) or not rule.get("mech") or rule.get("kind") not in KINDS or not isinstance(changes, dict):
             raise InputError("overlay adjust needs mech, a known kind and a set object: %r" % (rule,))
+        check_keys("overlay adjust rule for %s" % rule["mech"], rule, RULE_KEYS + ("set",))
         bad = sorted(set(changes) - set(ADJUSTABLE))
         if bad:
             raise InputError("overlay adjust cannot set %s; allowed: %s" % (", ".join(bad), ", ".join(ADJUSTABLE)))
@@ -380,6 +426,8 @@ def apply_overlay(items, overlay, profiles, kind_workload, names, notes):
             if matches(item, rule):
                 merged = dict(item)
                 merged.update(changes)
+                if changes.get("workload"):
+                    merged["workload_from"] = "item"
                 items[index] = normalize_item(merged, item["source"], profiles, kind_workload)
                 hit = True
         if not hit:
@@ -390,8 +438,13 @@ def apply_overlay(items, overlay, profiles, kind_workload, names, notes):
         items.append(item)
 
 
-def derive(run_dir, overlay=None, config=None):
-    """Build the inventory: host facts, Mechs in scope and every candidate work item."""
+def derive(run_dir, overlay=None, config=None, replay=False):
+    """Build the inventory: host facts, Mechs in scope and every candidate work item.
+
+    `replay` accepts a stale session snapshot and ranks the run as it was
+    observed. It is for the examples and for re-reading an old run, never for a
+    plan that will be acted on.
+    """
     config = config or {}
     check_config_keys(config)
     run_dir = Path(run_dir)
@@ -423,9 +476,24 @@ def derive(run_dir, overlay=None, config=None):
     if isinstance(sessions_doc, dict):
         for row in sessions_doc.get("hosts") or []:
             if isinstance(row, dict) and row.get("key"):
-                facts = host_facts(row["key"])
+                key = str(row["key"])
+                facts = host_facts(key)
                 facts["reachable"] = row.get("reachable") if isinstance(row.get("reachable"), bool) else None
                 facts["sessions"] = number(row.get("session_count"))
+                state = row.get("inventory_state")
+                if facts["reachable"] and state != "complete":
+                    # A partial inventory makes the count a lower bound, which is not a count.
+                    facts["sessions"] = None
+                    notes.append(
+                        "%s: the session inventory is %s, so its session count is unknown and sessions there may be missing from this plan"
+                        % (key, state or "not stated")
+                    )
+                if row.get("snapshot_stale") is True:
+                    if replay:
+                        notes.append("%s: stale session snapshot accepted (--replay): the plan shows this host as it was, not as it is" % key)
+                    else:
+                        facts["reachable"], facts["sessions"] = None, None
+                        notes.append("%s: the session snapshot is stale, so the host counts as not read (--replay ranks an old run as it was)" % key)
     if isinstance(resources_doc, dict):
         for key, probe in resources_doc.items():
             if not isinstance(probe, dict):
@@ -451,24 +519,32 @@ def derive(run_dir, overlay=None, config=None):
             )
             facts.update(repo=repo, open_prs=open_prs, open_issues=open_issues)
             items.extend(normalize_item(row, "derived", profiles, kind_workload) for row in derived)
-    cached = 0
     if isinstance(sessions_doc, dict):
         for row in sessions_doc.get("sessions") or []:
             if not isinstance(row, dict) or row.get("role") != "mech" or not row.get("project_label"):
                 continue
-            if row.get("stale_cached"):
-                cached += 1
-                continue
             host = str(row.get("host_key") or "")
-            state = classify_session(row)
+            # A cached row comes from a host that was not reached: what it says is not current.
+            state = "cached" if row.get("stale_cached") else classify_session(row)
             facts = mech_facts(row["project_label"])
             counts = facts["sessions"].setdefault(host, {})
             counts[state] = counts.get(state, 0) + 1
             derived = session_items(canonical(names, row["project_label"]), host, state, row)
             if derived:
                 items.append(normalize_item(derived, "derived", profiles, kind_workload))
-    if cached:
-        notes.append("%s from unreachable hosts ignored: their state is not current" % plural(cached, "cached session row"))
+    for name in sorted(mechs, key=str.lower):
+        for host in sorted(mechs[name]["sessions"]):
+            counts = mechs[name]["sessions"][host]
+            if counts.get("cached"):
+                notes.append(
+                    "%s: %s on %s (the host was not reached); counted as busy until the host is read"
+                    % (name, plural(counts["cached"], "cached session row"), host)
+                )
+            if counts.get("unknown"):
+                notes.append(
+                    "%s: %s on %s in a state that could not be read; counted as busy until someone reads the screen"
+                    % (name, plural(counts["unknown"], "session"), host)
+                )
     for name in config.get("mechs") or []:
         mech_facts(name)
     if overlay is not None:
@@ -483,6 +559,7 @@ def derive(run_dir, overlay=None, config=None):
         "observed_at": observed,
         "sources": {"run": str(run_dir)},
         "coverage": coverage,
+        "replay": bool(replay),
         "hosts": {key: hosts[key] for key in sorted(hosts)},
         "mechs": {key: mechs[key] for key in sorted(mechs, key=str.lower)},
         "items": items,
@@ -548,7 +625,7 @@ def validate_config(config):
         if profile.get("max_active") is not None and number(profile["max_active"]) is None:
             raise InputError("config mech_profiles.%s.max_active must be a number" % name)
     check_kind_workload(config.get("kind_workload") or {})
-    if number(config.get("max_active_per_mech", 1)) is None:
+    if config.get("max_active_per_mech") is not None and number(config["max_active_per_mech"]) is None:
         raise InputError("config max_active_per_mech must be a number")
     if not isinstance(config.get("held_mechs") or [], list):
         raise InputError("config held_mechs must be a list")
@@ -581,7 +658,9 @@ class Router:
         self.hosts_config = config["hosts"]
         self.facts = inventory.get("hosts") or {}
         self.profiles = config.get("mech_profiles") or {}
-        self.default_active = config.get("max_active_per_mech", 1)
+        self.default_active = config.get("max_active_per_mech")
+        if self.default_active is None:
+            self.default_active = 1
         self.held = {str(name).lower() for name in config.get("held_mechs") or []}
         self.new_sessions = {key: 0 for key in self.hosts_config}
         self.starts = {key: 0 for key in self.hosts_config}
@@ -592,16 +671,26 @@ class Router:
             for host, counts in (facts.get("sessions") or {}).items():
                 if counts.get("idle"):
                     self.idle[(host, mech.lower())] = counts["idle"]
-        # A stream is occupied by anything tied to a running session: work in
-        # flight, and prompts or stalled goals that still hold their session.
-        self.active = {}
+        # A stream is occupied by work in progress (with or without a known
+        # host), by a prompt or stalled goal that still holds its session, and
+        # by any session that could not be read: unknown is not idle.
+        self.active, self.unread = {}, {}
         for item in inventory.get("items") or []:
-            if item.get("running_on") and item["readiness"] != "ready":
+            if item["readiness"] == "in_progress" or (item["readiness"] == "needs_owner" and item.get("running_on")):
                 key = item["mech"].lower()
                 self.active[key] = self.active.get(key, 0) + 1
+        for mech, facts in (inventory.get("mechs") or {}).items():
+            unread = sum(
+                number(counts.get(state)) or 0 for counts in (facts.get("sessions") or {}).values() for state in UNREAD_STATES
+            )
+            if unread:
+                key = mech.lower()
+                self.unread[key] = unread
+                self.active[key] = self.active.get(key, 0) + unread
 
     def max_active(self, mech):
-        return profile_for(self.profiles, mech).get("max_active", self.default_active)
+        value = profile_for(self.profiles, mech).get("max_active")
+        return self.default_active if value is None else value
 
     def candidates(self, item):
         """Hosts to try, in order, each with the reason it is on the list."""
@@ -625,7 +714,7 @@ class Router:
             return [], "every configured host refuses %s work" % workload
         return found, None
 
-    def host_gate(self, host, workload):
+    def host_gate(self, host, workload, reach_only=False):
         """Reachability, disk and load. Unknown facts close the gate: unknown is not zero."""
         facts = self.facts.get(host) or {}
         host_config = self.hosts_config[host]
@@ -633,6 +722,8 @@ class Router:
             return "unreachable"
         if facts.get("reachable") is None:
             return "reachability unknown"
+        if reach_only:
+            return None
         floor = disk_floor(host_config, workload)
         if floor is not None:
             free = facts.get("disk_free_gib")
@@ -664,9 +755,18 @@ class Router:
 
     def place(self, host, item, stream):
         """Try one host. Returns (reason it is closed or None, note to add to the route)."""
-        closed = self.host_gate(host, item["workload"])
+        # Work that exists only on this host is published from it. A full disk
+        # or a busy CPU makes that more urgent, not less, so only reachability
+        # and a steward to do it are required.
+        protecting = item["kind"] == "protect_work" and item.get("state_host") == host
+        closed = self.host_gate(host, item["workload"], reach_only=protecting)
         if closed:
             return closed, ""
+        note = ""
+        if protecting:
+            skipped = self.host_gate(host, item["workload"])
+            if skipped:
+                note = "; the disk and load limits of this host do not hold back publishing work that exists only there (%s)" % skipped
         mech_key = item["mech"].lower()
         if stream:
             if self.idle.get((host, mech_key), 0) > 0:
@@ -680,14 +780,15 @@ class Router:
             self.starts[host] += 1
             return None, ""
         if self.steward_reserved[host] is None:
-            wanted = self.hosts_config[host].get("steward_sessions", 1)
+            wanted = self.hosts_config[host].get("steward_sessions")
+            wanted = 1 if wanted is None else wanted
             closed = self.room(host, wanted)
             if closed:
                 return closed + ", no room for a steward session", ""
             self.steward_reserved[host] = wanted
             self.new_sessions[host] += wanted
         self.steward_items[host] += 1
-        return None, ""
+        return None, note
 
     def route(self, item):
         mech_key = item["mech"].lower()
@@ -705,10 +806,11 @@ class Router:
         limit = self.max_active(item["mech"])
         active = self.active.get(mech_key, 0)
         if stream and active >= limit:
-            return decision(
-                "next", None,
-                "%s already active for this Mech (limit %d)" % (plural(active, "work stream is", "work streams are"), limit),
-            )
+            why = "%s already active for this Mech (limit %d)" % (plural(active, "work stream is", "work streams are"), limit)
+            unread = self.unread.get(mech_key, 0)
+            if unread:
+                why += "; %s of them could not be read and %s as busy" % (plural(unread, "session"), "counts" if unread == 1 else "count")
+            return decision("next", None, why)
         found, problem = self.candidates(item)
         if not found:
             return decision("unroutable", None, problem)
@@ -852,6 +954,7 @@ def rank(inventory, config):
         "observed_at": inventory.get("observed_at"),
         "sources": dict(inventory.get("sources") or {}),
         "coverage": coverage,
+        "replay": bool(inventory.get("replay")),
         "hosts": hosts,
         "items": items,
         "mechs": mechs,
@@ -881,7 +984,7 @@ def sessions_text(sessions):
     parts = []
     for host in sorted(sessions):
         counts = sessions[host]
-        inner = ", ".join("%d %s" % (counts[state], state) for state in ("working", "prompt", "stalled", "idle", "unknown") if counts.get(state))
+        inner = ", ".join("%d %s" % (counts[state], state) for state in SESSION_STATES if counts.get(state))
         if inner:
             parts.append("%s: %s" % (host, inner))
     return "; ".join(parts) or "none"
@@ -904,6 +1007,8 @@ def render(result):
     coverage = result.get("coverage") or {}
     if coverage:
         lines.append("Coverage: " + ", ".join("%s %s" % (name, coverage[name]) for name in sorted(coverage)))
+    if result.get("replay"):
+        lines.append("Replay: stale session snapshots were accepted. This plan shows the fleet as it was observed, not as it is.")
     lines += ["", "## Hosts", ""]
     rows = []
     for key, host in result["hosts"].items():
@@ -1045,6 +1150,8 @@ def load_inventory(args, config):
     if args.items:
         if args.overlay:
             raise InputError("--overlay applies while deriving: use it with --run, not with --items")
+        if args.replay:
+            raise InputError("--replay applies while deriving: use it with --run, not with --items")
         inventory = read_json(args.items, "items file")
         if not isinstance(inventory, dict) or not isinstance(inventory.get("items"), list):
             raise InputError("items file has no items list: %s" % args.items)
@@ -1057,7 +1164,7 @@ def load_inventory(args, config):
         inventory.setdefault("sources", {})["items"] = str(args.items)
         return inventory
     overlay = read_json(args.overlay, "overlay") if args.overlay else None
-    inventory = derive(args.run, overlay, config)
+    inventory = derive(args.run, overlay, config, replay=args.replay)
     if args.overlay:
         inventory["sources"]["overlay"] = str(args.overlay)
     return inventory
@@ -1110,6 +1217,10 @@ def build_parser():
         if name == "rank":
             source.add_argument("--items", help="items file written by derive")
         sub.add_argument("--overlay", help="judgement overlay (with --run)")
+        sub.add_argument(
+            "--replay", action="store_true",
+            help="accept a stale session snapshot and rank the run as it was observed (examples and old runs only)",
+        )
         sub.add_argument("--config", required=name == "rank", help="hosts, limits, held Mechs and Mech profiles")
         sub.add_argument("--out", required=name == "derive", help="output directory (rank) or items file (derive)")
     return parser
