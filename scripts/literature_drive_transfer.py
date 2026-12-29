@@ -816,9 +816,14 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
             raise TransferError("Recovery payload unavailable")
         receipt.update(recovery_remaining=len(queue), excluded_outgoing=len(outgoing) - len(queue))
         completed = set(recovery["approved_records"]) & advertised
-        wanted_objects = {local[key]["object_sha256"] for key in completed.union(queue[:limit])}
+        # A new cumulative manifest must not propagate a broken baseline.
+        # Check all prior cache entries in the same bounded provider listing.
+        checkpoints = own | completed
+        if not checkpoints <= local.keys():
+            raise TransferError("Missing local recovery checkpoint metadata")
+        wanted_objects = {local[key]["object_sha256"] for key in checkpoints.union(queue[:limit])}
         detached = transport.object_metadata(wanted_objects)
-        for key in completed:
+        for key in checkpoints:
             obj = local[key]["object_sha256"]
             if metadata[key][1] != key or detached.get(obj) != (local[key]["size_bytes"], obj):
                 raise TransferError("Unverified recovery checkpoint")

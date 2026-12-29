@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -48,6 +49,31 @@ class AuditTests(unittest.TestCase):
         (self.root / "objects/sha256" / self.obj[:2] / self.obj).write_bytes(b"different content")
         with self.assertRaises(ValueError):
             audit.compare(source, inv.inventory(self.root), {}, {})
+
+    def test_private_outputs_are_replayable_but_never_redirected(self):
+        folder = self.root / "preserve"
+        folder.mkdir(mode=0o700)
+        link = self.root / "redirect"
+        link.symlink_to(folder, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            audit.save(link, "unexpected.json", {})
+        self.assertEqual(list(folder.iterdir()), [])
+        folder.chmod(0o755)
+        with self.assertRaises(ValueError):
+            audit.save(folder, "unexpected.json", {})
+        folder.chmod(0o700)
+        name = "evidence.json"
+        digest = audit.save(folder, name, {})
+        self.assertEqual(audit.save(folder, name, {}), digest)
+        with self.assertRaises(ValueError):
+            audit.save(folder, name, {"changed": True})
+        self.assertEqual((folder / name).read_bytes(), b"{}\n")
+        (folder / "alias.json").symlink_to(folder / name)
+        with self.assertRaises(ValueError):
+            audit.save(folder, "alias.json", {})
+        os.link(folder / name, folder / "another.json")
+        with self.assertRaises(ValueError):
+            audit.save(folder, name, {})
 
     def test_unreferenced_is_not_detached(self):
         orphan = self.payload(b"<unreferenced>")

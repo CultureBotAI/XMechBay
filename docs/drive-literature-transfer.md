@@ -229,7 +229,9 @@ Keep operational evidence in a separate owner-only directory. The helpers in
    census. This cannot establish the integrity of any peer's copy.
 2. Save these as `source.json`, `backup.json`, `hub.json` and `peer.json`.
    Run `reconcile_literature_backup.py DIRECTORY` to check coverage and create
-   a preservation bundle with a checksum index. All receipts must be covered.
+   a preservation bundle with a checksum index. Use an owned 0700 directory.
+   A replay requires single-link 0600 files with exactly the original bytes.
+   All receipts must be covered.
    Keep original files and verify the bundle independently after copying.
 3. With `PYTHONPATH=scripts`, `inspect_literature_drive.py CONFIG SCRATCH`
    checks local config. Adding `--read` inspects remote heads, content names,
@@ -277,8 +279,9 @@ review. The audit does not create a plan.
 Start with a separately approved single record and limit one. Confirm remote
 bytes, record, manifest, head and receipt before considering further work.
 The queue skips incoming work and unlisted records. It verifies detached
-content before reuse and checks provider hashes and sizes for already
-advertised plan records on retry. A failed readback requires a fresh
+content before reuse and checks local canonical records and provider hashes
+and sizes for the entire inherited cache baseline and any already advertised
+plan records on retry. A failed readback requires a fresh
 inspection. Never delete detached files or restore a stale head.
 
 Receipts have scope `approved-outgoing`. Inspect `plan_sha256`,

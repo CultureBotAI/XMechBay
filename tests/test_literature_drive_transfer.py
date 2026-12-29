@@ -304,6 +304,22 @@ class DriveTransferTests(unittest.TestCase):
         self.assertEqual(self.cli("worker", *args).returncode, 1)
         self.assertEqual(events.read_bytes(), saved)
 
+    def test_recovery_requires_intact_inherited_payloads_before_writing(self):
+        base, selected = self.recovery_setup()
+        args = self.recovery_args(base, selected)
+        obj = self.store("worker").records()[base[0]]["object_sha256"]
+        path = self.cloud / self.transfer.remote_path("object", obj)
+        path.unlink()
+        events = self.base / "events.jsonl"
+        saved = events.read_bytes()
+        for damaged in (None, b"bad hash"):
+            if damaged is not None:
+                path.write_bytes(damaged)
+            before = self.cloud_snapshot()
+            self.assertEqual(self.cli("worker", *args).returncode, 1)
+            self.assertEqual(before, self.cloud_snapshot())
+            self.assertEqual(events.read_bytes(), saved)
+
     def test_recovery_rights_screen(self):
         data = dict(rights="open-access", source_url="https://example.invalid/paper", license="CC0-1.0")
         self.assertTrue(self.transfer.recovery_rights(data))

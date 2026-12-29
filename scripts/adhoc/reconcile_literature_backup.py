@@ -8,18 +8,45 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 from collections import Counter
 from pathlib import Path
 
 
+def private_directory(folder):
+    info = folder.lstat()
+    if (folder.resolve(strict=True) != folder.absolute() or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError("expected an owned private directory without links")
+
+
 def save(folder, name, obj):
+    private_directory(folder)
+    if Path(name).name != name or name in ("", ".", ".."):
+        raise ValueError("invalid output name")
     raw = (json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    target = folder / name
-    if not target.exists():
-        with target.open("xb") as stream:
-            stream.write(raw)
-    if target.read_bytes() != raw:
-        raise ValueError("snapshot changed")
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
+        except FileExistsError:
+            pass  # Verify a repeated run without replacing anything.
+        else:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe snapshot output")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not os.path.samestat(info, os.fstat(fd)) or stream.read(len(raw) + 1) != raw:
+                raise ValueError("snapshot changed")
+    finally:
+        os.close(directory)
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -125,6 +152,7 @@ def main():
     parser.add_argument("--review", action="store_true", help="join local metadata (PYTHONPATH=scripts)")
     args = parser.parse_args()
     os.umask(0o077)
+    private_directory(args.root)
     data = [json.loads((args.root / (name + ".json")).read_bytes())
             for name in ("source", "backup", "hub", "peer")]
     source, backup = data[:2]
