@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "description": "Fictional GitHub answers for examples/session-freshness-snapshot.json, keyed by API path. A path that is absent answers as not found.",
+  "answers": {
+    "repos/example-org/ExampleClaw": {
+      "default_branch": "main"
+    },
+    "repos/example-org/ExampleClaw/commits/main": {
+      "sha": "3333333333333333333333333333333333333333",
+      "date": "2026-01-08T09:00:00Z"
+    },
+    "repos/example-org/ExampleClaw/compare/1111111111111111111111111111111111111111...3333333333333333333333333333333333333333?per_page=100": {
+      "ahead_by": 4,
+      "behind_by": 0,
+      "total_commits": 4,
+      "merge_base": "1111111111111111111111111111111111111111",
+      "commits": [
+        {
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "date": "2026-01-05T10:00:00Z",
+          "subject": "Retry the vendored-sync check once"
+        },
+        {
+          "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "date": "2026-01-06T10:00:00Z",
+          "subject": "Document the merge queue pause switch"
+        },
+        {
+          "sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "date": "2026-01-07T10:00:00Z",
+          "subject": "Add the readiness check for a new Mech"
+        },
+        {
+          "sha": "3333333333333333333333333333333333333333",
+          "date": "2026-01-08T09:00:00Z",
+          "subject": "Vendor the shared review schema, version 4"
+        }
+      ],
+      "files": [
+        "scripts/check_vendored_sync.py",
+        "docs/merge-queue.md",
+        "scripts/readiness.py",
+        "vendor/review_schema.json",
+        "tests/test_readiness.py"
+      ]
+    },
+    "repos/example-org/SampleMech": {
+      "default_branch": "main"
+    },
+    "repos/example-org/SampleMech/commits/main": {
+      "sha": "7777777777777777777777777777777777777777",
+      "date": "2026-01-09T08:00:00Z"
+    },
+    "repos/example-org/SampleMech/compare/6666666666666666666666666666666666666666...7777777777777777777777777777777777777777?per_page=100": {
+      "ahead_by": 3,
+      "behind_by": 0,
+      "total_commits": 3,
+      "merge_base": "6666666666666666666666666666666666666666",
+      "commits": [
+        {
+          "sha": "dddddddddddddddddddddddddddddddddddddddd",
+          "date": "2026-01-02T10:00:00Z",
+          "subject": "Add 12 reviewed sample records"
+        },
+        {
+          "sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "date": "2026-01-04T10:00:00Z",
+          "subject": "Regenerate the record pages"
+        },
+        {
+          "sha": "7777777777777777777777777777777777777777",
+          "date": "2026-01-09T08:00:00Z",
+          "subject": "Name a nearby record on dense map hovers"
+        }
+      ],
+      "files": [
+        "data/records/sample-01.yaml",
+        "data/records/sample-02.yaml",
+        "pages/index.html",
+        "pages/records/sample-01.html",
+        "src/map.js"
+      ]
+    }
+  }
+}

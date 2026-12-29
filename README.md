@@ -23,6 +23,7 @@ guide](docs/publication-migration.md) and install the local publication guard.
 | `fleet-session-status` | Serve a local `127.0.0.1` HTML symbol dashboard (`scripts/fleet-dashboard.sh`) or render per-host Markdown/Excel session tables (`scripts/fleet-status.sh`) across local and SSH Macs |
 | `fleet-ops` | Observe sessions, host observability/port-watch health, host resources and every Mech's issue/PR backlog in one pass, rank findings, route each to the user, the responsible claw or XMechBay maintenance, prepare per-claw briefs and guarded dispatch commands, and synthesize systemic recommendations with non-duplicate GitHub issue drafts (`recommend`; [playbook](docs/fleet-operations-playbook.md)) |
 | `mech-work-priority` | Rank the next work for each Mech from a `fleet-ops` run plus a hand-written overlay, and route each ready item to the host that prefers its workload (compute, data, API or light), within each host's disk, load and session limits; writes a private plan and starts nothing |
+| `session-freshness` | Check, read-only, whether the folder of every open agent session has the current main of its GitHub repository: commits behind (by GitHub now, not by the folder's last fetch), unpushed commits, uncommitted files and what main has that the session lacks; it never fetches, pulls or switches branches |
 | `agy-permissions` | Inspect a supplied permission-policy file without modifying it |
 | `agent-infra-unify` | Audit and converge a repository's instruction files and skill trees to the layout every agent reads |
 | `scripts/agent_infra_audit.py` | Report, per checkout or user-level file set, whether Claude Code, Codex and Antigravity read the same instructions and skills |
@@ -74,6 +75,12 @@ python3 .agents/skills/fleet-ops/scripts/fleet_ops.py --config examples/fleet-op
 python3 .agents/skills/mech-work-priority/scripts/mech_work_priority.py rank \
   --config examples/mech-work-priority.json --run .local/fleet-ops/runs/example \
   --overlay examples/mech-work-priority-overlay.json --replay
+
+# Which example session folders are behind main, and what they lack. Offline: saved
+# collections and canned GitHub answers. Exits 2 because one example host is unreachable.
+python3 .agents/skills/session-freshness/scripts/session_freshness.py \
+  --snapshot examples/session-freshness-snapshot.json \
+  --github-fixture examples/session-freshness-github.json
 
 bash scripts/fleet-dashboard.sh --snapshot examples/fleet-snapshot.json \
   --export-html /tmp/xmechbay-example-dashboard.html

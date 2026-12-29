@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "description": "Fictional collections for the session-freshness skill. Fixed historical values; never a live observation.",
+  "hosts": {
+    "workstation-local": {
+      "label": "Local Workstation",
+      "collection": {
+        "schema_version": 1,
+        "observed_at": "2026-01-09T12:00:00Z",
+        "errors": [],
+        "sessions": [
+          {
+            "agent": "codex",
+            "pid": 81,
+            "tty": "ttys000",
+            "session": "99999999",
+            "cwd": "~/work/ExampleClaw",
+            "folders": [
+              {
+                "path": "~/work/ExampleClaw",
+                "source": "cwd"
+              }
+            ],
+            "notes": []
+          },
+          {
+            "agent": "claude",
+            "pid": 82,
+            "tty": "ttys001",
+            "session": "aaaaaaaa",
+            "cwd": "~",
+            "folders": [
+              {
+                "path": "~/work/SampleMech",
+                "source": "log"
+              }
+            ],
+            "notes": []
+          }
+        ],
+        "folders": [
+          {
+            "path": "~/work/ExampleClaw",
+            "repo": "example-org/ExampleClaw",
+            "branch": "main",
+            "head": "1111111111111111111111111111111111111111",
+            "main_ref": "origin/main",
+            "cached_main": "1111111111111111111111111111111111111111",
+            "merge_base": "1111111111111111111111111111111111111111",
+            "behind_cached": 0,
+            "ahead_cached": 0,
+            "unpushed": 0,
+            "pushed_ancestors": [],
+            "pushed_ancestors_truncated": false,
+            "uncommitted_tracked": 0,
+            "untracked": 0,
+            "last_fetch_age_seconds": 172800,
+            "errors": []
+          },
+          {
+            "path": "~/work/SampleMech",
+            "repo": "example-org/SampleMech",
+            "branch": "main",
+            "head": "7777777777777777777777777777777777777777",
+            "main_ref": "origin/main",
+            "cached_main": "7777777777777777777777777777777777777777",
+            "merge_base": "7777777777777777777777777777777777777777",
+            "behind_cached": 0,
+            "ahead_cached": 0,
+            "unpushed": 0,
+            "pushed_ancestors": [],
+            "pushed_ancestors_truncated": false,
+            "uncommitted_tracked": 2,
+            "untracked": 1,
+            "last_fetch_age_seconds": 3600,
+            "errors": []
+          }
+        ]
+      }
+    },
+    "laptop-a": {
+      "label": "Laptop A",
+      "collection": {
+        "schema_version": 1,
+        "observed_at": "2026-01-09T12:00:05Z",
+        "errors": [],
+        "sessions": [
+          {
+            "agent": "codex",
+            "pid": 310,
+            "tty": "ttys010",
+            "session": "bbbbbbbb",
+            "cwd": "~/agent-work/SampleMech/records-batch",
+            "folders": [
+              {
+                "path": "~/agent-work/SampleMech/records-batch",
+                "source": "cwd"
+              }
+            ],
+            "notes": []
+          },
+          {
+            "agent": "agy",
+            "pid": 311,
+            "tty": "ttys011",
+            "session": "",
+            "cwd": "~/notes",
+            "folders": [],
+            "notes": []
+          }
+        ],
+        "folders": [
+          {
+            "path": "~/agent-work/SampleMech/records-batch",
+            "repo": "example-org/SampleMech",
+            "branch": "records/batch-7",
+            "head": "5555555555555555555555555555555555555555",
+            "main_ref": "origin/main",
+            "cached_main": "6666666666666666666666666666666666666666",
+            "merge_base": "6666666666666666666666666666666666666666",
+            "behind_cached": 0,
+            "ahead_cached": 12,
+            "unpushed": 12,
+            "pushed_ancestors": [
+              "6666666666666666666666666666666666666666"
+            ],
+            "pushed_ancestors_truncated": false,
+            "uncommitted_tracked": 0,
+            "untracked": 0,
+            "last_fetch_age_seconds": 950400,
+            "errors": []
+          }
+        ]
+      }
+    },
+    "laptop-b": {
+      "label": "Laptop B",
+      "error": "ssh_probe_timed_out"
+    }
+  }
+}
