@@ -132,6 +132,15 @@ below `max_load_per_cpu`, and a free session slot. If the first choice fails
 and another host passes, the item spills over and the plan says why. If none
 passes, the item **waits** on its first choice with the reason.
 
+`refuses` means never, not "last choice". A Mech pinned to a host that refuses
+the item's workload, or an item whose `state_host` refuses it, is
+**unroutable**: the two settings contradict each other and the reason names
+both, so the owner can change one. Two cases still go to a refusing host, each
+named under Warnings: an explicit `host` on the item, which is the one
+deliberate override, and `protect_work` on its `state_host`, because work that
+exists only there cannot be published from anywhere else. A host that lists
+the same workload under `prefers` and `refuses` is a config error.
+
 A host's session count is a reading only when the run's inventory of that host
 is complete. A partial inventory or a stale snapshot leaves the count unknown,
 and a host with a session ceiling and an unknown count takes nothing.

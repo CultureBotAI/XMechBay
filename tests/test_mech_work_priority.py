@@ -848,6 +848,43 @@ class RankTests(unittest.TestCase):
         self.assertEqual(got["Literature search"], ("start", "laptop-a"))
         self.assertEqual(got["Other search"], ("start", "laptop-a"))
 
+    def test_a_refused_workload_is_not_sent_to_a_host_by_a_pin_or_by_local_state(self):
+        strict = config(mech_profiles={"BMech": {"host": "laptop-b"}})
+        strict["hosts"]["laptop-b"]["refuses"] = ["data"]
+        work = [
+            item("AMech", "Forced rebuild", "campaign", workload="data", host="laptop-b"),
+            item("BMech", "Pinned rebuild", "campaign", workload="data"),
+            item("CMech", "Stateful rebuild", "campaign", workload="data", state_host="laptop-b"),
+            item("DMech", "Publish 3 local commits", "protect_work", workload="data", state_host="laptop-b"),
+            item("BMech", "Pinned search", "add_records", workload="api"),
+        ]
+        result = MWP.rank(inventory(work), strict)
+        got = routes(result)
+        why = {row["title"]: row["route"]["why"] for row in result["items"]}
+        # "Never sent here" holds against a pin and against local state: the owner has to resolve the contradiction.
+        self.assertEqual(got["Pinned rebuild"], ("unroutable", None))
+        self.assertIn("pinned to laptop-b", why["Pinned rebuild"])
+        self.assertIn("refuses data work", why["Pinned rebuild"])
+        self.assertEqual(got["Stateful rebuild"], ("unroutable", None))
+        self.assertIn("refuses data work", why["Stateful rebuild"])
+        # An explicit host on the item is the one deliberate override, and it is said out loud.
+        self.assertEqual(got["Forced rebuild"], ("start", "laptop-b"))
+        self.assertTrue(any("Forced rebuild" in warning and "refuses data work" in warning for warning in result["warnings"]))
+        # Publishing work that exists only on that host cannot be done anywhere else.
+        self.assertEqual(got["Publish 3 local commits"], ("steward", "laptop-b"))
+        self.assertTrue(any("Publish 3 local commits" in warning and "refuses data work" in warning for warning in result["warnings"]))
+        # Work the host does not refuse still follows the pin.
+        self.assertEqual(got["Pinned search"], ("start", "laptop-b"))
+        # One warning per overridden refusal, not a second one about a better host.
+        self.assertEqual(len([warning for warning in result["warnings"] if "Forced rebuild" in warning]), 1)
+
+    def test_a_host_cannot_both_prefer_and_refuse_a_workload(self):
+        both = config()
+        both["hosts"]["laptop-b"]["prefers"] = ["api", "data"]
+        both["hosts"]["laptop-b"]["refuses"] = ["data"]
+        with self.assertRaisesRegex(MWP.InputError, "laptop-b.*both prefers and refuses.*data"):
+            MWP.rank(inventory([item("AMech", "Rebuild", "campaign", workload="data")]), both)
+
     def test_every_mech_in_scope_is_listed_even_with_nothing_to_do(self):
         result = MWP.rank(
             inventory([item("AMech", "Add records", "add_records")], mechs={"AMech": {}, "ZMech": {"sessions": {}}}),
