@@ -24,8 +24,9 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from itertools import chain
 
-from literature_store import KINDS, RECORD_SCHEMA_VERSIONS, Store, normalize_identifier, record_hash
+from literature_store import KINDS, RECORD_SCHEMA_VERSIONS, Store, normalize_identifier, record_hash, record_sizes
 
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
@@ -298,6 +299,8 @@ def sync_pair(store, peer, role, maxbytes=MAX_OBJECT_BYTES):
     required_versions = {record["schema_version"] for record in local_records.values()}
     if not required_versions <= peer_record_versions(remote):
         raise ValueError("Peer lacks required record-schema support; upgrade it before synchronization")
+    # Check lengths across both snapshots even when no installation is needed.
+    record_sizes(chain(local_records.values(), remote["records"].values()))
     remote_have = set(remote["objects"])
     received = sent = 0
     if role == "hub":
@@ -307,8 +310,11 @@ def sync_pair(store, peer, role, maxbytes=MAX_OBJECT_BYTES):
         # A central record becomes visible only with its complete verified payload.
         for key, record in remote["records"].items():
             if ensure_local(store, peer, record, remote_have, maxbytes):
-                store.install_records([record])
-                local[key] = record
+                # Both snapshots checked the record digest. Always verify or
+                # recover the payload above, even for a known record (#240).
+                if key not in local_records:
+                    store.install_records([record])
+                    local[key] = record
                 received += 1
         for record in local.values():
             sha = record["object_sha256"]

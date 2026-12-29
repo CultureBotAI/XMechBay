@@ -231,6 +231,54 @@ class LiteratureSyncTests(unittest.TestCase):
         sync_module.sync_pair(self.worker, peer, "cache")
         self.assertEqual(before, (self.content_snapshot(self.hub), self.content_snapshot(self.worker)))
 
+    def test_unchanged_ssh_catalog_avoids_per_record_scans_and_staging(self):
+        for number in range(4):
+            self.add(self.worker, body=b"Shared bytes", identifier="pmid:%d" % (101 + number))
+        sync_module.sync_pair(self.hub, LocalPeer(self.hub, self.worker), "hub")
+        for role, local, remote in (("hub", self.hub, self.worker), ("cache", self.worker, self.hub)):
+            with self.subTest(role=role):
+                before = self.content_snapshot(local)
+                peer = LocalPeer(local, remote)
+                with mock.patch.object(local, "records", wraps=local.records) as scans, \
+                        mock.patch.object(tempfile, "mkstemp", wraps=tempfile.mkstemp) as staged:
+                    result = sync_module.sync_pair(local, peer, role)
+                self.assertEqual(result["catalog_received"], 4)
+                self.assertEqual(peer.events, [])
+                self.assertEqual(self.content_snapshot(local), before)
+                # Initial snapshot, optional cache batch check and final count.
+                self.assertEqual(scans.call_count, 2 if role == "hub" else 3)
+                staged.assert_not_called()
+
+    def test_hub_repairs_known_payload_and_checkpoints_only_new_record(self):
+        known = self.add(self.worker, "pdf", b"First")
+        self.hub.install_records([known])
+        added = self.add(self.worker, "pdf", b"Next")
+        peer = LocalPeer(self.hub, self.worker)
+        with mock.patch.object(self.hub, "install_records", wraps=self.hub.install_records) as install:
+            result = sync_module.sync_pair(self.hub, peer, "hub")
+        install.assert_called_once_with([added])
+        self.assertEqual(result["catalog_received"], 2)
+        self.assertEqual(self.hub.records(), self.worker.records())
+        self.assertEqual(self.hub.object_path(known["object_sha256"]).read_bytes(), b"First")
+        self.assertEqual(self.hub.object_path(added["object_sha256"]).read_bytes(), b"Next")
+
+    def test_replay_still_refuses_corrupt_local_payload(self):
+        record = self.add(self.worker)
+        peer = LocalPeer(self.hub, self.worker)
+        sync_module.sync_pair(self.hub, peer, "hub")
+        self.hub.object_path(record["object_sha256"]).write_bytes(b"Corrupt")
+        with self.assertRaisesRegex(StoreError, "object SHA-256 mismatch"):
+            sync_module.sync_pair(self.hub, peer, "hub")
+
+    def test_snapshot_length_conflict_fails_before_payload_repair(self):
+        record = self.add(self.worker)
+        self.hub.install_records([dict(record, size_bytes=record["size_bytes"] + 1)])
+        peer = LocalPeer(self.hub, self.worker)
+        with self.assertRaisesRegex(StoreError, "conflicting sizes"):
+            sync_module.sync_pair(self.hub, peer, "hub")
+        self.assertEqual(peer.events, [])
+        self.assert_missing(self.hub, record)
+
     def test_conflicting_versions_survive_union_and_need_explicit_selection(self):
         first = self.add(self.hub, body=b"First revision")
         second = self.add(self.worker, body=b"Second revision")

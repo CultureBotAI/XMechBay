@@ -273,6 +273,17 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def record_sizes(records: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    """Check that each object has one length across validated records."""
+    expected = {}
+    for record in records:
+        digest, size = record["object_sha256"], record["size_bytes"]
+        if digest in expected and expected[digest] != size:
+            raise StoreError("conflicting sizes for one object")
+        expected[digest] = size
+    return expected
+
+
 class Store:
     """One private local mirror; no methods remove or overwrite content entries."""
 
@@ -446,7 +457,8 @@ class Store:
         # in one critical section. Object installers use this same lock.
         with self._writer():
             known_sizes = dict(incoming_sizes)
-            for record in self.records().values():
+            existing = self.records()
+            for record in existing.values():
                 sha, size = record["object_sha256"], record["size_bytes"]
                 if sha in known_sizes and known_sizes[sha] != size:
                     raise StoreError("conflicting sizes for one object in existing metadata")
@@ -459,6 +471,11 @@ class Store:
                 if local.stat().st_size != size:
                     raise StoreError("catalog/object size mismatch")
             for digest, payload in encoded:
+                # The locked snapshot verified the exact canonical bytes. Skip
+                # staging on replay only after all object checks above (#240).
+                if digest in existing:
+                    hashes.append(digest)
+                    continue
                 fd, name = tempfile.mkstemp(prefix="record-", dir=str(self.root / ".stage"))
                 staged = Path(name)
                 try:
@@ -523,12 +540,7 @@ class Store:
     def verify(self) -> Dict[str, Any]:
         """Verify metadata and every present referenced object; report misses."""
         records = self.records()
-        expected = {}
-        for record in records.values():
-            digest, size = record["object_sha256"], record["size_bytes"]
-            if digest in expected and expected[digest] != size:
-                raise StoreError("conflicting sizes for one object")
-            expected[digest] = size
+        expected = record_sizes(records.values())
         missing, present = [], []
         for digest, size in sorted(expected.items()):
             path = self._object_location(digest)
