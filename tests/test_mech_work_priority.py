@@ -705,6 +705,20 @@ class RankTests(unittest.TestCase):
         self.assertEqual(routes(existing)["Review green PRs"], ("steward", "laptop-b"))
         self.assertEqual(existing["hosts"]["laptop-b"]["new_sessions"], 0)
 
+    def test_an_unknown_session_count_closes_a_host_with_a_ceiling_even_for_an_existing_steward(self):
+        hosts = json.loads(json.dumps(HOST_FACTS))
+        hosts["laptop-b"]["sessions"] = None  # a partial inventory: the count is not a reading
+        work = [item("AMech", "Review green PRs", "merge_ready")]
+        cfg = config()
+        cfg["hosts"]["laptop-b"]["steward_sessions"] = 0  # a supervisor is supposed to run there
+        result = MWP.rank(inventory(work, hosts=hosts), cfg)
+        self.assertEqual(routes(result)["Review green PRs"], ("wait", "laptop-b"))
+        self.assertIn("session count unknown", result["items"][0]["route"]["why"])
+        # Without a ceiling there is nothing for the count to be checked against.
+        cfg["hosts"]["laptop-b"]["max_sessions"] = None
+        open_host = MWP.rank(inventory(work, hosts=hosts), cfg)
+        self.assertEqual(routes(open_host)["Review green PRs"], ("steward", "laptop-b"))
+
     def test_kind_workload_moves_a_whole_kind_to_another_class_of_host(self):
         cfg = config(kind_workload={"merge_ready": "compute"})
         raw = item("AMech", "Review green PRs", "merge_ready")
@@ -1039,6 +1053,47 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("thresholds", err)
         self.assertFalse((self.tmp / "items.json").exists())
+
+    def test_rank_refuses_an_items_file_of_the_wrong_shape_instead_of_crashing(self):
+        issues = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 2, "open_prs": 0, "prs": []}}
+        run = RunDir(self, sessions=[], issues=issues, resources=RESOURCES).path
+        cfg = self.write("config.json", config())
+        items = self.tmp / "items.json"
+        self.assertEqual(self.call("derive", "--config", cfg, "--run", run, "--out", items)[0], 0)
+        self.assertEqual(self.call("rank", "--config", cfg, "--items", items, "--out", self.tmp / "a")[0], 0)
+        # The plan written beside items.json also has an items list, and is not an items file.
+        code, _, err = self.call("rank", "--config", cfg, "--items", self.tmp / "a/priority.json", "--out", self.tmp / "b")
+        self.assertEqual(code, 2)
+        self.assertIn("priority.json", err)
+        self.assertIn("items.json", err)
+        self.assertFalse((self.tmp / "b").exists())
+        good = json.loads(items.read_text())
+        host = sorted(good["hosts"])[0]
+        cases = [
+            ("hosts", lambda d: d.__setitem__("hosts", [])),
+            ("mechs", lambda d: d.__setitem__("mechs", ["SampleMech"])),
+            ("sources", lambda d: d.__setitem__("sources", "run")),
+            ("coverage", lambda d: d.__setitem__("coverage", ["ok"])),
+            ("notes", lambda d: d.__setitem__("notes", "one note")),
+            ("hosts.%s" % host, lambda d: d["hosts"].__setitem__(host, "up")),
+            ("reachable", lambda d: d["hosts"][host].__setitem__("reachable", "yes")),
+            ("sessions", lambda d: d["hosts"][host].__setitem__("sessions", "three")),
+            ("disk_free_gib", lambda d: d["hosts"][host].__setitem__("disk_free_gib", "400")),
+            ("mechs.SampleMech", lambda d: d["mechs"].__setitem__("SampleMech", [])),
+            ("mechs.SampleMech.sessions", lambda d: d["mechs"]["SampleMech"].__setitem__("sessions", {host: {"idle": "one"}})),
+        ]
+        for word, change in cases:
+            broken = json.loads(json.dumps(good))
+            change(broken)
+            code, _, err = self.call("rank", "--config", cfg, "--items", self.write("broken.json", broken), "--out", self.tmp / "c")
+            self.assertEqual(code, 2, word)
+            self.assertIn(word, err)
+            self.assertFalse((self.tmp / "c").exists(), word)
+        # A key that is absent or null is "not known", as it is everywhere else.
+        sparse = json.loads(json.dumps(good))
+        sparse["mechs"], sparse["sources"], sparse["notes"] = None, None, None
+        del sparse["coverage"]
+        self.assertEqual(self.call("rank", "--config", cfg, "--items", self.write("sparse.json", sparse), "--out", self.tmp / "d")[0], 0)
 
     def test_derive_then_rank_from_the_saved_items_gives_the_same_plan(self):
         issues = {"SampleMech": {"repo": "example-org/SampleMech", "open_issues": 2, "open_prs": 0, "prs": []}}

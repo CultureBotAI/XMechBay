@@ -143,7 +143,9 @@ the same workload under `prefers` and `refuses` is a config error.
 
 A host's session count is a reading only when the run's inventory of that host
 is complete. A partial inventory or a stale snapshot leaves the count unknown,
-and a host with a session ceiling and an unknown count takes nothing.
+and a host with a session ceiling and an unknown count takes nothing, not
+even steward work for a supervisor that is supposed to be there already
+(`steward_sessions: 0`).
 
 One exception: `protect_work` routed to its `state_host` is not held back by
 that host's disk floor or load limit, only by reachability and the session
