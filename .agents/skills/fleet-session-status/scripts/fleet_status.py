@@ -31,6 +31,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fleet_usage import validate_usage_accounts
 from fleet_view import analyze_session, render_host
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -370,6 +371,8 @@ def load_config(path):
             raise ValueError("configuration_alias_invalid")
     if "role_overrides" in config:
         _validate_role_overrides(config["role_overrides"])
+    if "usage_accounts" in config:
+        validate_usage_accounts(config["usage_accounts"])
     age = config.get("max_health_age_seconds", 120)
     if type(age) is not int or not 30 <= age <= 3600:
         raise ValueError("configuration_health_age_invalid")

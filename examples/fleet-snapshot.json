@@ -211,5 +211,60 @@
         "errors": []
       }
     }
-  }
+  },
+  "usage_accounts": [
+    {
+      "id": "claude-work",
+      "label": "claude-work",
+      "provider": "claude",
+      "source": "snapshot",
+      "plan": "Max",
+      "observed_at": "2026-01-01T11:58:00+00:00",
+      "windows": [
+        {"id": "session", "label": "5h Session", "kind": "session", "used_pct": 42, "window_minutes": 300, "resets_at": "2026-01-01T14:30:00+00:00"},
+        {"id": "weekly-all", "label": "7d All Models", "kind": "weekly", "used_pct": 68, "window_minutes": 10080, "resets_at": "2026-01-05T08:00:00+00:00"}
+      ],
+      "credits": {"unlimited": false, "enabled": true, "used_pct": 15, "limit_reached": false, "summary": "Extra usage: on (15%)"}
+    },
+    {
+      "id": "claude-personal",
+      "label": "claude-personal",
+      "provider": "claude",
+      "source": "snapshot",
+      "plan": "Pro",
+      "observed_at": "2026-01-01T10:15:00+00:00",
+      "windows": [
+        {"id": "session", "label": "5h Session", "kind": "session", "used_pct": 88, "window_minutes": 300, "resets_at": "2026-01-01T13:15:00+00:00"},
+        {"id": "weekly-all", "label": "7d All Models", "kind": "weekly", "used_pct": 31, "window_minutes": 10080, "resets_at": "2026-01-06T00:00:00+00:00"}
+      ],
+      "credits": {"unlimited": false, "enabled": false, "limit_reached": false, "summary": "Extra usage: off"},
+      "note": "Local cache is 1h45m old"
+    },
+    {
+      "id": "agy-work",
+      "label": "agy-work",
+      "provider": "agy",
+      "source": "snapshot",
+      "plan": "Team",
+      "observed_at": "2026-01-01T12:00:00+00:00",
+      "windows": [
+        {"id": "gemini-5h", "label": "Gemini (5h)", "kind": "session", "used_pct": 25, "resets_at": "2026-01-01T15:45:00+00:00"},
+        {"id": "gemini-weekly", "label": "Gemini (Weekly)", "kind": "weekly", "used_pct": 40, "resets_at": "2026-01-07T12:00:00+00:00"}
+      ],
+      "credits": {"unlimited": false, "has_credits": true, "balance": "120", "limit_reached": false, "reset_credits": 1, "summary": "AI credits: 120 · 1 banked reset"}
+    },
+    {
+      "id": "codex-work",
+      "label": "codex-work",
+      "provider": "codex",
+      "source": "snapshot",
+      "plan": "Business",
+      "observed_at": "2026-01-01T12:00:00+00:00",
+      "windows": [
+        {"id": "session", "label": "5h Limit", "kind": "session", "used_pct": 54, "window_minutes": 300, "resets_at": "2026-01-01T16:00:00+00:00"},
+        {"id": "weekly", "label": "7d Weekly", "kind": "weekly", "used_pct": 29, "window_minutes": 10080, "resets_at": "2026-01-06T12:00:00+00:00"}
+      ],
+      "credits": {"unlimited": true, "has_credits": true, "limit_reached": false, "summary": "Unlimited credits"}
+    }
+  ]
 }

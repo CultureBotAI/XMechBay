@@ -29,7 +29,7 @@ SPEC.loader.exec_module(DASH)
 
 class DashboardSyntaxAndSecurityTests(unittest.TestCase):
     def test_all_skill_scripts_parse_as_python39(self):
-        for name in ("fleet_collect.py", "fleet_view.py", "fleet_status.py", "fleet_excel.py", "fleet_dashboard.py"):
+        for name in ("fleet_collect.py", "fleet_view.py", "fleet_status.py", "fleet_excel.py", "fleet_usage.py", "fleet_dashboard.py"):
             with self.subTest(script=name):
                 ast.parse((SCRIPTS / name).read_text(), feature_version=(3, 9))
 
@@ -3200,6 +3200,172 @@ function boot(src, storageMap, fetchImpl, selectionFactory = null) {
         )
         self.assertIsNone(default_enriched["tmux_socket"])
         self.assertEqual(default_enriched["target_short"], "%0")
+
+    def test_top_usage_strip_snapshot_payload_attention_and_client_dom(self):
+        reports, meta = DASH.collect_dashboard_reports(snapshot_path=ROOT / "examples/fleet-snapshot.json")
+        self.assertEqual(
+            [a["id"] for a in meta["usage_accounts"]],
+            ["claude-work", "claude-personal", "agy-work", "codex-work"],
+        )
+        payload = DASH.build_dashboard_payload(
+            reports,
+            mode=meta["mode"],
+            usage_accounts=meta["usage_accounts"],
+        )
+        self.assertEqual(payload["stats"]["usage_summary"]["total"], 4)
+        self.assertEqual(payload["stats"]["usage_summary"]["near_limit"], 1)
+        by_id = {acc["id"]: acc for acc in payload["usage_accounts"]}
+        self.assertEqual(by_id["claude-work"]["windows"][0]["resets_in_text"], "2h 30m")
+        self.assertFalse(by_id["claude-work"]["windows"][0]["reset_elapsed"])
+        self.assertEqual(by_id["claude-personal"]["status"], "near_limit")
+        self.assertEqual(by_id["codex-work"]["credits"]["unlimited"], True)
+
+        # --no-usage / include_usage=False omits usage accounts
+        _, no_usage_meta = DASH.collect_dashboard_reports(
+            snapshot_path=ROOT / "examples/fleet-snapshot.json",
+            include_usage=False,
+        )
+        self.assertEqual(no_usage_meta["usage_accounts"], [])
+
+        # Active at_limit account escalates into stats.attention and escapes XSS payloads
+        xss_usage = [
+            {
+                "id": "claude-work",
+                "label": "claude-work <script>alert(1)</script>",
+                "provider": "claude",
+                "source": "local_cache",
+                "observed_at": "2026-01-01T11:59:00+00:00",
+                "windows": [
+                    {
+                        "id": "session",
+                        "label": "5h Session",
+                        "kind": "session",
+                        "used_pct": 100,
+                        "resets_at": "2026-01-01T15:00:00+00:00",
+                    }
+                ],
+            },
+            {
+                "id": "agy-work",
+                "label": "agy-work",
+                "provider": "agy",
+                "status": "unavailable",
+                "status_label": "No Quota Summary",
+                "tone": "blue",
+                "source": "cli_live",
+                "observed_at": "2026-01-01T12:00:00+00:00",
+                "note": "No quota summary reported by agy (PAYG)",
+                "error": "agy_no_quota_summary",
+            },
+            {
+                "id": "codex-work",
+                "label": "codex-work",
+                "provider": "codex",
+                "source": "cli_live",
+                "plan": "Business",
+                "observed_at": "2026-01-01T12:00:00+00:00",
+                "windows": [],
+                "credits": {"unlimited": True, "has_credits": True, "summary": "Unlimited credits"},
+                "note": "Business plan · Unlimited credits (no fixed window cap reported)",
+            },
+        ]
+        alert_payload = DASH.build_dashboard_payload(reports, mode="snapshot", usage_accounts=xss_usage)
+        usage_alerts = [item for item in alert_payload["stats"]["attention"] if item["kind"] == "account-usage-limit"]
+        self.assertEqual(len(usage_alerts), 1)
+        self.assertEqual(usage_alerts[0]["severity"], "critical")
+
+        doc = DASH.render_dashboard_html(alert_payload, csrf_token="", static_export=True)
+        self.assertNotIn("<script>alert(1)</script>", doc)
+        # Verify #usage-strip appears BEFORE #human-input-banner and #host-cards in HTML template
+        self.assertLess(doc.index('id="usage-strip"'), doc.index('id="human-input-banner"'))
+        self.assertLess(doc.index('id="usage-strip"'), doc.index('id="host-cards"'))
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = re.findall(r"<script>(.*?)</script>", doc, re.S)[0]
+            dom_test = r"""
+const fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const payloadJson = fs.readFileSync(process.argv[3], "utf8");
+function makeNode(tag, init = {}) {
+  const attrs = Object.assign({}, init);
+  return {
+    tagName: String(tag).toUpperCase(),
+    className: init.className || "",
+    textContent: init.textContent || "",
+    value: init.value || "",
+    checked: true,
+    disabled: false,
+    style: {},
+    children: [],
+    classList: { add() {}, remove() {}, contains: () => false },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null,
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener() {},
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren(...cs) { this.children = cs.slice(); },
+  };
+}
+const byId = {
+  "initial-payload": makeNode("script", { textContent: payloadJson }),
+  "mode-badge": makeNode("span"), "stamp-line": makeNode("div"),
+  "btn-update": makeNode("button"), "btn-update-label": makeNode("span"),
+  "select-autorefresh": makeNode("select"), "autorefresh-countdown": makeNode("span"),
+  "link-export": makeNode("a"), "btn-theme": makeNode("button"),
+  "error-toast": makeNode("div"),
+  "usage-strip": makeNode("section"),
+  "human-input-banner": makeNode("section"),
+  "host-cards": makeNode("section"),
+  "fleet-rollup": makeNode("section"), "attention-banner": makeNode("section"),
+  "mac-filters": makeNode("div"), "filter-search": makeNode("input"),
+  "cached-toggle-wrap": makeNode("label"), "toggle-cached": makeNode("input"),
+  "tables-container": makeNode("main"),
+};
+const ctx = vm.createContext({
+  window: { location: { protocol: "http:", hostname: "127.0.0.1" } },
+  document: {
+    documentElement: makeNode("html"), activeElement: null,
+    getElementById: id => byId[id] || makeNode("div"),
+    querySelectorAll: () => [],
+    createElement: t => makeNode(t),
+    createTextNode: s => ({ textContent: String(s) }),
+    addEventListener() {},
+  },
+  setInterval: () => 1,
+  Date, Math, Number, String, Boolean, Array, Object, Set, JSON, RegExp, Error, parseInt, isNaN,
+});
+vm.runInContext(src, ctx);
+const strip = byId["usage-strip"];
+if (strip.style.display !== "grid") throw new Error("expected usage-strip visible grid, got " + strip.style.display);
+if (strip.children.length !== 4) throw new Error("expected 4 usage cards, got " + strip.children.length);
+const ids = strip.children.map(c => c.getAttribute("data-usage-id"));
+if (JSON.stringify(ids) !== JSON.stringify(["claude-work", "claude-personal", "agy-work", "codex-work"])) {
+  throw new Error("unexpected card order: " + JSON.stringify(ids));
+}
+const bars = [];
+(function walk(n) {
+  if (n && typeof n.className === "string" && n.className.startsWith("usage-bar-fill ")) {
+    bars.push(n.className + "@" + (n.getAttribute("style") || ""));
+  }
+  for (const c of (n && n.children) || []) walk(c);
+})(strip);
+if (!bars.includes("usage-bar-fill usage-green@width:42%")) throw new Error("missing claude-work 42% green bar: " + JSON.stringify(bars));
+if (!bars.includes("usage-bar-fill usage-orange@width:88%")) throw new Error("missing claude-personal 88% orange bar: " + JSON.stringify(bars));
+console.log("USAGE_STRIP_DOM_OK");
+"""
+            with tempfile.TemporaryDirectory() as tmp:
+                snap_doc = DASH.render_dashboard_html(payload, csrf_token="", static_export=True)
+                snap_js = re.findall(r"<script>(.*?)</script>", snap_doc, re.S)[0]
+                js_p = Path(tmp) / "client.js"
+                pl_p = Path(tmp) / "payload.json"
+                dr_p = Path(tmp) / "driver.js"
+                js_p.write_text(snap_js, encoding="utf-8")
+                pl_p.write_text(json.dumps(payload), encoding="utf-8")
+                dr_p.write_text(dom_test, encoding="utf-8")
+                proc = subprocess.run([node_bin, str(dr_p), str(js_p), str(pl_p)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+                self.assertIn("USAGE_STRIP_DOM_OK", proc.stdout)
 
 
 if __name__ == "__main__":

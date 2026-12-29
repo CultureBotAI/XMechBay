@@ -58,6 +58,26 @@ Dashboard guarantees:
   snapshot) rows never attempt local `Terminal.app` switching.
 - Coalesces concurrent **Update** clicks into one single-flight collection sweep
   and never opens Excel or sends input to sessions.
+- Displays a top-of-page **Account Usage & Limits** strip (`#usage-strip`,
+  configured via optional `"usage_accounts"` in `.local/fleet-status.json` or
+  auto-discovered locally for `claude-work`, `claude-personal`, `agy-work`, and
+  `codex-work`; pass `--no-usage` or `"usage_accounts": []` to disable) showing
+  colored usage meter bars, window limits, reset countdowns/timestamps, extra
+  usage/credit status, and observation freshness without ever reading
+  credentials, tokens, emails, or calling models:
+  - **Claude profiles (`provider: "claude"`):** read only the local
+    `cachedUsageUtilization` snapshot in `$CLAUDE_CONFIG_DIR/.claude.json` (or
+    `~/.claude.json` for default personal profiles), surfacing 5h/7d/scoped
+    limits, `extra_usage` status, cache age (`fresh`/`aging`/`stale`), and
+    flagging windows whose `resets_at` has already elapsed.
+  - **Antigravity (`provider: "agy"`):** runs read-only `agy usage --json` with
+    a bounded timeout, rendering quota buckets, reset times, credits, and banked
+    resets—or an informational `No Quota Summary` badge when the account plan
+    (e.g. PAYG or Enterprise) reports no bucket summary.
+  - **Codex (`provider: "codex"`):** queries the official local
+    `codex app-server --listen stdio://` `account/rateLimits/read` RPC under the
+    configured `codex_home`, with automatic fallback to the newest local rollout
+    `token_count` `rate_limits` record when offline or unavailable.
 - Detects active turns (`Working`, `🟢 ▶ work`) from dedicated live TUI cues across
   all three CLIs—Codex interruptible status lines (`(<elapsed> · esc to interrupt)`),
   Claude Code active spinners (`✽ … (<elapsed> · tokens)`), foreground bash hints,
