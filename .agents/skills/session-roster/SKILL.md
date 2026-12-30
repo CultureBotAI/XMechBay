@@ -55,7 +55,8 @@ python3 "$R" waiting --add "May PR 57 be merged?"         # and: waiting --clear
 
 - **Ask every session to end its hand-back with a fixed line**, such as
   `IMPORTER READY <full commit>`, and record it as a pattern your own message does not match (the 40
-  hexadecimal digits do that). Without a marker, "finished" and "gave up" look the same.
+  hexadecimal digits do that). The pattern stands for the whole line, and the line has to be in the
+  session's last message. Without a marker, "finished" and "gave up" look the same.
 - **`assign` after the message has arrived**, not when you plan to send it. It refuses while an earlier
   task is open, which is the moment to look at that task first.
 - **`close` after you checked the result**, not when the marker appears. The marker is a claim. Look at the
@@ -69,13 +70,15 @@ python3 "$R" check --brief    # one line when nothing changed; for a timer
 python3 "$R" check --json     # for another program
 ```
 
-Each check compares with the one before it, so use `--no-save` for a look that should not count.
+Each check compares with the one before it, so use `--no-save` for a look that should not count. What
+counts as news: another state, another question or dialog, a new last message of an idle session, a
+restarted agent, a changed checkout or notice. A clock or percentage that only moves on is no news.
 
 | State | What was seen | What to do |
 |---|---|---|
 | Waits for an answer | a permission, question, sign-in, trust or update dialog; or a task is open and the last message ends with a question | First in the report. Answer only what you were given to answer; sign-in and trust belong to the user |
 | in trouble | usage limit, error, sign-in expired, paused goal, agent ended, pane gone, another process in its place | Say which. After a changed process, find out what it is before any input |
-| Says it is finished | idle, and the end marker is on the screen | Check the result, then `close` |
+| Says it is finished | idle, and the end marker is a line of its last message | Check the result, then `close` |
 | Idle, no end marker | idle, although a task is open | Read its last message. It may have stopped early, or asked something in plain text; then it waits for an answer, so report it that way |
 | Working | a running turn, with its time and current step | Leave it. "No visible change for 30 min" is a reason to look, not to interrupt |
 | Free | idle, no task on the roster | Read its last message first: it may ask you something. Then name it, and propose work or say that none is ready |

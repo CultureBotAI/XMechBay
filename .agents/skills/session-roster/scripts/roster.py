@@ -35,7 +35,7 @@ import uuid
 AGENTS = ("claude", "codex", "agy")
 STUCK_MINUTES = 30
 SCROLLBACK = 300
-VERSION = 2
+VERSION = 3
 NBSP = "\xa0"
 
 # The order is the order of the report: what needs somebody first, then work, then free capacity.
@@ -58,25 +58,32 @@ SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 SIGN = re.compile(r"^[│┃\s]*[❯›»>](?=\s|$)")
 RULE = re.compile(r"^[\s│╭╰]*[─━═]{8,}")
 MODE_LINE = re.compile(r"shift\+tab to cycle|\? for shortcuts|(?:auto|plan) mode on|accept edits on|bypass permissions on", re.I)
-MENU_HINT = re.compile(r"\b(?:to submit answer|Enter to (?:select|confirm|submit)|to navigate questions)\b", re.I)
+MENU_HINT = re.compile(r"\b(?:to submit answer|Enter to (?:select|confirm|submit)|to navigate questions|enter Select)\b", re.I)
 CHOICE = re.compile(r"^[│┃\s]*[❯›»>]\s*\d+[.)]\s")
-SPINNER = re.compile(r"^(?:[✻✽✶✳✢·]\s+[A-Z][^…]{0,80}…\s*(?:\(|$)|\*\s+[A-Z][^…]{0,80}…\s*\()")
+# A running turn: Codex "(5m 3s • esc to interrupt)", whatever stands before it; Claude a mark, a text and "…".
+LIVE = re.compile(r"\((?:\d+[dhms]\s*)+[•·]\s*esc to interrupt\b|\besc to interrupt\s*[•·]\s*\d+[dhms]")
+SPINNER = re.compile(r"^(?:[✻✽✶✳✢·]\s+\S.*…\s*(?:\(|$)|\*\s+\S.*…\s*\()")
 SPINNER_ANY = re.compile(r"^\s*(?:[✻✽✶✳✢·*]\s+\S.*…|[⠁-⣿]\s)")
 ELAPSED = re.compile(r"\((?:[^()]*·\s*)?((?:\d+h\s*)?(?:\d+m\s*)?\d+s)\b")
 STEP = re.compile(r"…\s*\(([^·()]*[^·()\d\s][^·()]*?)\s*·\s*(?:\d+h|\d+m|\d+s)")  # the step a plan is at, in Claude's spinner
 DONE = re.compile(r"^[✻✽✶✳✢]\s+\S+ for \d")  # Claude's line below a finished turn
 SAID = re.compile(r"^[⏺•●]\s+(?=\S)")
-# What a program itself prints when a turn ends badly: always at the start of a line, after its mark.
+QUEUED = re.compile(r"^•\s+(?:Queued follow-up|Messages to be submitted)")  # Codex shows waiting messages below its status line
+OUTPUT = re.compile(r"^\s*(?:⎿|└\s|※)")  # output of a tool, or a recap by the program: not the agent's message
+# What a program itself prints when a turn ends badly, with its mark. "⏺" also opens an agent's message, so there only the exact words count.
+OWN, ANY = r"^\s*[■⎿└]\s*", r"^\s*[■⎿└⏺●]\s*"
 STOPPED = (
-    ("interrupted", re.compile(r"^[■⎿└\s]*(?:Interrupted\b|Conversation interrupted)", re.I)),
-    ("usage limit", re.compile(r"^[■⎿└⏺●\s]*(?:You(?:'|’)?(?:ve| have) (?:hit|reached) your\b|You(?:'|’)?(?:re| are) out of\b|Credit balance is too low|"
-                               r"(?:Individual |Weekly |Daily )?(?:quota|usage limit|limit) reached\b)", re.I)),
-    ("sign-in", re.compile(r"^[■⎿└⏺●\s]*(?:Login expired|Invalid API key|Not logged in|Please run /login|OAuth token (?:has )?expired)", re.I)),
-    ("error", re.compile(r"^(?:[■⎿└⏺●\s]*(?:API Error\b|There was a network issue\b|Connection error\b|Request timed out\b)|■\s*\S)", re.I)),
+    ("interrupted", re.compile(OWN + r"(?:Interrupted\b|Conversation interrupted)")),
+    ("usage limit", re.compile(ANY + r"(?:You(?:'|’)?(?:ve| have) (?:hit|reached) your\b|You(?:'|’)?(?:re| are) out of\b|Credit balance is too low)|"
+                               + OWN + r"(?:Goal paused · )?(?:Individual |Weekly |Daily |Session )?(?:quota|usage limit|limit) reached\b", re.I)),
+    ("sign-in", re.compile(ANY + r"(?:Login expired|Invalid API key|Not logged in|Please run /login|OAuth token (?:has )?expired)")),
+    ("error", re.compile(ANY + r"(?:API Error:|Unable to connect to API\b|Prompt is too long\b|Context limit reached\b|Request timed out\b)|^■\s*\S")),
 )
+# Antigravity gives no mark, so there the words must be the last ones.
+LAST_WORDS = (("usage limit", re.compile(r"^\s*(?:Individual|Weekly|Daily) quota reached\b")), ("error", re.compile(r"^\s*There was a network issue connecting\b")))
 NOTICES = (
     (re.compile(r"(\d+)% until auto-compact"), r"context almost full (\1% left)"),
-    (re.compile(r"(\d+)% context left"), r"\1% context left"),
+    (re.compile(r"(?<!\d)(1?\d|2[0-5])% context left"), r"\1% context left"),
     (re.compile(r"used (\d+)% of your [^·\n]{0,40}?limit", re.I), r"\1% of a usage limit used"),
     (re.compile(r"/restart to (?:apply|update)", re.I), "update waits for a restart"),
     (re.compile(r"\b(\d+) (?:background )?(?:shells?|tasks?|agents?) (?:still )?running", re.I), r"\1 background task(s) running"),
@@ -181,84 +188,130 @@ def plain_screen(raw):
         else:
             suggested = False
             out.append(text)
-    # The shared reader knows a footer by the name of the model. Claude Code shows one only with a status line.
+    # The shared reader knows a footer by the name of the model. Claude Code shows one only with some status lines.
     signs = [index for index, text in enumerate(out) if SIGN.match(text)]
-    if signs and not any(READER.MODEL.search(text) for text in out[signs[-1] + 1:]):
-        for index in range(signs[-1] + 1, len(out)):
-            if MODE_LINE.search(out[index]):
-                out.insert(index, "Claude Opus · high")
-                break
+    for index, text in enumerate(out):  # words that the shared reader takes for a state wherever they stand
+        out[index] = text.replace("task(s)", "tasks") if signs and index < signs[-1] else re.sub(r"\s*Update available! Run: .*", "", text)
+    below = out[signs[-1] + 1:] if signs else []
+    rule = next((index for index, text in enumerate(below) if RULE.match(text)), None)
+    if rule is not None and any(MODE_LINE.search(text) for text in below[rule:]) and not any(READER._is_footer(text.strip()) for text in below):
+        out.insert(signs[-1] + rule + 2, "Claude Opus · high")
     return "\n".join(out)
+
+
+def whole_secrets(lines):
+    """The lines without the tokens that the screen has broken over several of them."""
+    text = "\n".join(line.strip() for line in lines)
+    letters, places = list(text), [index for index, letter in enumerate(text) if letter != "\n"]
+    for match in READER.SECRET.finditer("".join(text[index] for index in places)):
+        for index in places[match.start():match.end()]:
+            letters[index] = ""
+        letters[places[match.start()]] = "[secret]"
+    return "".join(letters).split("\n")
+
+
+def digest(lines):
+    """Digest of some lines without the times in them, to see whether something new stands there."""
+    return hashlib.sha256(READER.DURATION.sub("#", " ".join(" ".join(lines).split())).encode()).hexdigest()[:16]
+
+
+def live_line(texts):
+    """The line of a running turn. Plans, output and waiting messages may stand between it and the input box."""
+    for text in reversed(texts):
+        if LIVE.search(text) or SPINNER.match(text):
+            return text
+        if DONE.match(text) or SAID.match(text) and not QUEUED.match(text):
+            break
+    return ""
+
+
+def stop_line(texts):
+    """How the program says that the last turn ended badly: (kind, line). A later message means that it went on."""
+    last = next((text for text in reversed(texts) if not RULE.match(text) and "Error ID" not in text), "")
+    for name, pattern in LAST_WORDS:
+        if pattern.match(last):
+            return name, last
+    for text in reversed(texts):
+        for name, pattern in STOPPED:
+            if pattern.match(text):
+                return name, text
+        if SAID.match(text):
+            break
+    return "", ""
 
 
 def read_screen(raw, agent=""):
     """What a screen says about its session. Every answer is a reading of the screen, not proof."""
     screen = plain_screen(raw)
-    lines = READER._lines(screen)
     view = READER.analyze_session({"agent": agent, "screen": screen})
-    seen = {"state": STATES.get(view["status"], "unknown"), "detail": "", "busy_for": (view["timer"] or {}).get("text", ""),
-            "notices": [], "said": private((view["activity"] or "").split("⎿")[0].strip(), 160), "turn": []}
+    lines, texts, gaps = READER._lines(screen), [], set()  # lines are stripped; texts are the same lines as they stand
+    for line in READER.clean(screen)[-50000:].splitlines()[-160:]:
+        if line.strip():
+            texts.append(line.rstrip())
+        else:
+            gaps.add(len(texts))
+    status = view["status"]
+    seen = {"state": "unknown", "detail": "", "busy_for": "", "notices": [], "said": "", "message": [], "digest": ""}
     for pattern, words in NOTICES:
         match = pattern.search("\n".join(lines[-12:]))
         if match:
             seen["notices"].append(match.expand(words))
-    signs = [index for index, line in enumerate(lines) if READER._is_composer_line(line, lines, index)]
-    box = signs[-1] if signs else None
-    turn = lines[signs[-2] + 1 if len(signs) > 1 else 0:box] if box is not None else []
-    below = lines[box + 1:] if box is not None else lines[-6:]
-    seen["turn"] = turn[-60:]
 
-    if seen["state"] in ("idle", "unknown"):
-        spinner = None
-        for line in reversed(turn):  # a plan or a list of helpers may stand between the spinner and the input box
-            if SPINNER.match(line):
-                spinner = line
-            if spinner or SAID.match(line):
-                break
-        if MENU_HINT.search("\n".join(below)) or box is None and any(CHOICE.match(line) for line in lines[-16:]):
-            seen["state"] = "answer"
-        elif spinner or any(re.search(r"(?:^|·\s*)esc to interrupt\b", line) for line in below) or "task-present" in view["flags"]:
-            seen["state"] = "working"
-    if seen["state"] == "answer":
+    signs = [index for index, line in enumerate(lines) if READER._is_composer_line(line, lines, index)]
+    box = signs[-1] if signs and not any(SAID.match(text) for text in texts[signs[-1] + 1:]) else None
+    end = len(texts) if box is None else box
+    asked = [index for index in range(end) if re.match(r"[❯›](?:\s|$)", texts[index]) or index in signs and texts[index].startswith(">")]
+    start = asked[-1] + 1 if asked else 0
+    said = [index for index in range(start, end) if SAID.match(texts[index])]
+    if said:
+        message = texts[said[-1]:end]
+    else:  # no marks: the operator's message ends at the first empty line
+        message = texts[next((index for index in sorted(gaps) if asked and start <= index < end), start):end]
+    cut = next((index for index, text in enumerate(message) if OUTPUT.match(text)), len(message))
+    seen["message"] = message = [text for text in message[:cut] if not DONE.match(text) and not RULE.match(text)]
+    seen["digest"] = digest(message)
+    below = lines[end + 1:] if box is not None else lines[-6:]
+
+    live = live_line(texts[:end])
+    # Codex puts a dialog in the place of its status line, so beside that line only the text of a waiting message looks like one.
+    waiting = live and any(QUEUED.match(text) for text in texts[-40:]) and "to answer" not in " ".join(below)
+    if STATES.get(status) == "answer" and not waiting or MENU_HINT.search("\n".join(below)) or box is None and any(CHOICE.match(text) for text in texts[-16:]):
         tail = lines[-16:]
         first = next((index for index, line in enumerate(tail) if re.match(r"^(?:[❯›»>]\s*)?(?:1[.)]\s|(?:Yes|Allow)\b)", line)), len(tail))
-        asked = [line for line in tail[max(0, first - 4):first] if re.search(r"\w", line) and not SIGN.match(line)
+        words = [line for line in tail[max(0, first - 4):first] if re.search(r"\w", line) and not SIGN.match(line)
                  and not MODE_LINE.search(line) and not READER._is_footer(line)]
-        word = view["status"].lower().replace("-prompt", "") if STATES.get(view["status"]) == "answer" else "question"
-        if word == "question" and re.search(r"\b(?:log ?in|sign[ -]in)\b", " ".join(asked), re.I):
-            word = "sign-in"
-        seen["detail"] = private(word + (": " + " / ".join(asked) if asked else ""))
-        return seen
-    if seen["state"] == "working":
-        near = " ".join(lines[-40:])
-        step, elapsed = STEP.search(near), [ELAPSED.search(line) for line in turn if SPINNER.match(line)]
-        if step:
-            seen["said"] = private(step.group(1).strip(), 160)
-        if not seen["busy_for"] and elapsed and elapsed[-1]:
-            seen["busy_for"] = elapsed[-1].group(1)
-        return seen
-    if seen["state"] == "trouble":
-        seen["detail"] = view["status"]
+        kind = status.lower().replace("-prompt", "") if STATES.get(status) == "answer" else "question"
+        if kind == "question" and re.search(r"\b(?:log ?in|sign[ -]in)\b", " ".join(words), re.I):
+            kind = "sign-in"
+        seen.update(state="answer", detail=private(kind + (": " + " / ".join(whole_secrets(words)) if words else "")), digest=digest(texts[said[-1] if said else -40:]))
         return seen
 
-    for line in reversed(turn):  # the program's own last word on a turn; a later message means that it went on
-        name = next((name for name, pattern in STOPPED if pattern.match(line)), "")
-        if name == "interrupted":
-            seen["notices"].append("its last turn was interrupted")
-        elif name:
-            seen.update(state="trouble", detail=private("%s: %s" % (name, line.strip("■⎿└⏺● "))))
-            return seen
-        if name or SAID.match(line):
-            break
+    if live or status == "Working" or any(re.search(r"(?:^|·\s*)esc to interrupt\b", line) for line in below):
+        step, elapsed = STEP.search(" ".join(lines[-40:])), ELAPSED.search(live)
+        seen.update(state="working", said=private(step.group(1).strip() if step and "esc to" not in step.group(1) else (view["activity"] or "").split("⎿")[0].strip(), 160),
+                    busy_for=elapsed.group(1) if elapsed else (view["timer"] or {}).get("text", ""))
+        return seen
+    kind, line = stop_line(texts[start:end])
+    if kind == "interrupted":
+        seen["notices"].append("its last turn was interrupted")
+    elif kind:
+        seen.update(state="trouble", detail=private("%s: %s" % (kind, line.strip("■⎿└⏺● "))))
+        return seen
+    if STATES.get(status) in ("working", "trouble") or "task-present" in view["flags"]:  # a goal, or work in the background
+        seen.update(state=STATES.get(status, "working"), detail=status, busy_for=(view["timer"] or {}).get("text", ""), said=private(view["activity"] or "", 160))
+        return seen
+    if box is None or not (STATES.get(status) == "idle" or "draft" in view["flags"]):
+        return seen
+
+    seen["state"] = "idle"
     if "draft" in view["flags"]:
-        seen["state"] = "idle"
         seen["notices"].append("unsent text in the input box" if "\x1b" in raw else "text in the input box, maybe only a suggestion")
-    if view["status"] == "Goal achieved":
+    if status == "Goal achieved":
         seen["notices"].append("its goal is reported as achieved")
-    if seen["state"] == "idle":  # a question or request in plain text at the end of the last message
-        asks = re.findall(r"[^.?!]*\?(?=[\s\"')*]|$)", " ".join(line for line in turn if not DONE.match(line))[-400:])
-        end = " ".join([line for line in turn if not DONE.match(line)][-3:])
-        seen["detail"] = private(view.get("agent_message") or (asks[-1].strip() if asks and asks[-1].strip() in end else ""))
+    # a question or request in plain text at the end of the message
+    asks = re.findall(r"[^.?!]*\?(?=[\s\"')*]|$)", " ".join(whole_secrets(message))[-400:])
+    ending = " ".join(line.strip() for line in message[-3:])
+    seen["detail"] = private(view.get("agent_message") or (asks[-1].strip() if asks and asks[-1].strip() in ending else ""))
     return seen
 
 
@@ -271,12 +324,13 @@ def fingerprint(raw):
 
 
 def marker_shown(lines, marker):
-    """Does a line end with the marker? The screen may break the line, also inside a word."""
+    """Is a line of the message the marker, and nothing else? The screen may break the line, also inside a word."""
+    pattern = re.compile(marker)
     for start in range(len(lines)):
         for glue in (" ", ""):
             for size in (1, 2, 3):
-                text = glue.join(line.strip() for line in lines[start:start + size])
-                if any(not text[match.end():].strip(" .!\x60*'\")]") for match in re.finditer(marker, text)):
+                text = glue.join(line.strip(" ⏺•●*`") for line in lines[start:start + size])
+                if pattern.fullmatch(text) or pattern.fullmatch(text.rstrip(" .!*`")):
                     return True
     return False
 
@@ -285,14 +339,14 @@ def marker_shown(lines, marker):
 
 TMUX_LINE = "#{pane_pid}|#{pane_dead}|#{pane_id}|#{session_name}:#{window_name}|#{pane_current_path}"
 PREPARE = "PATH=$PATH:/opt/homebrew/bin:/usr/local/bin; LC_ALL=en_US.UTF-8; export PATH LC_ALL\n"
-# No index rewrite, no transport and no file-monitor program: looking at a checkout must not start or change anything.
+# No index rewrite, no transport, no file-monitor program. (A clean filter that a checkout configures can still run.)
 GIT = "git --no-optional-locks -c protocol.allow=never -c core.fsmonitor=false -C "
 GONE = re.compile(r"can.t find (?:pane|window|session)|no server running|error connecting to .*No such file|can.t get (?:window|tab)", re.I)
 TERMINAL_SCRIPT = """on run argv
 tell application "Terminal"
 set w to window id ((item 1 of argv) as integer)
-set t to tab ((item 2 of argv) as integer) of w
-return (tty of t) & linefeed & (contents of t)
+set n to (item 2 of argv) as integer
+return (tty of tab n of w) & linefeed & (contents of tab n of w)
 end tell
 end run"""
 
@@ -355,7 +409,7 @@ def run_on(host, script, timeout=60):
             del parts[name]  # cut off; the parts before it are whole
         if len(parts) < 2:
             reason = clean(errors.decode("utf-8", "replace")).strip().splitlines()
-            raise Problem(private(reason[-1]) if reason else ended)
+            raise Problem(private(re.sub(r"[\w.+-]+@(?=[\w-])", "", reason[-1])) if reason else ended)
     return {key: "\n".join(value) for key, value in parts.items()}
 
 
@@ -437,7 +491,7 @@ def place(session):
 
 def judge(session, seen, before, moment):
     """The state of a session from its screen, its process and its task in the roster."""
-    task, detail = session.get("task"), ""
+    task, detail, last_words = session.get("task"), "", ""
     row: Dict[str, Any] = {
         "name": session["name"], "group": "unknown", "text": "", "said": "", "notices": [], "print": "",
         "folder": os.path.basename(seen.get("cwd", "").rstrip("/")), "agent_pid": seen.get("agent_pid"), "added": session.get("added", ""),
@@ -456,6 +510,7 @@ def judge(session, seen, before, moment):
         if session.get("agent_pid") and seen.get("agent_pid") and seen["agent_pid"] != session["agent_pid"]:
             row["notices"].append("the agent was restarted since it was added")
         state, detail = view["state"], view["detail"]
+        last_words = view["digest"] if state in ("answer", "trouble", "idle") else ""
         if state == "working":
             row.update(group="working", text="Working" + (" for " + view["busy_for"] if view["busy_for"] else ""))
             if not task:
@@ -465,7 +520,7 @@ def judge(session, seen, before, moment):
         elif state == "trouble":
             row.update(group="trouble", text=detail)
         elif state == "idle":
-            done = bool(task and task.get("done_marker") and marker_shown(view["turn"], task["done_marker"]))
+            done = bool(task and task.get("done_marker") and marker_shown(view["message"], task["done_marker"]))
             if task and detail and not done:
                 row.update(group="answer", text="Waits for an answer (its last message: %s)" % detail)
             else:
@@ -475,8 +530,8 @@ def judge(session, seen, before, moment):
                     row["notices"].append("its last message asks: " + detail)
         else:
             row["text"] = "The screen shows neither work nor an empty input box"
-    keep = row["text"] if row["group"] == "trouble" else detail if row["group"] == "answer" else ""
-    row["key"] = [row["group"], task.get("since") if task else "", place(session), re.sub(r"\d+", "#", keep)]
+    keep = READER.DURATION.sub("#", row["text"]) if row["group"] in ("answer", "trouble") else ""
+    row["key"] = [row["group"], task.get("since") if task else "", place(session), keep + " " + last_words]
     old = (before or {}).get(session["name"]) or {}
     if old.get("added") != row["added"]:
         old = {}  # another session under an old name
@@ -490,7 +545,7 @@ def judge(session, seen, before, moment):
     row["seen"] = stamp(moment) if row["group"] != "unknown" else last["seen"] if last else ""
     if row["group"] == "unknown" and last:
         row["known"] = {key: value for key, value in last.items() if key != "known"}
-    row["still"] = old["still"] if row["print"] and old.get("print") == row["print"] else stamp(moment)
+    row["still"] = last["still"] if last and row["print"] and last["print"] == row["print"] else stamp(moment)
     if row["group"] == "working" and (moment - parse_time(row["still"])).total_seconds() >= STUCK_MINUTES * 60:
         row["notices"].append("no visible change for " + span(row["still"], moment) + ", maybe stuck")
     return row
@@ -534,7 +589,7 @@ def changes(rows, before, trees=None, trees_before=None):
         if old["group"] != row["group"]:
             out.append("%s: %s -> %s" % (row["name"], words[old["group"]], words[row["group"]]))
         elif old["key"][3] != row["key"][3]:
-            out.append("%s: still %s, but now: %s" % (row["name"], words[row["group"]], row["text"]))
+            out.append("%s: still %s, with %s" % (row["name"], words[row["group"]], "a new last message" if row["group"] in IDLE else "something new: " + row["text"]))
         if old.get("agent_pid") and row["agent_pid"] and old["agent_pid"] != row["agent_pid"]:
             out.append("%s: the agent was restarted" % row["name"])
     names = {row["name"] for row in rows}
@@ -687,15 +742,19 @@ def command_check(args, path):
     rows = [judge(session, found[session["name"]], before, moment) for session in roster["sessions"]]
     changed = changes(rows, before, trees, last.get("checkouts"))
     text, counts = headline(rows)
-    if not args.no_save:
-        write_private(saved, {"version": VERSION, "at": stamp(moment), "rows": {row["name"]: row for row in rows}, "checkouts": trees})
+    noted = [[re.sub(r"\d+", "#", " ".join(row["notices"])) for row in which] for which in (rows, [(before or {}).get(row["name"], {"notices": []}) for row in rows])]
     if args.json:
         print(json.dumps({"at": stamp(moment), "headline": text, "counts": counts, "rows": rows, "changes": changed, "checkouts": trees,
                           "waiting_on_owner": roster.get("waiting_on_owner", [])}, indent=2, ensure_ascii=False))
-    elif args.brief and before and not changed and [row["notices"] for row in rows] == [before[row["name"]]["notices"] for row in rows]:
+    elif args.brief and before and not changed and noted[0] == noted[1]:
         print("%s No change since %s." % (text, last["at"]))
     else:
         print(markdown(roster, rows, trees, changed, moment, last.get("at", "")))
+    if not args.no_save and not args.snapshot:  # a snapshot is not the sessions, so the next check must not be compared with it
+        try:
+            write_private(saved, {"version": VERSION, "at": stamp(moment), "rows": {row["name"]: row for row in rows}, "checkouts": trees})
+        except OSError as error:
+            raise Problem("this observation could not be saved, so the next check cannot be compared with it: %s" % error.strerror)
 
 
 def command_discover(args, path):
@@ -748,7 +807,8 @@ def add_session(args, roster):
     if not seen["agent_pid"]:
         raise Problem("%s cannot be added: no claude, codex or agy runs there" % args.session)
     for other in roster["sessions"]:
-        if other["host"] == args.host and other.get("agent_pid") == seen["agent_pid"]:
+        if other["host"] == args.host and (other.get("agent_pid") == seen["agent_pid"] or all(
+                other.get(key) == session.get(key) for key in ("pane", "socket", "window", "tab"))):
             raise Problem("%s cannot be added: %s is this session already" % (args.session, other["name"]))
     session.update(agent=seen["agent"], pid=seen["pid"], agent_pid=seen["agent_pid"], added=dt.datetime.now(dt.timezone.utc).isoformat())
     roster["sessions"].append(session)
@@ -859,7 +919,7 @@ def parser():
     p.add_argument("session")
     p.add_argument("what")
     p.add_argument("--ref", help="issue or pull request")
-    p.add_argument("--done-marker", help="pattern of the line that ends the hand-back; must not match the message you sent")
+    p.add_argument("--done-marker", help="pattern for the whole line that ends the hand-back; see SKILL.md")
     p.add_argument("--next", help="what follows when it is done")
     p.add_argument("--offline", action="store_true", help="do not look at the screen for the marker")
     p = command("close", "close a task after you checked its result")
@@ -875,7 +935,7 @@ def parser():
     p = command("check", "read every session and report")
     p.add_argument("--json", action="store_true")
     p.add_argument("--brief", action="store_true", help="one line when nothing changed")
-    p.add_argument("--no-save", action="store_true", help="do not keep this observation as the last one")
+    p.add_argument("--no-save", action="store_true", help="do not keep this observation as the last one (never kept with --snapshot)")
     p.add_argument("--snapshot", help="read the screens from this file, not from the sessions")
     p.add_argument("--now", help=argparse.SUPPRESS)
     return top
@@ -890,7 +950,7 @@ def main(argv=None):
     path = Path(chosen).expanduser() if chosen else None
     try:
         {"check": command_check, "discover": command_discover}.get(args.command, command_edit)(args, path)
-    except Problem as error:
+    except (Problem, OSError) as error:
         print("roster: %s" % error, file=sys.stderr)
         return 1
     return 0

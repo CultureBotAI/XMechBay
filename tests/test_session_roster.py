@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -81,6 +82,8 @@ class ScreenTests(unittest.TestCase):
                 ("approval", "┃ helper needs approval for Bash\n┃ rm -rf build\n┃ ctrl+k approve · alt+j manage" + AGY_BOX),
                 ("approval", "Allow creation of examples/report.md?\n❯ Yes, allow\n  No, deny\n\n  Enter to confirm · Esc to cancel"),
                 ("question: Continue", "Continue with the sandbox off?\n❯ Yes\n  No\n\n  Esc to cancel · Enter to confirm"),
+                ("question: ", "❯ plan the fix\n⏺ I have a plan.\n Would you like to proceed?\n\n ❯ 1. Yes, and auto-accept edits\n   2. No, keep planning"),
+                ("question", "? Which branch?\n> main\n  dev\n\n  ↑/↓ Navigate · enter Select"),
                 ("trust", "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No"),
                 ("sign-in", "Select login method:\n❯ 1. Subscription\n  2. Console")):
             with self.subTest(screen):
@@ -110,6 +113,7 @@ class ScreenTests(unittest.TestCase):
 
     def test_more_kinds_of_work(self):
         plan = "✶ Fixing… (26m 4s · ↓ 12.1k tokens)\n  ⎿  ✔ one\n" + "     ◻ another\n" * 12
+        codex = "› look\n\n• Working (5m 3s • esc to interrupt)\n"
         helpers = " · esc to interrupt\n  ● main\n" + "  ○ reviewer  2m 3s · ↓ 20k tokens\n" * 8
         for name, screen in (
                 ("goal of Codex", "• Batch 8 reviewed\n" + CODEX_BOX + " · Pursuing goal (3h 1m)"),
@@ -117,6 +121,12 @@ class ScreenTests(unittest.TestCase):
                 ("helpers in the background", "⏺ Three reviewers run.\n✻ Waiting for 3 background agents to finish\n" + BOX),
                 ("task of Antigravity", "Running validation" + AGY_BOX + " · 1 task(s)"),
                 ("long plan below the spinner", plan + BOX),
+                ("spinner with any text", "⏺ Go.\n✶ pytest on the importer, the exporter and every test that names one of the two formats by name… (26m 4s · ↓ 1k tokens)\n" + BOX),
+                ("message that waits, Claude", "✶ Baking… (26m 4s)\n\n❯ also run the tests\n  Press up to edit queued messages\n" + BOX),
+                ("message that waits, Codex", codex + "\n• Queued follow-up inputs\n  ↳ is it ready ?\n    › 1. Yes, proceed (y)\n" + CODEX_BOX),
+                ("output of two lines", codex + "  └ cd projects/example && pytest\n    tests/test_b.py\n" + CODEX_BOX),
+                ("other words and mark", "◦ Checking the importer (second pass) (1h 3m 9s • esc to interrupt)\n" + CODEX_BOX),
+                ("paused goal, but a running turn", codex + CODEX_BOX + " · Goal paused (/goal resume)"),
                 ("list of helpers below the box", "✶ Baking… (26m 4s · ↓ 12.1k tokens)\n" + BOX + helpers)):
             with self.subTest(name):
                 self.assertEqual(self.state(screen), "working")
@@ -156,6 +166,10 @@ class ScreenTests(unittest.TestCase):
                 ("error: Selected model is at capacity", "■ Selected model is at capacity. Please try a different model.\n" + CODEX_BOX),
                 ("error: stream disconnected", "■ stream disconnected before completion\n" + CODEX_BOX),
                 ("error: There was a network issue", "There was a network issue connecting to the server." + AGY_BOX),
+                ("usage limit: You've hit your usage limit", "■ You've hit your usage limit. Try later.\n" + CODEX_BOX + " · Pursuing goal (3h 1m)"),
+                ("error: API Error: 529", "⏺ API Error: 529 Overloaded\n◎ /goal active (2h)\n" + BOX),
+                ("usage limit: Session limit", "⏺ Work.\n  ⎿  Session limit reached ∙ resets 3pm\n" + BOX),
+                ("error: Unable to connect", "⏺ Unable to connect to API. Check your internet connection\n" + BOX),
                 ("Goal paused", "• Report.\n" + CODEX_BOX + " · Goal paused (/goal resume)")):
             with self.subTest(screen):
                 view = ROSTER.read_screen(screen)
@@ -164,11 +178,20 @@ class ScreenTests(unittest.TestCase):
     def test_ordinary_words_are_not_a_state(self):
         for screen in ("API Error\n" + "⏺ later work\n" * 8 + BOX, "⏺ The client now retries after an API Error.\n" + BOX,
                        "⏺ Test 'rate limit reached' passes.\n" + BOX, "⏺ The function is no longer overloaded.\n" + BOX,
+                       "⏺ API error handling is done.\n" + BOX, "⏺ The client retries at an\n  API Error: from the server.\n" + BOX,
+                       "⏺ The importer goes on after\n  Interrupted downloads.\n" + BOX, "⏺ I closed 3 task(s).\n" + BOX,
+                       "There was a network issue connecting to the server.\nTried again.\nIt is fixed." + AGY_BOX,
+                       CLAUDE_IDLE + "    Update available! Run: brew upgrade example",
                        "⏺ Done. The log says:\n  * Loading records…\n✻ Baked for 3s\n" + BOX,
                        "• Done. A run can be stopped (press esc to interrupt) at any time.\n" + CODEX_BOX,
                        "  ⎿  You've hit your session limit\n❯ go on\n⏺ Done.\n" + BOX):
             with self.subTest(screen):
                 self.assertEqual(self.state(screen), "idle")
+
+    def test_status_lines_without_a_known_model(self):
+        for line in ("[Opus 5.6] example | main | 45%", "main | ctx 45%", "Opus 5.6 · main"):
+            with self.subTest(line):
+                self.assertEqual(self.state("⏺ Done.\n%s\n❯\xa0\n%s\n  %s\n  ⏵⏵ auto mode on (shift+tab to cycle)" % (RULE, RULE, line)), "idle")
 
     def test_unreadable_screens_are_not_called_idle(self):
         for screen in ("", "\n\n", "$ ls\nexample.txt", "Loading"):
@@ -184,28 +207,40 @@ class ScreenTests(unittest.TestCase):
         self.assertIn("Requesting permission for: tool", detail)
         self.assertNotIn(secret, detail)
         self.assertNotIn("sample.person", detail)
+        for cut in (10, 25, 39):  # the screen breaks the line inside the token
+            detail = ROSTER.read_screen(asked.replace(secret, secret[:cut] + "\n" + secret[cut:]))["detail"]
+            self.assertIn("[secret]", detail)
+            self.assertFalse(secret[:cut] in detail or secret[cut:] in detail, detail)
 
 
 class JudgeTests(unittest.TestCase):
     task = {"what": "Fix it", "done_marker": "WORK READY [0-9a-f]{40}", "since": "2026-01-05T09:00:00Z"}
 
     def test_idle_depends_on_the_task_and_its_end_marker(self):
-        ready = "⏺ Pushed.\n  WORK READY 0123456789abcdef0123456789abcdef01234567\n" + CLAUDE_IDLE
+        ready = "⏺ Pushed.\n  WORK READY 0123456789abcdef0123456789abcdef01234567\n✻ Baked for 3m 12s · done 9:41 AM\n" + BOX
         self.assertEqual(judged(CLAUDE_IDLE)["group"], "free")
         self.assertEqual(judged(CLAUDE_IDLE, self.task)["group"], "stopped")
         self.assertEqual(judged(ready, self.task)["group"], "finished")
         self.assertEqual(judged(ready.replace("cdef0123", "cdef\n  0123"), self.task)["group"], "finished")
         self.assertEqual(judged(ready.replace("READY 0", "READY\n  0"), self.task)["group"], "finished")
+        self.assertEqual(judged("⏺ Pushed.\n  `WORK READY %s`.\n%s" % ("a" * 40, BOX), self.task)["group"], "finished")
 
     def test_the_instruction_itself_is_not_the_end_marker(self):
         asked = "❯ End with WORK READY <full commit>\n" + CLAUDE_IDLE
         self.assertEqual(judged(asked, self.task)["group"], "stopped")
 
-    def test_only_the_last_turn_can_carry_the_end_marker(self):
-        ready = "WORK READY " + "a" * 40
-        for name, screen in (("before a later message", "⏺ Pushed.\n  %s\n❯ The test still fails.\n⏺ I cannot reproduce it.\n%s" % (ready, BOX)),
+    def test_only_a_line_of_the_last_message_can_be_the_end_marker(self):
+        ready, stop = "WORK READY " + "a" * 40, "⏺ I cannot reproduce it and stopped.\n" + BOX
+        for name, screen in (("before a later message", "⏺ Pushed.\n  %s\n❯ The test still fails.\n%s" % (ready, stop)),
+                             ("before a numbered message", "⏺ Pushed.\n  %s\n❯ 1. No, two tests fail\n  2. Fix them\n%s" % (ready, stop)),
+                             ("quoted by the operator", "❯ I looked at\n  %s\n  Two tests fail.\n%s" % (ready, stop)),
+                             ("quoted to Antigravity", "> I looked at\n  %s\n\nI cannot reproduce it.%s" % (ready, AGY_BOX)),
                              ("in a draft", "⏺ Stopped.\n%s\n❯ %s\n%s\n  ⏵⏵ auto mode on" % (RULE, ready, RULE)),
-                             ("inside a sentence", "⏺ I will not print %s because two tests fail.\n%s" % (ready, BOX))):
+                             ("in the output of a tool", "❯ go on\n⏺ Bash(cat notes)\n  ⎿  Old:\n     %s\n%s" % (ready, stop)),
+                             ("in the last output", "❯ go on\n⏺ Bash(cat notes)\n  ⎿  Old:\n     %s\n%s" % (ready, BOX)),
+                             ("taken back", "❯ go on\n⏺ %s\n⏺ The push failed after all.\n%s" % (ready, BOX)),
+                             ("inside a sentence", "⏺ I will not print %s because two tests fail.\n%s" % (ready, BOX)),
+                             ("inside a sentence, broken after it", "⏺ I will not print %s\n  because two tests fail.\n%s" % (ready, BOX))):
             with self.subTest(name):
                 self.assertEqual(judged(screen, self.task)["group"], "stopped")
 
@@ -248,6 +283,9 @@ class JudgeTests(unittest.TestCase):
         lost = judged(None, self.task, {"writer": second}, later(20), error="no answer")
         lost = judged(None, self.task, {"writer": lost}, later(30), error="no answer")
         self.assertEqual((lost["group"], ROSTER.lasted(lost, later(30))), ("unknown", "10 min to 20 min"))
+        busy = judged(CLAUDE_BUSY, self.task)
+        unread = judged(None, self.task, {"writer": busy}, later(25), error="no answer")
+        self.assertIn("maybe stuck", judged(CLAUDE_BUSY, self.task, {"writer": unread}, later(50))["notices"][0])
         again = judged(CLAUDE_IDLE, self.task, {"writer": lost}, later(40))
         self.assertEqual(ROSTER.lasted(again, later(40)), "at least 40 min")
         other = judged(CLAUDE_BUSY, self.task, {"writer": lost}, later(40))
@@ -268,6 +306,17 @@ class JudgeTests(unittest.TestCase):
         second = judged("Requesting permission for: rm x\n\nDo you want to proceed?\n> 1. Yes\n  2. No\nesc to cancel", None, {"writer": first}, later(5))
         self.assertIn("rm x", ROSTER.changes([second], {"writer": first})[0])
         self.assertEqual(ROSTER.lasted(second, later(5)), "at most 5 min")
+        for name, one, two, words in (
+                ("other pull request", "Requesting permission for: gh pr merge 57", "Requesting permission for: gh pr merge 58", "merge 58"),
+                ("other change of one file", "Do you want to edit a.py?\n- 1", "Do you want to edit a.py?\n- 2", "something new")):
+            with self.subTest(name):
+                shown = [judged("⏺ Go.\n%s\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel" % asked) for asked in (one, two)]
+                self.assertIn(words, " ".join(ROSTER.changes([shown[1]], {"writer": shown[0]})))
+                self.assertEqual(ROSTER.changes([shown[0]], {"writer": shown[0]}), [])
+        ready = [judged("⏺ WORK READY %s\n%s" % (letter * 40, BOX), self.task) for letter in "ab"]
+        self.assertEqual(ROSTER.changes([ready[1]], {"writer": ready[0]}), ["writer: still finished, to check, with a new last message"])
+        limit = [judged("  ⎿  You've hit your session limit · resets in %s\n%s" % (time, BOX)) for time in ("2h 5m", "1h 50m")]
+        self.assertEqual(ROSTER.changes([limit[1]], {"writer": limit[0]}), [])
         tree, moved = {"branch": "main", "head": "abc", "dirty": 0}, {"branch": "fix", "head": "abc", "dirty": 2}
         self.assertEqual(ROSTER.changes([first], {"writer": first}, {"shared": moved}, {"shared": tree}),
                          ["shared: main at abc, clean -> fix at abc, 2 changed or new files"])
@@ -327,7 +376,7 @@ class FileTests(unittest.TestCase):
         self.assertIn("writer: free -> working", out)
         self.assertIn("Fix the importer (#41)", out)
         self.assertRegex(self.run_main("check", "--brief")[1], r"^1 session: 1 working, 0 idle\. No change since \S+\.\n$")
-        (self.folder / "screen").write_text("READY " + "a" * 40 + "\n" + CLAUDE_IDLE, encoding="utf-8")
+        (self.folder / "screen").write_text("⏺ Pushed.\n  READY " + "a" * 40 + "\n" + BOX, encoding="utf-8")
         self.assertIn("1 finished, to check", self.run_main("check", "--brief")[1])
         self.assertEqual(self.run_main("close", "writer", "--result", "checked")[0], 0)
         self.assertIn("none; last: Fix the importer (#41)", self.run_main("check")[1])
@@ -380,11 +429,15 @@ class FileTests(unittest.TestCase):
         self.assertIn("1 idle (1 free)", self.run_main("check")[1])
         for call in (self.folder / "ssh-calls").read_text().splitlines():
             self.assertEqual(call, "ssh -o BatchMode=yes -o ConnectTimeout=12 -o HostKeyAlias=laptop-a.example laptop-a sh -s")
-        self.fake("ssh", "echo 'laptop-a: connection refused' >&2; exit 255")
-        self.assertIn("laptop cannot be read: laptop-a: connection refused", self.run_main("check")[1])
+        self.fake("ssh", "echo 'somebody%slaptop-a: Permission denied' >&2; exit 255" % "@")
+        out = self.run_main("check")[1]
+        self.assertIn("laptop cannot be read: laptop-a: Permission denied", out)
+        self.assertNotIn("somebody", out)
 
     def test_one_place_is_one_session(self):
         self.start()
+        self.assertIn("writer is this session already", self.run_main("add", "again", "--pane", "%1")[2])
+        self.fake("ps", "echo '10 1 ttys001 -bash'; echo '19 10 ttys001 claude'")  # the agent was restarted there
         self.assertIn("writer is this session already", self.run_main("add", "again", "--pane", "%1")[2])
         self.run_main("check", "--now", "2026-01-05T10:00:00Z")
         self.run_main("remove", "writer")
@@ -409,7 +462,26 @@ class FileTests(unittest.TestCase):
         self.run_main("check")
         self.assertIn("No change", self.run_main("check", "--brief")[1])
         (self.folder / "screen").write_text(dialog % "rm x", encoding="utf-8")
-        self.assertIn("but now: Waits for an answer (approval: Requesting permission for: rm x", self.run_main("check", "--brief")[1])
+        self.assertIn("something new: Waits for an answer (approval: Requesting permission for: rm x", self.run_main("check", "--brief")[1])
+        for left in (24, 23):  # a number that only counts on is no news
+            (self.folder / "screen").write_text(CODEX_IDLE + " · %d%% context left" % left, encoding="utf-8")
+            out = self.run_main("check", "--brief")[1]
+        self.assertIn("No change", out)
+
+    def test_what_is_kept_of_a_check(self):
+        self.start()
+        self.run_main("check")
+        saved = self.path.with_name("roster.json.state.json")
+        kept = saved.read_text(encoding="utf-8")
+        snapshot = self.folder / "snapshot.json"
+        snapshot.write_text(json.dumps({"sessions": {"writer": seen(CLAUDE_BUSY)}}), encoding="utf-8")
+        self.assertIn("1 working", self.run_main("check", "--snapshot", str(snapshot))[1])
+        self.assertEqual(saved.read_text(encoding="utf-8"), kept)
+        with mock.patch.object(ROSTER.tempfile, "mkstemp", side_effect=PermissionError(13, "Permission denied")):
+            code, out, err = self.run_main("check")
+        self.assertEqual(code, 1)
+        self.assertIn("1 idle (1 free)", out)
+        self.assertIn("could not be saved", err)
 
     def test_checkouts(self):
         self.start()
@@ -437,7 +509,7 @@ class FileTests(unittest.TestCase):
         self.run_main("check")
         saved = self.path.with_name("roster.json.state.json")
         whole = saved.read_text(encoding="utf-8")
-        for text in (whole[:40], "[]", '{"rows": []}', whole.replace('"version": 2', '"version": 1'), whole.replace('"group": "free"', '"group": "idle"')):
+        for text in (whole[:40], "[]", '{"rows": []}', whole.replace('"version": 3', '"version": 2'), whole.replace('"group": "free"', '"group": "idle"')):
             with self.subTest(text[:60]):
                 saved.write_text(text, encoding="utf-8")
                 code, out, err = self.run_main("check")
@@ -449,14 +521,20 @@ class FileTests(unittest.TestCase):
 
     def test_edits_at_the_same_time_are_all_kept(self):
         self.start()
-        self.fake("ps", "sleep 1; echo '10 1 ttys001 -bash'; echo '11 10 ttys001 claude'; echo '12 1 ttys002 codex'")
+        self.fake("ps", "touch '%s/asked'; sleep 2; echo '10 1 ttys001 -bash'; echo '12 1 ttys002 codex'" % self.folder)
+        self.fake("tmux", "[ $1 = display-message ] && echo '12|0|%2|work:reviewer|projects/example'; exit 0")
         command = [sys.executable, "-B", str(SCRIPT), "--roster", str(self.path)]
-        many = [["assign", "writer", "Fix it"]] + [["waiting", "--add", "Question %d" % number] for number in range(6)]
+        slow = subprocess.Popen(command + ["add", "reviewer", "--pane", "%2"], stdout=subprocess.DEVNULL)
+        while not (self.folder / "asked").exists():  # now the slow command has read the roster and waits for the host
+            self.assertIsNone(slow.poll())
+            time.sleep(0.05)
+        many = [["assign", "writer", "Fix it"]] + [["waiting", "--add", "Question %d" % number] for number in range(4)]
         running = [subprocess.Popen(command + more, stdout=subprocess.DEVNULL) for more in many]
-        self.assertEqual([process.wait() for process in running], [0] * len(many))
+        self.assertEqual([process.wait() for process in running + [slow]], [0] * (len(many) + 1))
         roster = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(roster["waiting_on_owner"]), ["Question %d" % number for number in range(6)])
+        self.assertEqual([session["name"] for session in roster["sessions"]], ["writer", "reviewer"])
         self.assertEqual(roster["sessions"][0]["task"]["what"], "Fix it")
+        self.assertEqual(sorted(roster["waiting_on_owner"]), ["Question %d" % number for number in range(4)])
 
     def test_waiting_list_and_mistakes(self):
         self.assertIn("there is no roster", self.run_main("check")[2])
@@ -508,7 +586,7 @@ class ReadOnlyTests(unittest.TestCase):
                 self.assertTrue(any(re.fullmatch(pattern, line) for pattern in patterns))
         self.assertEqual(re.findall(r"^(?:tell|set|get|return|do|make|open|close|activate|launch|run)\b[^\n]*", inside, re.M), [
             "tell application \"Terminal\"", "set w to window id ((item 1 of argv) as integer)",
-            "set t to tab ((item 2 of argv) as integer) of w", "return (tty of t) & linefeed & (contents of t)"])
+            "set n to (item 2 of argv) as integer", "return (tty of tab n of w) & linefeed & (contents of tab n of w)"])
 
     def test_the_program_has_no_way_to_type_or_start(self):
         source = SCRIPT.read_text(encoding="utf-8")
