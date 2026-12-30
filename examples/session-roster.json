@@ -60,7 +60,7 @@
       "task": {
         "what": "Survey the dependencies",
         "ref": "#39",
-        "done_marker": "SURVEY DONE",
+        "done_marker": "SURVEY DONE \\d+ packages",
         "next": "choose the upgrade",
         "since": "2026-01-05T08:30:00Z"
       }

@@ -42,7 +42,7 @@ guide](docs/publication-migration.md) and install the local publication guard.
 Python 3.10 or later is required for the general script suite; `fleet-session-status`
 (`fleet_collect.py`, `fleet_view.py`, `fleet_status.py`, `fleet_dashboard.py`),
 `fleet-ops` (`fleet_ops.py`, `host_resources_probe.py`), `mech-work-priority`
-(`mech_work_priority.py`), and the tmp-state guard
+(`mech_work_priority.py`), `session-roster` (`roster.py`), and the tmp-state guard
 (`tmp_state_guard.py`, `install_tmp_state_guard.py`) also run on Python 3.9
 (stock macOS `/usr/bin/python3`) using the standard library alone. Optional
 `.xlsx` workbook export in `scripts/fleet-status.sh` uses `XlsxWriter`

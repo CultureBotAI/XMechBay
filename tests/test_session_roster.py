@@ -88,6 +88,9 @@ class ScreenTests(unittest.TestCase):
                 ("question: Which branch should I use?", held + "  Which branch should I use?\n  › 1. main\n    2. dev\n    enter submit   ⌃] skip   ⇧→ main prompt"),
                 ("question: Which branch should I use?", held + "  Which branch should I use?\n  › 1. main\n    2. dev\n    enter submit   ⌃] skip\n" + CODEX_BOX),
                 ("question", held + "  ? Which branch should I use?\n    ⇧← to answer\n" + CODEX_BOX),
+                ("approval: Reviewing 1 approval request", held + "  ↳ also check the tests\n\n• Reviewing 1 approval request (1m 2s • esc to interrupt)\n" + CODEX_BOX),
+                ("question: Which branch should I use?", held + "  ? Which branch should I use?\n    ⇧← to\n    answer\n" + CODEX_BOX),
+                ("question: 5 questions", "› look\n\n• Ran the tests\n  + 1 line\n\n• Working (5m 3s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 5 questions\n    ⇧← to answer\n" + CODEX_BOX),
                 ("trust", "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No"),
                 ("sign-in", "Select login method:\n❯ 1. Subscription\n  2. Console")):
             with self.subTest(screen):
@@ -130,6 +133,9 @@ class ScreenTests(unittest.TestCase):
                 ("spinner with any text", "⏺ Go.\n✶ pytest on the importer, the exporter and every test that names one of the two formats by name… (26m 4s · ↓ 1k tokens)\n" + BOX),
                 ("message that waits, Claude", "✶ Baking… (26m 4s)\n\n❯ also run the tests\n  Press up to edit queued messages\n" + BOX),
                 ("message that waits, Codex", codex + "\n• Queued follow-up inputs\n  ↳ is it ready ?\n    › 1. Yes, proceed (y)\n" + CODEX_BOX),
+                ("message that waits, with its key hint", codex + "\n• Queued follow-up inputs\n  ↳ make sure to answer issue 5\n    ⇧← edit last queued message\n" + CODEX_BOX),
+                ("status line broken by a narrow pane", "• Go.\n\n◦ Running pytest on the importer (5m 3s • esc\nto interrupt)\n" + CODEX_BOX),
+                ("spinner broken by a narrow pane", "⏺ Go.\n✶ Running the long step name that wraps\n  before its end… (2m 14s)\n" + BOX),
                 ("output of two lines", codex + "  └ cd projects/example && pytest\n    tests/test_b.py\n" + CODEX_BOX),
                 ("other words and mark", "◦ Checking the importer (second pass) (1h 3m 9s • esc to interrupt)\n" + CODEX_BOX),
                 ("paused goal, but a running turn", codex + CODEX_BOX + " · Goal paused (/goal resume)"),
@@ -178,6 +184,10 @@ class ScreenTests(unittest.TestCase):
                 ("error: API Error: Unable to connect to API", "⏺ Pushed.\n  Ran 5 shell commands\n∷ API Error: Unable to connect to API: certificate verification\n  failed. If it is a\n"
                                                                "  proxy, see the documentation\n  new task? /clear to save 141.5k … · ✘ Auto-update failed\n" + BOX),
                 ("error: Unable to connect", "⏺ Unable to connect to API. Check your internet connection\n" + BOX),
+                ("error: API Error (529)", "  ⎿  API Error (529) overloaded\n" + BOX),
+                ("error: API Error (529)", "⏺ API Error (529) overloaded\n" + BOX),
+                ("error: Connection error", "∷ Connection error\n" + BOX),
+                ("usage limit: Individual quota", "Individual quota reached. Resets in 3h.\nRun /usage for details." + AGY_BOX),
                 ("Goal paused", "• Report.\n" + CODEX_BOX + " · Goal paused (/goal resume)")):
             with self.subTest(screen):
                 view = ROSTER.read_screen(screen)
@@ -192,6 +202,7 @@ class ScreenTests(unittest.TestCase):
                        CLAUDE_IDLE + "    Update available! Run: brew upgrade example",
                        "⏺ Done.\n∷ Compacted while idle, before the prompt cache expired\n" + BOX,
                        "⏺ Done. The log says:\n  * Loading records…\n✻ Baked for 3s\n" + BOX,
+                       "• Audit of the pattern:\n  Working (5m 3s • esc to interrupt)\n  All tests passed.\n" + CODEX_BOX,
                        "• Done. A run can be stopped (press esc to interrupt) at any time.\n" + CODEX_BOX,
                        "  ⎿  You've hit your session limit\n❯ go on\n⏺ Done.\n" + BOX):
             with self.subTest(screen):
@@ -203,7 +214,7 @@ class ScreenTests(unittest.TestCase):
                 self.assertEqual(self.state("⏺ Done.\n%s\n❯\xa0\n%s\n  %s\n  ⏵⏵ auto mode on (shift+tab to cycle)" % (RULE, RULE, line)), "idle")
 
     def test_unreadable_screens_are_not_called_idle(self):
-        for screen in ("", "\n\n", "$ ls\nexample.txt", "Loading"):
+        for screen in ("", "\n\n", "$ ls\nexample.txt", "Loading", "Build log\n> Note: it ended before the prompt", "Python 3.9\n>>> x = 1", "$ cat <<X\n> echo test"):
             with self.subTest(screen):
                 self.assertEqual(self.state(screen), "unknown")
 
@@ -220,6 +231,31 @@ class ScreenTests(unittest.TestCase):
             detail = ROSTER.read_screen(asked.replace(secret, secret[:cut] + "\n" + secret[cut:]))["detail"]
             self.assertIn("[secret]", detail)
             self.assertFalse(secret[:cut] in detail or secret[cut:] in detail, detail)
+
+    def test_more_forms_of_secrets(self):
+        letters = "a1B2" * 9
+        for name, text in (("cloud key", "AK" + "IA" + "ABCD1234" * 2), ("search key", "AI" + "za" + letters[:35]), ("chat token", "xo" + "xb-" + letters),
+                           ("header", "Authorization: Bearer " + letters), ("assignment", "pass" + "word=" + letters[:12]), ("key file", "-----BEGIN " + "PRIVATE KEY----- " + letters),
+                           ("account without a domain", "sample.person" + "@" + "laptop")):
+            with self.subTest(name):
+                shown = ROSTER.private("use %s now" % text)
+                self.assertTrue(shown.startswith("use ") and ("[secret]" in shown or "[account]" in shown), shown)
+                self.assertNotIn(text[-10:], shown)
+        self.assertEqual(ROSTER.private("The token count is 512, the password field is empty."), "The token count is 512, the password field is empty.")
+
+    def test_a_secret_that_starts_a_broken_line(self):
+        first, second = "sk-" + "a1B2" * 4, "c3D4" * 4
+        for name, screen, state in (("dialog", "Requesting permission for: tool\n%s\n%s\n\nDo you want to proceed?\n> 1. Yes\n  2. No\nesc to cancel", "answer"),
+                                    ("error", "■ %s\n%s was refused\n" + CODEX_BOX, "trouble"),
+                                    ("question", "⏺ It failed.\n  Should I go on with\n  %s\n  %s ?\n" + BOX, "idle"),
+                                    ("request", "⏺ Please confirm that I should use\n  %s\n  %s\n" + BOX, "idle")):
+            with self.subTest(name):
+                view = ROSTER.read_screen(screen % (first, second))
+                self.assertEqual(view["state"], state)
+                self.assertTrue(view["detail"])
+                self.assertFalse(first in view["detail"] or second in view["detail"], view["detail"])
+        other = "xo" + "xb-" + "a1B2" * 3  # a token that the shared reader does not know
+        self.assertEqual(ROSTER.without_secrets(["use " + other, "  " + second, "(now)"]), ["use [secret]", "  ", "(now)"])
 
 
 class JudgeTests(unittest.TestCase):
@@ -253,6 +289,20 @@ class JudgeTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(judged(screen, self.task)["group"], "stopped")
 
+    def test_the_end_marker_of_antigravity_after_the_output_of_a_tool(self):
+        ready = "WORK READY " + "a" * 40
+        for name, screen, group in (("after it", "> Fix it\n\nRan the tests:\n  └ 42 passed\n\nAll checks green.\n%s%s", "finished"),
+                                    ("right below it", "> Fix it\n\n● Ran the tests\n  └ 42 passed\n  All checks green.\n  %s%s", "finished"),
+                                    ("in it", "> Fix it\n\n● Read the notes\n  └ Old:\n    %s%s", "stopped")):
+            with self.subTest(name):
+                self.assertEqual(judged(screen % (ready, AGY_BOX), self.task)["group"], group)
+
+    def test_only_hints_right_above_the_input_box_are_dropped(self):
+        deep = "⏺ Table:\n%sWORK READY %s\n  one\n  two\n  three\n%s" % (" " * 24, "a" * 40, BOX)
+        self.assertEqual(judged(deep, self.task)["group"], "finished")
+        table = "› Report\n\n  Commit   WORK READY\n%s%s\n  Worked for 2m 0s • 4:51 AM\n%s" % (" " * 24, "a" * 40, CODEX_BOX)
+        self.assertEqual(len(ROSTER.read_screen(table, "codex")["message"]), 3)  # only Claude Code writes such hints
+
     def test_a_question_with_and_without_a_task(self):
         asking = "⏺ It is ready.\n  Should I push it?\n" + BOX
         self.assertEqual(judged(asking, self.task)["group"], "answer")
@@ -285,6 +335,19 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(ROSTER.lasted(fourth, later(90)), "at most 1 h 00 min")
         fifth = judged(CLAUDE_IDLE, self.task, {"writer": fourth}, later(100))
         self.assertEqual(ROSTER.lasted(fifth, later(100)), "10 min to 1 h 10 min")
+
+    def test_limits_of_a_time(self):
+        for seconds, words in ((0, "0 min"), (30, "1 min"), (119, "2 min"), (3600, "1 h 00 min"), (71 * 3600, "3 days")):
+            row = {"since": ROSTER.stamp(T0), "earliest": ROSTER.stamp(T0 - dt.timedelta(seconds=seconds))}
+            self.assertEqual(ROSTER.lasted(row, T0), "at most " + words)
+        self.assertEqual(ROSTER.span(ROSTER.stamp(T0), T0 + dt.timedelta(seconds=119)), "1 min")
+
+    def test_a_clock_that_was_set_back(self):
+        first = judged(CLAUDE_BUSY, self.task, None, later(10))
+        second = judged(CLAUDE_IDLE, self.task, {"writer": first}, later(5))
+        self.assertEqual(ROSTER.lasted(second, later(20)), "at least 15 min")
+        third = judged(CLAUDE_BUSY, self.task, {"writer": first}, later(5))
+        self.assertEqual((ROSTER.lasted(third, later(20)), third["still"]), ("at least 15 min", ROSTER.stamp(later(5))))
 
     def test_a_failed_reading_does_not_restart_the_clock(self):
         first = judged(CLAUDE_IDLE, self.task)
@@ -324,6 +387,8 @@ class JudgeTests(unittest.TestCase):
                 self.assertEqual(ROSTER.changes([shown[0]], {"writer": shown[0]}), [])
         ready = [judged("⏺ WORK READY %s\n%s" % (letter * 40, BOX), self.task) for letter in "ab"]
         self.assertEqual(ROSTER.changes([ready[1]], {"writer": ready[0]}), ["writer: still finished, to check, with a new last message"])
+        commits = [judged("⏺ Pushed %sd4.\n%s" % (number, BOX)) for number in ("0123", "4567")]  # no "4567 days"
+        self.assertIn("a new last message", ROSTER.changes([commits[1]], {"writer": commits[0]})[0])
         limit = [judged("  ⎿  You've hit your session limit · resets in %s\n%s" % (time, BOX)) for time in ("2h 5m", "1h 50m")]
         self.assertEqual(ROSTER.changes([limit[1]], {"writer": limit[0]}), [])
         tree, moved = {"branch": "main", "head": "abc", "dirty": 0}, {"branch": "fix", "head": "abc", "dirty": 2}
@@ -389,7 +454,10 @@ class FileTests(unittest.TestCase):
         self.assertIn("1 finished, to check", self.run_main("check", "--brief")[1])
         self.assertEqual(self.run_main("close", "writer", "--result", "checked")[0], 0)
         self.assertIn("none; last: Fix the importer (#41)", self.run_main("check")[1])
-        self.assertIn("WARNING", self.run_main("assign", "writer", "Next", "--done-marker", "READY [0-9a-f]{40}")[2])
+        again = ["assign", "writer", "Next", "--done-marker", "READY [0-9a-f]{40}"]
+        self.assertIn("is on the screen of writer already", self.run_main(*again)[2])
+        self.assertNotIn("task", json.loads(self.path.read_text(encoding="utf-8"))["sessions"][0])
+        self.assertEqual(self.run_main(*again, "--offline")[0], 0)
         self.assertEqual(set((self.folder / "calls").read_text().split()), {"list-panes", "display-message", "capture-pane"})
         for name in ("roster.json", "roster.json.state.json"):
             self.assertEqual(stat.S_IMODE((self.path.parent / name).stat().st_mode), 0o600)
@@ -405,6 +473,10 @@ class FileTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("0 idle, 1 not known", out)
         self.assertIn("local cannot be read: no answer within 60 seconds", out)
+        self.fake("tmux", "echo \"can't find pane\"; exit 1")
+        code, _, err = self.run_main("assign", "writer", "Next", "--done-marker", "READY [0-9a-f]{40}")
+        self.assertEqual(code, 0)
+        self.assertIn("nobody looked whether the end marker is on its screen", err)
 
     def start(self, screen=CLAUDE_IDLE):
         self.fake_host(screen)
@@ -429,6 +501,10 @@ class FileTests(unittest.TestCase):
         self.fake("ps", terminal + "echo '1 0 ?? /sbin/launchd'; echo '50 1 ?? tmux'; echo '60 50 ttys009 claude'")
         self.assertIn("no process is left in this window", self.run_main("check")[1])
         self.assertIn("no process is left", self.run_main("add", "other", "--window", "4")[2])
+        self.fake("ps", terminal + "echo '70 1 ttys004 claude'; echo '80 1 ttys005 claude'")  # the agent was restarted there
+        self.assertIn("helper is this session already", self.run_main("add", "other", "--window", "4", "--tab", "1")[2])
+        self.run_main("add", "other", "--window", "5", "--tab", "2")
+        self.assertIn("| local, window 5, tab 2 |", self.run_main("check")[1])
 
     def test_a_host_over_ssh(self):
         self.fake_host(CLAUDE_IDLE)
@@ -437,7 +513,9 @@ class FileTests(unittest.TestCase):
         self.assertIn("added writer", self.run_main("add", "writer", "--host", "laptop", "--pane", "%1")[1])
         self.assertIn("1 idle (1 free)", self.run_main("check")[1])
         for call in (self.folder / "ssh-calls").read_text().splitlines():
-            self.assertEqual(call, "ssh -o BatchMode=yes -o ConnectTimeout=12 -o HostKeyAlias=laptop-a.example laptop-a sh -s")
+            self.assertEqual(call, "ssh -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "
+                                   "-o HostKeyAlias=laptop-a.example laptop-a sh -s")
+        self.assertIn("laptop-a is the host laptop already", self.run_main("host", "other", "--ssh", "laptop-a")[2])
         self.fake("ssh", "echo 'somebody%slaptop-a: Permission denied' >&2; exit 255" % "@")
         out = self.run_main("check")[1]
         self.assertIn("laptop cannot be read: laptop-a: Permission denied", out)
@@ -518,7 +596,11 @@ class FileTests(unittest.TestCase):
         self.run_main("check")
         saved = self.path.with_name("roster.json.state.json")
         whole = saved.read_text(encoding="utf-8")
-        for text in (whole[:40], "[]", '{"rows": []}', whole.replace('"version": 3', '"version": 2'), whole.replace('"group": "free"', '"group": "idle"')):
+        for text in (whole[:40], "[]", '{"rows": []}', whole.replace('"version": 3', '"version": 2'), whole.replace('"group": "free"', '"group": "idle"'),
+                     re.sub(r'"at": "[^"]*"', '"at": "today"', whole), re.sub(r'"since": "[^"]*"', '"since": "today"', whole), re.sub(r'"still": "[^"]*"', '"still": 5', whole),
+                     whole.replace('"notices": []', '"notices": [5]'), whole.replace('"checkouts": {}', '"checkouts": {"shared": {}}'),
+                     whole.replace('"notices": []', '"notices": [], "known": {"group": "free"}')):
+            self.assertNotEqual(text, whole)
             with self.subTest(text[:60]):
                 saved.write_text(text, encoding="utf-8")
                 code, out, err = self.run_main("check")
@@ -527,6 +609,22 @@ class FileTests(unittest.TestCase):
                 self.assertIn("cannot be used", err)
         self.path.write_text('{"sessions": [{"name": "writer", "pane": "%1"}]}', encoding="utf-8")
         self.assertIn("without a name, a host or a place", self.run_main("check")[2])
+        for damage in ('"window": "4"', '"pane": "%1", "task": {"done_marker": "READY ["}', '"pane": "%1", "task": "Fix it"'):
+            self.path.write_text('{"sessions": [{"name": "writer", "host": "local", %s}]}' % damage, encoding="utf-8")
+            self.assertIn("of writer is not valid", self.run_main("check")[2])
+
+    def test_two_checks_at_the_same_time(self):
+        self.start()
+        self.fake("ps", "mkdir '%s/asked' 2>/dev/null && sleep 2; echo '10 1 ttys001 -bash'; echo '11 10 ttys001 claude'" % self.folder)
+        command = [sys.executable, "-B", str(SCRIPT), "--roster", str(self.path), "check", "--now"]
+        slow = subprocess.Popen(command + ["2026-01-05T10:00:00Z"], stdout=subprocess.DEVNULL)
+        while not (self.folder / "asked").exists():
+            self.assertIsNone(slow.poll())
+            time.sleep(0.05)
+        fast = subprocess.run(command + ["2026-01-05T10:01:00Z"], stdout=subprocess.PIPE, check=True).stdout.decode()
+        self.assertEqual(slow.wait(), 0)
+        self.assertIn("Changes since 2026-01-05T10:00:00Z", fast)
+        self.assertEqual(json.loads(self.path.with_name("roster.json.state.json").read_text(encoding="utf-8"))["at"], "2026-01-05T10:01:00Z")
 
     def test_edits_at_the_same_time_are_all_kept(self):
         self.start()
@@ -587,15 +685,26 @@ class ReadOnlyTests(unittest.TestCase):
             r"tmux -S QUOTED display-message -p -t QUOTED '[^']*' </dev/null 2>&1 && tmux -S QUOTED capture-pane -e -p -t QUOTED -S -\d+ </dev/null",
             r"if ps -axo comm= \| grep -q '/Terminal\.app/Contents/MacOS/Terminal\$'; then", r"osascript - \d+ \d+ 2>&1",
             r"echo; echo NONCE checkout \d+; GIT rev-parse --short HEAD </dev/null 2>&1 && GIT branch --show-current </dev/null && "
-            r"GIT status --porcelain </dev/null \| wc -l")
+            r"GIT status --porcelain --ignore-submodules=dirty </dev/null \| wc -l")
         git = r"git --no-optional-locks -c protocol\.allow=never -c core\.fsmonitor=false -C QUOTED"
         patterns = [form.replace("GIT", git).replace("QUOTED", quoted) for form in allowed]
         for line in (head + "\n" + tail).strip().split("\n"):
             with self.subTest(line):
                 self.assertTrue(any(re.fullmatch(pattern, line) for pattern in patterns))
-        self.assertEqual(re.findall(r"^(?:tell|set|get|return|do|make|open|close|activate|launch|run)\b[^\n]*", inside, re.M), [
-            "tell application \"Terminal\"", "set w to window id ((item 1 of argv) as integer)",
+        self.assertEqual([line for line in inside.split("\n") if not re.match(r"(?:on run argv|end\b)", line)], [
+            "if application \"Terminal\" is running then", "tell application \"Terminal\"", "set w to window id ((item 1 of argv) as integer)",
             "set n to (item 2 of argv) as integer", "return (tty of tab n of w) & linefeed & (contents of tab n of w)"])
+
+    def test_the_commands_of_discover_and_host_only_read(self):
+        sent = []
+        with mock.patch.object(ROSTER, "run_on", side_effect=lambda _, script: sent.append(script("NONCE")) or {"ps": "", "panes": ""}), \
+                tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(folder) / "roster.json"
+            for words in (["init", "Example work"], ["host", "laptop", "--ssh", "laptop-a"], ["discover", "--socket", "/x/a'; touch PWNED; '"]):
+                self.assertEqual(ROSTER.main(["--roster", str(path)] + words), 0)
+        self.assertEqual(sent[0], "echo NONCE ready; echo NONCE end\n")
+        self.assertEqual(sent[1], ROSTER.PREPARE + "echo NONCE ps; ps -axo pid=,ppid=,tty=,comm=; echo NONCE panes; tmux -S %s list-panes -a -F '%s' 2>&1; echo NONCE end\n"
+                         % (ROSTER.shlex.quote("/x/a'; touch PWNED; '"), ROSTER.TMUX_LINE))
 
     def test_the_program_has_no_way_to_type_or_start(self):
         source = SCRIPT.read_text(encoding="utf-8")

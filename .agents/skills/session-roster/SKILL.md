@@ -1,6 +1,6 @@
 ---
 name: session-roster
-description: Keep a roster of the agent sessions you orchestrate (Claude Code, Codex, Antigravity in tmux panes or Terminal windows, on this Mac or over ssh) and report on them - where each one is, which are working and on what, which are idle, finished, stuck or waiting for an answer, how many of each, and what changed since the last check. Use this whenever you supervise, monitor, watch or hand work to other sessions; when the user asks "status", "what are the sessions doing", "how many are idle", "who is free", "is anything stuck or waiting for me"; before assigning work to a session and after it reports back; and when an orchestration session resumes after a restart or a compacted context and has to find its sessions again, even if nobody says "roster".
+description: Keep a roster of the agent sessions that you orchestrate yourself (Claude Code, Codex, Antigravity in tmux panes or Terminal windows, on this Mac or over ssh) and report on them - where each one is, which are working and on what, which are idle, finished, stuck or waiting for an answer, how many of each, and what changed since the last check. Use this whenever you supervise, monitor, watch or hand work to a named group of sessions; when the user asks an orchestrator "status", "what are the sessions doing", "how many are idle", "who is free", "is anything stuck or waiting for me"; before assigning work to a session and after it reports back; and when an orchestration session resumes after a restart or a compacted context and has to find its sessions again, even if nobody says "roster". Not for a table of every session on every Mac, whoever runs it - that is fleet-session-status.
 ---
 
 # Session roster: know your sessions and say how they are doing
@@ -58,7 +58,8 @@ python3 "$R" waiting --add "May PR 57 be merged?"         # and: waiting --clear
   hexadecimal digits do that). The pattern stands for the whole line, and the line has to be in the
   session's last message. Without a marker, "finished" and "gave up" look the same.
 - **`assign` after the message has arrived**, not when you plan to send it. It refuses while an earlier
-  task is open, which is the moment to look at that task first.
+  task is open, which is the moment to look at that task first. It also refuses an end marker that is on
+  the screen already, since the next check would call the task finished.
 - **`close` after you checked the result**, not when the marker appears. The marker is a claim. Look at the
   thing itself: the commit on the remote, the pull request, the test log, the file on disk.
 
@@ -79,7 +80,7 @@ restarted agent, a changed checkout or notice. A clock or percentage that only m
 | Waits for an answer | a permission, question, sign-in, trust or update dialog; or a task is open and the last message ends with a question | First in the report. Answer only what you were given to answer; sign-in and trust belong to the user |
 | in trouble | usage limit, error, sign-in expired, paused goal, agent ended, pane gone, another process in its place | Say which. After a changed process, find out what it is before any input |
 | Says it is finished | idle, and the end marker is a line of its last message | Check the result, then `close` |
-| Idle, no end marker | idle, although a task is open | Read its last message. It may have stopped early, or asked something in plain text; then it waits for an answer, so report it that way |
+| Idle, no end marker | idle, although a task is open, and no question at the end of the last message | Read its last message. It may have stopped early, or ask for something in words that the check does not know; then report it as waiting for an answer |
 | Working | a running turn, with its time and current step | Leave it. "No visible change for 30 min" is a reason to look, not to interrupt |
 | Free | idle, no task on the roster | Read its last message first: it may ask you something. Then name it, and propose work or say that none is ready |
 | not known | host not reached, a tool that failed, or a screen that fits nothing (such as an open settings view) | Say "not known". Do not count it as idle or as working |
