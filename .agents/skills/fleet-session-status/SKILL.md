@@ -67,13 +67,23 @@ Dashboard guarantees:
   credentials, tokens, emails, or calling models:
   - **Claude profiles (`provider: "claude"`):** read only the local
     `cachedUsageUtilization` snapshot in `$CLAUDE_CONFIG_DIR/.claude.json` (or
-    `~/.claude.json` for default personal profiles), surfacing 5h/7d/scoped
-    limits, `extra_usage` status, cache age (`fresh`/`aging`/`stale`), and
-    flagging windows whose `resets_at` has already elapsed.
+    `~/.claude.json` for default personal profiles), merging both `limits[]`
+    scoped meters (e.g. `7d Fable`) and top-level `five_hour`/`seven_day*`
+    summary buckets (e.g. `7d All Models`), surfacing `extra_usage` status
+    (including out-of-credits reasons without falsely escalating disabled
+    overages to `At Limit`), resolving human plan tiers (via `oauthAccount` or
+    read-only `claude auth status --json` without emitting emails or org IDs),
+    reporting cache age (`fresh`/`aging`/`stale`), and flagging windows whose
+    `resets_at` has already elapsed. To refresh local Claude caches on demand
+    with `$0` API cost (never run automatically by the dashboard server), use
+    `python3 .agents/skills/fleet-session-status/scripts/fleet_usage.py --refresh-claude --cwd <trusted-dir>`
+    (with optional `--config .local/fleet-status.json` and `--account <id>`).
   - **Antigravity (`provider: "agy"`):** runs read-only `agy usage --json` with
     a bounded timeout, rendering quota buckets, reset times, credits, and banked
-    resets—or an informational `No Quota Summary` badge when the account plan
-    (e.g. PAYG or Enterprise) reports no bucket summary.
+    resets—or, when the account plan (such as Google Cloud / Gemini Enterprise
+    pooled quotas) returns no bucket summary, enriching the informational
+    `No Quota Summary` card with the allowlisted plan tier from read-only
+    `agy login --status` (stripping emails and GCP project IDs).
   - **Codex (`provider: "codex"`):** queries the official local
     `codex app-server --listen stdio://` `account/rateLimits/read` RPC under the
     configured `codex_home`, with automatic fallback to the newest local rollout
