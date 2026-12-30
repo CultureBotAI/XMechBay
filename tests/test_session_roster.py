@@ -7,7 +7,10 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -15,6 +18,7 @@ from unittest import mock
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / ".agents/skills/session-roster/scripts/roster.py"
 SPEC = importlib.util.spec_from_file_location("roster", SCRIPT)
+assert SPEC and SPEC.loader
 ROSTER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ROSTER)
 
@@ -26,6 +30,9 @@ CODEX_IDLE = "• Report complete.\n\n› %sAsk Codex to do anything%s\n\n  GPT-
 CODEX_BUSY = "› look at the tests\n\n• Working (5m 3s • esc to interrupt)\n\n› %sAsk Codex to do anything%s\n\n  GPT-example high" % (DIM, OFF)
 AGY_IDLE = "Done.\n%s\n>\n%s\n? for shortcuts          Gemini example · high" % (RULE, RULE)
 AGY_BUSY = "⣾ Reading files\n%s\n>\n%s\nesc to cancel            Gemini example · high" % (RULE, RULE)
+BOX = "%s\n❯\xa0\n%s\n  ⏵⏵ auto mode on (shift+tab to cycle)" % (RULE, RULE)
+CODEX_BOX = "\n› %sAsk Codex to do anything%s\n\n  GPT-example high · projects/example" % (DIM, OFF)
+AGY_BOX = "\n%s\n>\n%s\n? for shortcuts          Gemini example · high" % (RULE, RULE)
 T0 = dt.datetime(2026, 1, 5, 10, 0, tzinfo=dt.timezone.utc)
 
 
@@ -67,21 +74,31 @@ class ScreenTests(unittest.TestCase):
                              "Press enter to confirm or esc to cancel"),
                 ("approval", "Requesting permission for: npm view example\n> 1. Yes\n  2. No\nesc to cancel"),
                 ("question", "Which colour?\n❯ 1. Red\n  2. Blue\nEnter to select · ↑/↓ to navigate · Esc to cancel"),
+                ("question: Question 1/2 (2 unanswered) / Which branch?", "  Question 1/2 (2 unanswered)\n  Which branch?\n\n    1. main\n    2. dev\n\n› add a note\n\n"
+                                           "  tab or esc to clear notes | enter to submit answer | esc to interrupt"),
+                ("question", "  Question 1/1 (1 unanswered)\n  Which branch?\n\n› Type your answer (optional)\n\n  enter to submit answer | esc to interrupt"),
+                ("question", "⏺ Two questions\n  ⇧← to answer\n" + BOX),
+                ("approval", "┃ helper needs approval for Bash\n┃ rm -rf build\n┃ ctrl+k approve · alt+j manage" + AGY_BOX),
+                ("approval", "Allow creation of examples/report.md?\n❯ Yes, allow\n  No, deny\n\n  Enter to confirm · Esc to cancel"),
+                ("question: Continue", "Continue with the sandbox off?\n❯ Yes\n  No\n\n  Esc to cancel · Enter to confirm"),
                 ("trust", "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No"),
                 ("sign-in", "Select login method:\n❯ 1. Subscription\n  2. Console")):
             with self.subTest(screen):
                 view = ROSTER.read_screen(screen)
                 self.assertEqual(view["state"], "answer")
                 self.assertTrue(view["detail"].startswith(word), view["detail"])
+                self.assertNotIn("auto mode", view["detail"])
 
     def test_a_dialog_shows_what_it_asks_for(self):
         view = ROSTER.read_screen("⏺ Working on it.\nRequesting permission for: rm -rf build/old\n\nDo you want to proceed?\n> 1. Yes\n  2. No\nesc to cancel")
         self.assertIn("rm -rf build/old / Do you want to proceed?", view["detail"])
         self.assertNotIn("Yes", view["detail"])
 
-    def test_a_question_in_plain_text_is_pointed_out(self):
-        self.assertIn("ask something", ROSTER.read_screen(CLAUDE_IDLE.replace("All done.", "Version 2 or 3? I need\n  this to go on."))["notices"][0])
-        self.assertEqual(ROSTER.read_screen("⏺ Which one?\n❯ the first\n⏺ Thank you.\n  It is changed.\n  And tested.\n" + CLAUDE_IDLE)["notices"], [])
+    def test_a_question_in_plain_text(self):
+        asking = CLAUDE_IDLE.replace("All done.", "Which version, 2 or 3? I need\n  this to go on.")
+        self.assertIn("Which version, 2 or 3?", ROSTER.read_screen(asking)["detail"])
+        self.assertIn("confirm", ROSTER.read_screen("⏺ It is ready.\n  Please confirm that I should push it.\n" + BOX)["detail"])
+        self.assertEqual(ROSTER.read_screen("⏺ Which one?\n❯ the first\n⏺ Thank you.\n  It is changed.\n  And tested.\n" + BOX)["detail"], "")
 
     def test_short_dialog_below_a_message_of_the_operator_is_not_an_input_box(self):
         self.assertEqual(self.state("❯ clean up\nDo you want to proceed?\n❯ 1. Yes\n  2. No"), "answer")
@@ -91,38 +108,82 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(self.state(plan + CLAUDE_IDLE), "idle")
         self.assertEqual(self.state(plan + CLAUDE_BUSY), "working")
 
+    def test_more_kinds_of_work(self):
+        plan = "✶ Fixing… (26m 4s · ↓ 12.1k tokens)\n  ⎿  ✔ one\n" + "     ◻ another\n" * 12
+        helpers = " · esc to interrupt\n  ● main\n" + "  ○ reviewer  2m 3s · ↓ 20k tokens\n" * 8
+        for name, screen in (
+                ("goal of Codex", "• Batch 8 reviewed\n" + CODEX_BOX + " · Pursuing goal (3h 1m)"),
+                ("goal of Claude", "⏺ Batch 3 done.\n◎ /goal active (2h)\n" + BOX),
+                ("helpers in the background", "⏺ Three reviewers run.\n✻ Waiting for 3 background agents to finish\n" + BOX),
+                ("task of Antigravity", "Running validation" + AGY_BOX + " · 1 task(s)"),
+                ("long plan below the spinner", plan + BOX),
+                ("list of helpers below the box", "✶ Baking… (26m 4s · ↓ 12.1k tokens)\n" + BOX + helpers)):
+            with self.subTest(name):
+                self.assertEqual(self.state(screen), "working")
+
+    def test_views_that_hide_the_state(self):
+        for name, screen in (("transcript", "❯ run it\n⏺ Running.\n%s\n  Showing detailed transcript · ctrl+o to toggle · ctrl+e to show all" % RULE),
+                             ("settings", "❯ /usage\n%s\n  Settings:  Status   Config   Usage\n  Current session\n  Esc to cancel" % RULE)):
+            with self.subTest(name):
+                self.assertEqual(self.state(screen), "unknown")
+
     def test_suggestion_placeholder_and_draft_in_the_input_box(self):
         box = "%s\n❯\xa0%s\n%s\n  ⏵⏵ auto mode on"
         dimmed = box % (RULE, DIM + "yes, merge it" + OFF, RULE)
         cursor = box % (RULE, "\x1b[7my\x1b[0;2mes, merge it" + OFF, RULE)
+        long = box % (RULE, DIM + "yes, merge it" + OFF + "\n  " + DIM + "and tell me" + OFF, RULE)
         draft = box % (RULE, "\x1b[38;2;200;2;2myes, merge it" + OFF, RULE)
-        for name, screen, words in (("dimmed", dimmed, ""), ("cursor on a suggestion", cursor, ""), ("placeholder", CODEX_IDLE, ""),
+        for name, screen, words in (("dimmed", dimmed, ""), ("cursor on a suggestion", cursor, ""), ("two lines", long, ""), ("placeholder", CODEX_IDLE, ""),
                                     ("placeholder without colours", CODEX_IDLE.replace(DIM, "").replace(OFF, ""), ""),
-                                    ("draft", draft, "unsent text"), ("without colours", box % (RULE, "yes, merge it", RULE), "maybe")):
+                                    ("draft", draft, "unsent text"), ("without colours", box % (RULE, "yes, merge it", RULE), "maybe"),
+                                    ("a list", box % (RULE, "1. check\n  2. run", RULE), "maybe")):
             with self.subTest(name):
                 view = ROSTER.read_screen(screen)
                 self.assertEqual(view["state"], "idle")
-                self.assertIn(words, view["detail"])
-                self.assertEqual(bool(words), bool(view["detail"]))
+                self.assertIn(words, " ".join(view["notices"]))
+                self.assertEqual(bool(words), bool(view["notices"]))
 
-    def test_limit_error_and_paused_goal(self):
-        limit = "⏺ Work.\n  ⎿  You've hit your session limit · resets 3pm\n" + CLAUDE_IDLE.split("\n", 2)[2]
-        self.assertEqual(ROSTER.read_screen(limit)["detail"], "usage limit: hit your session limit")
-        self.assertEqual(self.state("■ stream disconnected before completion\n" + CODEX_IDLE.split("\n", 2)[2]), "trouble")
-        self.assertEqual(ROSTER.read_screen(CODEX_IDLE + " · Goal paused (/goal resume)")["detail"], "Goal paused (/goal resume)")
+    def test_stops(self):
+        limit = "  ⎿  You've hit your session limit · resets 3pm\n"
+        for words, screen in (
+                ("usage limit: You've hit your session limit", "⏺ Work.\n" + limit + BOX),
+                ("usage limit", "⏺ Work.\n" + limit + "✻ Baked for 3m\n  5 tasks (2 done, 3 open)\n" + "  ◻ another\n" * 5 + BOX),
+                ("usage limit: You're out of extra usage", "  ⎿  You're out of extra usage · resets 3pm\n" + BOX),
+                ("usage limit: Credit balance", "⏺ Credit balance is too low\n" + BOX),
+                ("usage limit: Individual quota", "Individual quota reached. Resets in 3h." + AGY_BOX),
+                ("sign-in", "⏺ Login expired · Please run /login\n" + BOX),
+                ("sign-in", "⏺ Invalid API key · Please run /login\n" + BOX),
+                ("error: Selected model is at capacity", "■ Selected model is at capacity. Please try a different model.\n" + CODEX_BOX),
+                ("error: stream disconnected", "■ stream disconnected before completion\n" + CODEX_BOX),
+                ("error: There was a network issue", "There was a network issue connecting to the server." + AGY_BOX),
+                ("Goal paused", "• Report.\n" + CODEX_BOX + " · Goal paused (/goal resume)")):
+            with self.subTest(screen):
+                view = ROSTER.read_screen(screen)
+                self.assertEqual((view["state"], view["detail"][:len(words)]), ("trouble", words))
 
-    def test_an_old_error_far_above_does_not_count(self):
-        self.assertEqual(self.state("API Error\n" + "⏺ later work\n" * 8 + CLAUDE_IDLE), "idle")
+    def test_ordinary_words_are_not_a_state(self):
+        for screen in ("API Error\n" + "⏺ later work\n" * 8 + BOX, "⏺ The client now retries after an API Error.\n" + BOX,
+                       "⏺ Test 'rate limit reached' passes.\n" + BOX, "⏺ The function is no longer overloaded.\n" + BOX,
+                       "⏺ Done. The log says:\n  * Loading records…\n✻ Baked for 3s\n" + BOX,
+                       "• Done. A run can be stopped (press esc to interrupt) at any time.\n" + CODEX_BOX,
+                       "  ⎿  You've hit your session limit\n❯ go on\n⏺ Done.\n" + BOX):
+            with self.subTest(screen):
+                self.assertEqual(self.state(screen), "idle")
 
     def test_unreadable_screens_are_not_called_idle(self):
         for screen in ("", "\n\n", "$ ls\nexample.txt", "Loading"):
             with self.subTest(screen):
                 self.assertEqual(self.state(screen), "unknown")
 
-    def test_notices_and_hidden_address(self):
-        view = ROSTER.read_screen("⏺ Signed in as sample.person" + "@" + "example.org\n" + CLAUDE_IDLE.split("\n", 1)[1] + "  2% until auto-compact")
+    def test_notices_and_hidden_text(self):
+        view = ROSTER.read_screen(CLAUDE_IDLE + "  2% until auto-compact")
         self.assertEqual(view["notices"], ["context almost full (2% left)"])
-        self.assertEqual(view["said"], "Signed in as [account]")
+        secret = "sk-" + "a1B2" * 10
+        asked = "Requesting permission for: tool --as sample.person" + "@" + "example.org --key " + secret + "\n\nDo you want to proceed?\n> 1. Yes\n  2. No\nesc to cancel"
+        detail = ROSTER.read_screen(asked)["detail"]
+        self.assertIn("Requesting permission for: tool", detail)
+        self.assertNotIn(secret, detail)
+        self.assertNotIn("sample.person", detail)
 
 
 class JudgeTests(unittest.TestCase):
@@ -133,12 +194,27 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(judged(CLAUDE_IDLE)["group"], "free")
         self.assertEqual(judged(CLAUDE_IDLE, self.task)["group"], "stopped")
         self.assertEqual(judged(ready, self.task)["group"], "finished")
-        self.assertEqual(judged(ready.replace("cdef0123", "cdef\n  0123"), self.task)["group"], "stopped")
+        self.assertEqual(judged(ready.replace("cdef0123", "cdef\n  0123"), self.task)["group"], "finished")
         self.assertEqual(judged(ready.replace("READY 0", "READY\n  0"), self.task)["group"], "finished")
 
     def test_the_instruction_itself_is_not_the_end_marker(self):
         asked = "❯ End with WORK READY <full commit>\n" + CLAUDE_IDLE
         self.assertEqual(judged(asked, self.task)["group"], "stopped")
+
+    def test_only_the_last_turn_can_carry_the_end_marker(self):
+        ready = "WORK READY " + "a" * 40
+        for name, screen in (("before a later message", "⏺ Pushed.\n  %s\n❯ The test still fails.\n⏺ I cannot reproduce it.\n%s" % (ready, BOX)),
+                             ("in a draft", "⏺ Stopped.\n%s\n❯ %s\n%s\n  ⏵⏵ auto mode on" % (RULE, ready, RULE)),
+                             ("inside a sentence", "⏺ I will not print %s because two tests fail.\n%s" % (ready, BOX))):
+            with self.subTest(name):
+                self.assertEqual(judged(screen, self.task)["group"], "stopped")
+
+    def test_a_question_with_and_without_a_task(self):
+        asking = "⏺ It is ready.\n  Should I push it?\n" + BOX
+        self.assertEqual(judged(asking, self.task)["group"], "answer")
+        row = judged(asking)
+        self.assertEqual(row["group"], "free")
+        self.assertIn("Should I push it?", row["notices"][0])
 
     def test_a_marker_on_the_screen_does_not_finish_a_working_session(self):
         self.assertEqual(judged("WORK READY " + "a" * 40 + "\n" + CLAUDE_BUSY, self.task)["group"], "working")
@@ -150,15 +226,32 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(judged(None, error="the pane is gone", gone=True)["group"], "trouble")
         self.assertEqual(judged(None, error="laptop-a cannot be read")["group"], "unknown")
 
-    def test_duration_is_kept_while_the_state_lasts(self):
+    def test_another_agent_than_recorded(self):
+        session = {"name": "writer", "host": "local", "pane": "%1", "agent": "claude"}
+        self.assertIn("codex runs here", ROSTER.judge(session, seen(CODEX_IDLE, agent="codex"), None, T0)["text"])
+
+    def test_how_long_a_state_has_lasted(self):
         first = judged(CLAUDE_BUSY, self.task)
-        self.assertFalse(first["since_known"])
+        self.assertEqual(ROSTER.lasted(first, T0), "not known yet")
         second = judged(CLAUDE_BUSY.replace("26m 4s", "41m 9s"), self.task, {"writer": first}, later(15))
-        self.assertEqual((second["since"], second["notices"]), (first["since"], []))
+        self.assertEqual((ROSTER.lasted(second, later(15)), second["notices"]), ("at least 15 min", []))
         third = judged(CLAUDE_BUSY.replace("26m 4s", "56m 9s"), self.task, {"writer": second}, later(30))
         self.assertEqual(third["notices"], ["no visible change for 30 min, maybe stuck"])
-        fourth = judged(CLAUDE_IDLE, self.task, {"writer": third}, later(45))
-        self.assertEqual((fourth["since"], fourth["since_known"]), (ROSTER.stamp(later(45)), True))
+        fourth = judged(CLAUDE_IDLE, self.task, {"writer": third}, later(90))
+        self.assertEqual(ROSTER.lasted(fourth, later(90)), "at most 1 h 00 min")
+        fifth = judged(CLAUDE_IDLE, self.task, {"writer": fourth}, later(100))
+        self.assertEqual(ROSTER.lasted(fifth, later(100)), "10 min to 1 h 10 min")
+
+    def test_a_failed_reading_does_not_restart_the_clock(self):
+        first = judged(CLAUDE_IDLE, self.task)
+        second = judged(CLAUDE_IDLE, self.task, {"writer": first}, later(10))
+        lost = judged(None, self.task, {"writer": second}, later(20), error="no answer")
+        lost = judged(None, self.task, {"writer": lost}, later(30), error="no answer")
+        self.assertEqual((lost["group"], ROSTER.lasted(lost, later(30))), ("unknown", "10 min to 20 min"))
+        again = judged(CLAUDE_IDLE, self.task, {"writer": lost}, later(40))
+        self.assertEqual(ROSTER.lasted(again, later(40)), "at least 40 min")
+        other = judged(CLAUDE_BUSY, self.task, {"writer": lost}, later(40))
+        self.assertEqual(ROSTER.lasted(other, later(40)), "at most 30 min")
 
     def test_headline_and_changes(self):
         rows = [dict(judged(CLAUDE_IDLE), name="a"), dict(judged(CLAUDE_IDLE, self.task), name="b"), dict(judged(CLAUDE_BUSY), name="c"),
@@ -166,8 +259,22 @@ class JudgeTests(unittest.TestCase):
         text, counts = ROSTER.headline(rows)
         self.assertEqual(text, "4 sessions: 1 working, 2 idle (1 with an open task, 1 free), 1 not known.")
         self.assertEqual((counts["idle"], counts["total"]), (2, 4))
-        before = {"a": dict(rows[0], group="working"), "b": rows[1], "c": rows[2], "e": rows[0]}
-        self.assertEqual(ROSTER.changes(rows, before), ["a: working -> free", "d: new in the roster, not known", "e: no longer in the roster"])
+        before = {"a": dict(rows[0], group="working"), "b": rows[1], "c": dict(rows[2], agent_pid=9), "e": rows[0]}
+        self.assertEqual(ROSTER.changes(rows, before), ["a: working -> free", "c: the agent was restarted", "d: new in the roster, not known",
+                                                        "e: no longer in the roster"])
+
+    def test_changes_inside_a_state(self):
+        first = judged("Requesting permission for: ls\n\nDo you want to proceed?\n> 1. Yes\n  2. No\nesc to cancel")
+        second = judged("Requesting permission for: rm x\n\nDo you want to proceed?\n> 1. Yes\n  2. No\nesc to cancel", None, {"writer": first}, later(5))
+        self.assertIn("rm x", ROSTER.changes([second], {"writer": first})[0])
+        self.assertEqual(ROSTER.lasted(second, later(5)), "at most 5 min")
+        tree, moved = {"branch": "main", "head": "abc", "dirty": 0}, {"branch": "fix", "head": "abc", "dirty": 2}
+        self.assertEqual(ROSTER.changes([first], {"writer": first}, {"shared": moved}, {"shared": tree}),
+                         ["shared: main at abc, clean -> fix at abc, 2 changed or new files"])
+
+    def test_agents_are_known_by_their_program(self):
+        table = ROSTER.parse_ps("10 1 ttys001 -bash\n11 10 ttys001 /opt/share/claude/versions/2.1.0\n12 1 ttys002 codex-aarch64-apple-darwin\n13 1 ttys003 vim")
+        self.assertEqual([ROSTER.agent_below(pid, table) for pid in (10, 12, 13, 0)], [(11, "claude"), (12, "codex"), (None, ""), (None, "")])
 
 
 class FileTests(unittest.TestCase):
@@ -194,7 +301,9 @@ class FileTests(unittest.TestCase):
             "#!/bin/sh\necho \"$1\" >> '%s/calls'\nline='10|0|%%1|work:writer|projects/example'\ncase \"$1 $4\" in\n"
             "'list-panes '*) echo \"$line\"; echo \"$line\";;\n'display-message %%1') echo \"$line\";;\n'capture-pane '*) cat '%s/screen';;\n"
             "*) echo \"can't find pane\"; exit 1;;\nesac\n" % (self.folder, self.folder))
-        for name in ("ps", "tmux"):
+        (fake / "osascript").write_text("#!/bin/sh\ncat >/dev/null\necho /dev/ttys00$2\ncat '%s/screen'\n" % self.folder)
+        (fake / "ssh").write_text("#!/bin/sh\necho \"ssh $*\" >> '%s/ssh-calls'\nexec sh -s\n" % self.folder)
+        for name in ("ps", "tmux", "osascript", "ssh"):
             (fake / name).chmod(0o755)
         patch = mock.patch.dict(os.environ, {"PATH": "%s:%s" % (fake, os.environ["PATH"])})
         patch.start()
@@ -239,14 +348,128 @@ class FileTests(unittest.TestCase):
         self.assertIn("0 idle, 1 not known", out)
         self.assertIn("local cannot be read: no answer within 60 seconds", out)
 
+    def start(self, screen=CLAUDE_IDLE):
+        self.fake_host(screen)
+        self.run_main("init", "Example work")
+        self.run_main("add", "writer", "--pane", "%1")
+
+    def fake(self, name, text):
+        path = self.folder / "bin" / name
+        path.write_text("#!/bin/sh\n" + text + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def test_a_terminal_window(self):
+        self.fake_host(CLAUDE_BUSY)
+        self.run_main("init", "Example work")
+        self.assertIn("Terminal does not run", self.run_main("add", "helper", "--window", "4")[2])
+        terminal = "echo '3 1 ?? /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal'\n"
+        # An old process of the same terminal without an agent must not hide the shell that has one.
+        self.fake("ps", terminal + "echo '9 1 ttys004 node'; echo '40 3 ttys004 login'; echo '41 40 ttys004 -zsh'; echo '42 41 ttys004 claude'")
+        self.assertIn("added helper: claude, PID 42", self.run_main("add", "helper", "--window", "4")[1])
+        self.assertIn("1 working", self.run_main("check")[1])
+        # Its processes are gone: another agent, below process 1, must not be taken for it.
+        self.fake("ps", terminal + "echo '1 0 ?? /sbin/launchd'; echo '50 1 ?? tmux'; echo '60 50 ttys009 claude'")
+        self.assertIn("no process is left in this window", self.run_main("check")[1])
+        self.assertIn("no process is left", self.run_main("add", "other", "--window", "4")[2])
+
+    def test_a_host_over_ssh(self):
+        self.fake_host(CLAUDE_IDLE)
+        self.run_main("init", "Example work")
+        self.assertEqual(self.run_main("host", "laptop", "--ssh", "laptop-a", "--ssh-option", "HostKeyAlias=laptop-a.example")[0], 0)
+        self.assertIn("added writer", self.run_main("add", "writer", "--host", "laptop", "--pane", "%1")[1])
+        self.assertIn("1 idle (1 free)", self.run_main("check")[1])
+        for call in (self.folder / "ssh-calls").read_text().splitlines():
+            self.assertEqual(call, "ssh -o BatchMode=yes -o ConnectTimeout=12 -o HostKeyAlias=laptop-a.example laptop-a sh -s")
+        self.fake("ssh", "echo 'laptop-a: connection refused' >&2; exit 255")
+        self.assertIn("laptop cannot be read: laptop-a: connection refused", self.run_main("check")[1])
+
+    def test_one_place_is_one_session(self):
+        self.start()
+        self.assertIn("writer is this session already", self.run_main("add", "again", "--pane", "%1")[2])
+        self.run_main("check", "--now", "2026-01-05T10:00:00Z")
+        self.run_main("remove", "writer")
+        self.run_main("add", "writer", "--pane", "%1")
+        out = self.run_main("check", "--now", "2026-01-05T13:00:00Z")[1]
+        self.assertIn("writer: new in the roster", out)
+        self.assertIn("not known yet", out)
+
+    def test_a_tool_that_fails_is_not_a_lost_session(self):
+        self.start()
+        self.fake("tmux", "echo 'sh: tmux: command not found'; exit 127")
+        self.assertIn("1 not known", self.run_main("check")[1])
+        out = self.run_main("discover")[1]
+        self.assertIn("tmux says: sh: tmux: command not found", out)
+        self.assertIn("not proof", out)
+        self.fake("tmux", "echo '|||:|'")
+        self.assertIn("the pane is gone", self.run_main("check")[1])
+
+    def test_brief_reports_news_inside_a_state(self):
+        dialog = "Requesting permission for: %s\n\nDo you want to proceed?\n> 1. Yes\n  2. No\nesc to cancel"
+        self.start(dialog % "ls")
+        self.run_main("check")
+        self.assertIn("No change", self.run_main("check", "--brief")[1])
+        (self.folder / "screen").write_text(dialog % "rm x", encoding="utf-8")
+        self.assertIn("but now: Waits for an answer (approval: Requesting permission for: rm x", self.run_main("check", "--brief")[1])
+
+    def test_checkouts(self):
+        self.start()
+        tree = self.folder / "tree"
+        git = ["git", "-c", "user.name=Example", "-c", "user.email=example", "-C", str(tree)]
+        subprocess.run(["git", "init", "-q", str(tree)], check=True)
+        subprocess.run(git + ["checkout", "-q", "-b", "topic"], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "start"], check=True)
+        self.fake("monitor", "touch '%s/started'" % self.folder)
+        subprocess.run(git + ["config", "core.fsmonitor", str(self.folder / "bin/monitor")], check=True)
+        self.run_main("checkout", "shared", str(tree))
+        self.assertRegex(self.run_main("check")[1], r"- shared: topic at [0-9a-f]+, clean\n")
+        (tree / "new").touch()
+        self.assertRegex(self.run_main("check", "--brief")[1], r"shared: topic at \w+, clean -> topic at \w+, 1 changed or new files")
+        self.assertFalse((self.folder / "started").exists())
+        self.fake("git", "exec sleep 20")
+        whole = ROSTER.run_on
+        with mock.patch.object(ROSTER, "run_on", side_effect=lambda host, script: whole(host, script, 3)):
+            out = self.run_main("check")[1]
+        self.assertIn("1 idle (1 free)", out)
+        self.assertIn("- shared: no answer in time", out)
+
+    def test_a_damaged_observation_counts_as_a_first_check(self):
+        self.start()
+        self.run_main("check")
+        saved = self.path.with_name("roster.json.state.json")
+        whole = saved.read_text(encoding="utf-8")
+        for text in (whole[:40], "[]", '{"rows": []}', whole.replace('"version": 2', '"version": 1'), whole.replace('"group": "free"', '"group": "idle"')):
+            with self.subTest(text[:60]):
+                saved.write_text(text, encoding="utf-8")
+                code, out, err = self.run_main("check")
+                self.assertEqual(code, 0)
+                self.assertIn("first check", out)
+                self.assertIn("cannot be used", err)
+        self.path.write_text('{"sessions": [{"name": "writer", "pane": "%1"}]}', encoding="utf-8")
+        self.assertIn("without a name, a host or a place", self.run_main("check")[2])
+
+    def test_edits_at_the_same_time_are_all_kept(self):
+        self.start()
+        self.fake("ps", "sleep 1; echo '10 1 ttys001 -bash'; echo '11 10 ttys001 claude'; echo '12 1 ttys002 codex'")
+        command = [sys.executable, "-B", str(SCRIPT), "--roster", str(self.path)]
+        many = [["assign", "writer", "Fix it"]] + [["waiting", "--add", "Question %d" % number] for number in range(6)]
+        running = [subprocess.Popen(command + more, stdout=subprocess.DEVNULL) for more in many]
+        self.assertEqual([process.wait() for process in running], [0] * len(many))
+        roster = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(roster["waiting_on_owner"]), ["Question %d" % number for number in range(6)])
+        self.assertEqual(roster["sessions"][0]["task"]["what"], "Fix it")
+
     def test_waiting_list_and_mistakes(self):
         self.assertIn("there is no roster", self.run_main("check")[2])
         self.run_main("init", "Example work")
         self.assertIn("exists already", self.run_main("init", "Example work")[2])
         self.assertIn("no session yet", self.run_main("check")[2])
         self.assertEqual(self.run_main("waiting", "--add", "May PR 57 be merged?")[1], "1. May PR 57 be merged?\n")
-        self.assertIn("nothing on the list", self.run_main("waiting", "--clear", "PR 58")[2])
+        self.assertIn("nothing is on the list", self.run_main("waiting", "--clear", "PR 58")[2])
+        self.run_main("waiting", "--add", "May PR 5 be closed?")
+        self.assertIn("2 entries are on the list", self.run_main("waiting", "--clear", "PR 5")[2])
+        self.assertEqual(self.run_main("waiting", "--clear", "2")[1], "1. May PR 57 be merged?\n")
         self.assertEqual(self.run_main("waiting", "--clear", "pr 57")[1], "nothing waits on the owner\n")
+        self.assertIn("only ssh option", self.run_main("host", "other", "--ssh", "laptop-a", "--ssh-option", "ProxyCommand=touch x")[2])
         for name in ("-oProxyCommand=x", "somebody" + "@" + "laptop-a"):
             self.assertIn("not a bare host name", self.run_main("host", "other", "--ssh=" + name)[2])
             self.assertIn("not a bare host name", self.run_main("discover", "other", "--ssh=" + name)[2])
@@ -264,14 +487,34 @@ class FileTests(unittest.TestCase):
 
 
 class ReadOnlyTests(unittest.TestCase):
+    def test_every_command_in_the_probe_only_reads(self):
+        """The whole script sent to a host, line by line, with hostile names, against the forms that are allowed."""
+        evil = "/x/a'; touch PWNED; '$(touch PWNED)"
+        script = ROSTER.probe_script([{"pane": evil, "socket": evil}, {"window": 187}], "NONCE", [{"path": evil}])
+        quoted = re.escape(ROSTER.shlex.quote(evil))
+        head, rest = script.split(" <<'OSA'\n", 1)
+        inside, tail = rest.split("\nOSA\n", 1)
+        allowed = (
+            r"PATH=\$PATH:/opt/homebrew/bin:/usr/local/bin; LC_ALL=en_US\.UTF-8; export PATH LC_ALL",
+            r"echo NONCE ps; ps -axo pid=,ppid=,tty=,comm=", r"echo; echo NONCE (?:session \d+|end)", r"else echo 'Terminal does not run'; fi",
+            r"tmux -S QUOTED display-message -p -t QUOTED '[^']*' </dev/null 2>&1 && tmux -S QUOTED capture-pane -e -p -t QUOTED -S -\d+ </dev/null",
+            r"if ps -axo comm= \| grep -q '/Terminal\.app/Contents/MacOS/Terminal\$'; then", r"osascript - \d+ \d+ 2>&1",
+            r"echo; echo NONCE checkout \d+; GIT rev-parse --short HEAD </dev/null 2>&1 && GIT branch --show-current </dev/null && "
+            r"GIT status --porcelain </dev/null \| wc -l")
+        git = r"git --no-optional-locks -c protocol\.allow=never -c core\.fsmonitor=false -C QUOTED"
+        patterns = [form.replace("GIT", git).replace("QUOTED", quoted) for form in allowed]
+        for line in (head + "\n" + tail).strip().split("\n"):
+            with self.subTest(line):
+                self.assertTrue(any(re.fullmatch(pattern, line) for pattern in patterns))
+        self.assertEqual(re.findall(r"^(?:tell|set|get|return|do|make|open|close|activate|launch|run)\b[^\n]*", inside, re.M), [
+            "tell application \"Terminal\"", "set w to window id ((item 1 of argv) as integer)",
+            "set t to tab ((item 2 of argv) as integer) of w", "return (tty of t) & linefeed & (contents of t)"])
+
     def test_the_program_has_no_way_to_type_or_start(self):
         source = SCRIPT.read_text(encoding="utf-8")
-        for word in ("send-keys", "paste-buffer", "load-buffer", "new-window", "kill-", "respawn", "do script", "keystroke", "activate", "open -a"):
+        for word in ("send-keys", "paste-buffer", "load-buffer", "set-buffer", "new-window", "new-session", "kill-", "respawn", "do script", "keystroke",
+                     "key code", "activate", "open -a", "os.system", "shell=True", "Popen", "os.kill", "git fetch", "git pull"):
             self.assertNotIn(word, source)
-
-    def test_terminal_is_read_only_while_it_runs(self):
-        script = ROSTER.probe_script([{"window": 187}], "N")
-        self.assertLess(script.index("Terminal.app/Contents/MacOS/Terminal"), script.index("osascript"))
 
 
 if __name__ == "__main__":

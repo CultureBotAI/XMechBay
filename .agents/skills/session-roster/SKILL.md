@@ -11,8 +11,10 @@ screen waits for hours because nobody said so. This skill keeps the list in a fi
 the live screens in one command, and says what a useful status report contains.
 
 `scripts/roster.py` (in this skill's folder) only reads the sessions. It never types into one, starts or
-stops one, or opens an application. Sending work is a separate step with its own rules (in XMechBay:
-the `mac-orchestration` skill), and being on the roster gives nobody permission for it.
+stops one, or opens an application. Sending work is a separate step with its own rules (in XMechBay: the
+`mac-orchestration` skill), and being on the roster gives nobody permission for it. The script reads
+screens with `fleet_view.py` of the skill `fleet-session-status`; if you copy this skill elsewhere, copy
+that file beside `roster.py`.
 
 Use another skill for another question: `fleet-session-status` lists every session on every Mac,
 `fleet-ops` ranks what needs attention across a fleet, `session-freshness` says whether checkouts are
@@ -48,7 +50,7 @@ process has taken the place.
 python3 "$R" assign writer "Fix the importer" --ref "#41" \
   --done-marker 'IMPORTER READY [0-9a-f]{40}' --next "review the pull request"
 python3 "$R" close writer --result "PR 57 checked: tests pass at the pushed commit"
-python3 "$R" waiting --add "May PR 57 be merged?"         # and: waiting --clear "PR 57"
+python3 "$R" waiting --add "May PR 57 be merged?"         # and: waiting --clear 1
 ```
 
 - **Ask every session to end its hand-back with a fixed line**, such as
@@ -71,16 +73,17 @@ Each check compares with the one before it, so use `--no-save` for a look that s
 
 | State | What was seen | What to do |
 |---|---|---|
-| Waits for an answer | a permission, question, sign-in, trust or update dialog | First in the report. Answer only what you were given to answer; sign-in and trust belong to the user |
-| in trouble | usage limit, error, paused goal, agent ended, pane gone, another process in its place | Say which. After a changed process, find out what it is before any input |
+| Waits for an answer | a permission, question, sign-in, trust or update dialog; or a task is open and the last message ends with a question | First in the report. Answer only what you were given to answer; sign-in and trust belong to the user |
+| in trouble | usage limit, error, sign-in expired, paused goal, agent ended, pane gone, another process in its place | Say which. After a changed process, find out what it is before any input |
 | Says it is finished | idle, and the end marker is on the screen | Check the result, then `close` |
 | Idle, no end marker | idle, although a task is open | Read its last message. It may have stopped early, or asked something in plain text; then it waits for an answer, so report it that way |
 | Working | a running turn, with its time and current step | Leave it. "No visible change for 30 min" is a reason to look, not to interrupt |
-| Free | idle, no task on the roster | Name it, and propose work or say that none is ready |
-| not known | host not reached, or a screen that fits nothing | Say "not known". Do not count it as idle or as working |
+| Free | idle, no task on the roster | Read its last message first: it may ask you something. Then name it, and propose work or say that none is ready |
+| not known | host not reached, a tool that failed, or a screen that fits nothing (such as an open settings view) | Say "not known". Do not count it as idle or as working |
 
-The states are readings of a screen, not proof. When one surprises you, read the screen yourself
-before you act on it or report it.
+"For" says how long a state has lasted as far as the checks can tell: "10 min to 25 min" means that it
+began between two checks. The states are readings of a screen, not proof. When one surprises you, read
+the screen yourself before you act on it or report it.
 
 ## Report
 
@@ -94,8 +97,8 @@ free, what comes next. A good report:
    missing row reads as "fine".
 3. **Changes since the last report,** then shared things: checkouts, open pull requests, notices such as
    a nearly full context.
-4. **Next:** what you will do without being asked, and for every free session a concrete suggestion or
-   "nothing ready for it".
+4. **Next:** what you are already authorised to do and will do now, and for every free session a concrete
+   suggestion or "nothing ready for it". Reporting a step does not authorise it; anything else goes below.
 5. **Waiting on you:** numbered, one decision each, with your recommendation. Put a question you need
    answered now at the very end, alone.
 
@@ -112,7 +115,7 @@ Example:
 >
 > Since the last report: reviewer finished; the shared checkout is clean on main.
 >
-> Next: I file the confirmed findings and send them to the writer when it is idle. The helper could
+> Next, as you asked: I file the confirmed findings and send them to the writer when it is idle. The helper could
 > take the documentation (#44), which does not touch the importer. Nothing is ready for the scout.
 >
 > Waiting on you:
@@ -136,8 +139,8 @@ not from memory, and no guess of when a session will be done.
   than an idle session. Give parallel work its own worktree, or a read-only role.
 - **After a restart or compaction** run `check` first. The roster knows the sessions and tasks; your
   summary of them may be old. An approval that was used up stays used up.
-- **Put no secrets, account names or message texts on the roster.** The report hides e-mail addresses it
-  finds on a screen, but not everything private: read it before you pass it on.
+- **Put no secrets, account names or message texts on the roster.** The report hides e-mail addresses, long
+  paths and common forms of tokens, but not everything private: read it before you pass it on.
 - **When the user names, moves or retires a session, change the roster at once** (`remove`, `add`).
 
 To see a report without any live session, from an XMechBay checkout:
