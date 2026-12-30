@@ -1,0 +1,38 @@
+{
+  "sessions": {
+    "writer": {
+      "pid": 500,
+      "agent_pid": 501,
+      "agent": "claude",
+      "cwd": "projects/example",
+      "screen": "⏺ The parser is fixed. Now the whole test suite.\n✶ Baking… (Run the whole test suite · 26m 4s · ↓ 12.1k tokens)\n────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+    },
+    "reviewer": {
+      "pid": 510,
+      "agent_pid": 511,
+      "agent": "codex",
+      "cwd": "projects/example",
+      "screen": "• Two findings are in the report.\n\n  REVIEW DONE 2 findings\n\n› \u001b[2mAsk Codex to do anything\u001b[0m\n\n  GPT-example high · projects/example"
+    },
+    "helper": {
+      "pid": 520,
+      "agent_pid": 521,
+      "agent": "claude",
+      "screen": "⏺ The fixtures are merged.\n✻ Baked for 3m 12s\n────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)"
+    },
+    "scout": {
+      "pid": 530,
+      "agent_pid": 531,
+      "agent": "agy",
+      "cwd": "projects/example",
+      "screen": "Requesting permission for: npm view example-package versions\n\nDo you want to proceed?\n> 1. Yes\n  2. No\n\nesc to cancel"
+    }
+  },
+  "checkouts": {
+    "shared checkout": {
+      "head": "0a1b2c3",
+      "branch": "main",
+      "dirty": 0
+    }
+  }
+}

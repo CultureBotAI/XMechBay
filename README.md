@@ -21,6 +21,7 @@ guide](docs/publication-migration.md) and install the local publication guard.
 | `mac-orchestration` | Read and control macOS Terminal windows; paste files into an owned tmux session with prompt checks |
 | `session-status` | Read agent process and tmux inventory for an explicitly selected host |
 | `fleet-session-status` | Serve a local `127.0.0.1` HTML symbol dashboard (`scripts/fleet-dashboard.sh`) or render per-host Markdown/Excel session tables (`scripts/fleet-status.sh`) across local and SSH Macs |
+| `session-roster` | Keep one orchestrator's own list of sessions in a private file (place, role, process, task, end marker) and compare it with their live screens in one read-only command: working, idle, finished, stuck or waiting for an answer, how many of each, and what changed; the skill also describes a useful status report |
 | `fleet-ops` | Observe sessions, host observability/port-watch health, host resources and every Mech's issue/PR backlog in one pass, rank findings, route each to the user, the responsible claw or XMechBay maintenance, prepare per-claw briefs and guarded dispatch commands, and synthesize systemic recommendations with non-duplicate GitHub issue drafts (`recommend`; [playbook](docs/fleet-operations-playbook.md)) |
 | `mech-work-priority` | Rank the next work for each Mech from a `fleet-ops` run plus a hand-written overlay, and route each ready item to the host that prefers its workload (compute, data, API or light), within each host's disk, load and session limits; writes a private plan and starts nothing |
 | `session-freshness` | Check, read-only, whether the folder of every open agent session has the current main of its GitHub repository: commits behind (by GitHub now, not by the folder's last fetch), unpushed commits, uncommitted files and what main has that the session lacks; it never fetches, pulls or switches branches |
@@ -41,7 +42,7 @@ guide](docs/publication-migration.md) and install the local publication guard.
 Python 3.10 or later is required for the general script suite; `fleet-session-status`
 (`fleet_collect.py`, `fleet_view.py`, `fleet_status.py`, `fleet_dashboard.py`),
 `fleet-ops` (`fleet_ops.py`, `host_resources_probe.py`), `mech-work-priority`
-(`mech_work_priority.py`), and the tmp-state guard
+(`mech_work_priority.py`), `session-roster` (`roster.py`), and the tmp-state guard
 (`tmp_state_guard.py`, `install_tmp_state_guard.py`) also run on Python 3.9
 (stock macOS `/usr/bin/python3`) using the standard library alone. Optional
 `.xlsx` workbook export in `scripts/fleet-status.sh` uses `XlsxWriter`

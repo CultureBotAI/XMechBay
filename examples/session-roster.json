@@ -1,0 +1,80 @@
+{
+  "name": "Example release",
+  "hosts": {
+    "local": {},
+    "laptop-a": {
+      "ssh": "laptop-a",
+      "ssh_options": []
+    }
+  },
+  "sessions": [
+    {
+      "name": "writer",
+      "role": "only writer",
+      "host": "laptop-a",
+      "pane": "%12",
+      "agent": "claude",
+      "pid": 500,
+      "agent_pid": 501,
+      "task": {
+        "what": "Fix the importer",
+        "ref": "#41",
+        "done_marker": "IMPORTER READY [0-9a-f]{40}",
+        "next": "review the pull request",
+        "since": "2026-01-05T09:20:00Z"
+      }
+    },
+    {
+      "name": "reviewer",
+      "role": "reviewer, read-only",
+      "host": "laptop-a",
+      "pane": "%14",
+      "agent": "codex",
+      "pid": 510,
+      "agent_pid": 511,
+      "task": {
+        "what": "Review the exporter",
+        "ref": "PR 55",
+        "done_marker": "REVIEW DONE \\d+ findings",
+        "next": "file the findings",
+        "since": "2026-01-05T09:00:00Z"
+      }
+    },
+    {
+      "name": "helper",
+      "role": "tests",
+      "host": "local",
+      "window": 187,
+      "agent": "claude",
+      "pid": 520,
+      "agent_pid": 521
+    },
+    {
+      "name": "scout",
+      "role": "surveys, read-only",
+      "host": "laptop-a",
+      "pane": "%16",
+      "agent": "agy",
+      "pid": 530,
+      "agent_pid": 531,
+      "task": {
+        "what": "Survey the dependencies",
+        "ref": "#39",
+        "done_marker": "SURVEY DONE \\d+ packages",
+        "next": "choose the upgrade",
+        "since": "2026-01-05T08:30:00Z"
+      }
+    }
+  ],
+  "checkouts": [
+    {
+      "name": "shared checkout",
+      "host": "laptop-a",
+      "path": "projects/example"
+    }
+  ],
+  "waiting_on_owner": [
+    "May PR 55 be merged after its findings are fixed?"
+  ],
+  "history": []
+}
