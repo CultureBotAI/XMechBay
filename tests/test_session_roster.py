@@ -69,6 +69,7 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(ROSTER.read_screen(CODEX_BUSY)["busy_for"], "5m 3s")
 
     def test_dialogs(self):
+        held = "› look\n\n• Working (5m 3s • esc to interrupt)\n\n• Queued follow-up inputs\n"
         for word, screen in (
                 ("approval", "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend"),
                 ("approval", "› run it\n\nWould you like to run the following command?\n› 1. Yes, proceed (y)\n  2. No (esc)\n"
@@ -84,6 +85,9 @@ class ScreenTests(unittest.TestCase):
                 ("question: Continue", "Continue with the sandbox off?\n❯ Yes\n  No\n\n  Esc to cancel · Enter to confirm"),
                 ("question: ", "❯ plan the fix\n⏺ I have a plan.\n Would you like to proceed?\n\n ❯ 1. Yes, and auto-accept edits\n   2. No, keep planning"),
                 ("question", "? Which branch?\n> main\n  dev\n\n  ↑/↓ Navigate · enter Select"),
+                ("question: Which branch should I use?", held + "  Which branch should I use?\n  › 1. main\n    2. dev\n    enter submit   ⌃] skip   ⇧→ main prompt"),
+                ("question: Which branch should I use?", held + "  Which branch should I use?\n  › 1. main\n    2. dev\n    enter submit   ⌃] skip\n" + CODEX_BOX),
+                ("question", held + "  ? Which branch should I use?\n    ⇧← to answer\n" + CODEX_BOX),
                 ("trust", "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No"),
                 ("sign-in", "Select login method:\n❯ 1. Subscription\n  2. Console")):
             with self.subTest(screen):

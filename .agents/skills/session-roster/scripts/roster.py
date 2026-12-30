@@ -69,6 +69,7 @@ STEP = re.compile(r"…\s*\(([^·()]*[^·()\d\s][^·()]*?)\s*·\s*(?:\d+h|\d+m|\
 DONE = re.compile(r"^[✻✽✶✳✢]\s+\S+ for \d")  # Claude's line below a finished turn
 SAID = re.compile(r"^[⏺•●]\s+(?=\S)")
 QUEUED = re.compile(r"^•\s+(?:Queued follow-up|Messages to be submitted)")  # Codex shows waiting messages below its status line
+QUESTION_KEYS = re.compile(r"⇧[←→]|⌃\] skip|\bto answer\b")
 OUTPUT = re.compile(r"^\s*(?:⎿|└\s|※)")  # output of a tool, or a recap by the program: not the agent's message
 # What a program itself prints when a turn ends badly, with its mark. "⏺" also opens an agent's message, so there only the exact words count.
 OWN, ANY = r"^\s*[■⎿└]\s*", r"^\s*[■⎿└⏺●]\s*"
@@ -273,13 +274,14 @@ def read_screen(raw, agent=""):
     below = lines[end + 1:] if box is not None else lines[-6:]
 
     live = live_line(texts[:end])
-    # Codex puts a dialog in the place of its status line, so beside that line only the text of a waiting message looks like one.
-    waiting = live and any(QUEUED.match(text) for text in texts[-40:]) and "to answer" not in " ".join(below)
-    if STATES.get(status) == "answer" and not waiting or MENU_HINT.search("\n".join(below)) or box is None and any(CHOICE.match(text) for text in texts[-16:]):
+    # Below its status line Codex shows waiting messages of the operator, which may hold any words, and its own questions, with key hints.
+    queue = next((index for index, text in enumerate(texts) if live and QUEUED.match(text)), None)
+    held = queue is not None and any(QUESTION_KEYS.search(text) for text in texts[queue:])
+    if held or STATES.get(status) == "answer" and queue is None or MENU_HINT.search("\n".join(below)) or box is None and any(CHOICE.match(text) for text in texts[-16:]):
         tail = lines[-16:]
         first = next((index for index, line in enumerate(tail) if re.match(r"^(?:[❯›»>]\s*)?(?:1[.)]\s|(?:Yes|Allow)\b)", line)), len(tail))
         words = [line for line in tail[max(0, first - 4):first] if re.search(r"\w", line) and not SIGN.match(line)
-                 and not MODE_LINE.search(line) and not READER._is_footer(line)]
+                 and not any(pattern.search(line) for pattern in (MODE_LINE, LIVE, QUEUED, QUESTION_KEYS)) and not READER._is_footer(line)]
         kind = status.lower().replace("-prompt", "") if STATES.get(status) == "answer" else "question"
         if kind == "question" and re.search(r"\b(?:log ?in|sign[ -]in)\b", " ".join(words), re.I):
             kind = "sign-in"
