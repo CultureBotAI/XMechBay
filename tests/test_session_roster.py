@@ -105,6 +105,8 @@ class ScreenTests(unittest.TestCase):
         asking = CLAUDE_IDLE.replace("All done.", "Which version, 2 or 3? I need\n  this to go on.")
         self.assertIn("Which version, 2 or 3?", ROSTER.read_screen(asking)["detail"])
         self.assertIn("confirm", ROSTER.read_screen("⏺ It is ready.\n  Please confirm that I should push it.\n" + BOX)["detail"])
+        for hint in ("  new task? /clear to save 141.5k …", " " * 30 + "Ready to update?", "∷ Want a tip?"):
+            self.assertEqual(ROSTER.read_screen("⏺ Done.\n%s\n%s" % (hint, BOX))["detail"], "", hint)
         self.assertEqual(ROSTER.read_screen("⏺ Which one?\n❯ the first\n⏺ Thank you.\n  It is changed.\n  And tested.\n" + BOX)["detail"], "")
 
     def test_short_dialog_below_a_message_of_the_operator_is_not_an_input_box(self):
@@ -173,6 +175,8 @@ class ScreenTests(unittest.TestCase):
                 ("usage limit: You've hit your usage limit", "■ You've hit your usage limit. Try later.\n" + CODEX_BOX + " · Pursuing goal (3h 1m)"),
                 ("error: API Error: 529", "⏺ API Error: 529 Overloaded\n◎ /goal active (2h)\n" + BOX),
                 ("usage limit: Session limit", "⏺ Work.\n  ⎿  Session limit reached ∙ resets 3pm\n" + BOX),
+                ("error: API Error: Unable to connect to API", "⏺ Pushed.\n  Ran 5 shell commands\n∷ API Error: Unable to connect to API: certificate verification\n  failed. If it is a\n"
+                                                               "  proxy, see the documentation\n  new task? /clear to save 141.5k … · ✘ Auto-update failed\n" + BOX),
                 ("error: Unable to connect", "⏺ Unable to connect to API. Check your internet connection\n" + BOX),
                 ("Goal paused", "• Report.\n" + CODEX_BOX + " · Goal paused (/goal resume)")):
             with self.subTest(screen):
@@ -186,6 +190,7 @@ class ScreenTests(unittest.TestCase):
                        "⏺ The importer goes on after\n  Interrupted downloads.\n" + BOX, "⏺ I closed 3 task(s).\n" + BOX,
                        "There was a network issue connecting to the server.\nTried again.\nIt is fixed." + AGY_BOX,
                        CLAUDE_IDLE + "    Update available! Run: brew upgrade example",
+                       "⏺ Done.\n∷ Compacted while idle, before the prompt cache expired\n" + BOX,
                        "⏺ Done. The log says:\n  * Loading records…\n✻ Baked for 3s\n" + BOX,
                        "• Done. A run can be stopped (press esc to interrupt) at any time.\n" + CODEX_BOX,
                        "  ⎿  You've hit your session limit\n❯ go on\n⏺ Done.\n" + BOX):

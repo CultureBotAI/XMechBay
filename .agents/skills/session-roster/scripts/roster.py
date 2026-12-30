@@ -70,9 +70,10 @@ DONE = re.compile(r"^[✻✽✶✳✢]\s+\S+ for \d")  # Claude's line below a f
 SAID = re.compile(r"^[⏺•●]\s+(?=\S)")
 QUEUED = re.compile(r"^•\s+(?:Queued follow-up|Messages to be submitted)")  # Codex shows waiting messages below its status line
 QUESTION_KEYS = re.compile(r"⇧[←→]|⌃\] skip|\bto answer\b")
-OUTPUT = re.compile(r"^\s*(?:⎿|└\s|※)")  # output of a tool, or a recap by the program: not the agent's message
+OUTPUT = re.compile(r"^\s*(?:⎿|└\s|※|∷)")  # output of a tool, or a note by the program: not the agent's message
+HINT = re.compile(r"^\s{20,}\S|^\s*new task\? /clear")  # what Claude Code writes at the right, above its input box
 # What a program itself prints when a turn ends badly, with its mark. "⏺" also opens an agent's message, so there only the exact words count.
-OWN, ANY = r"^\s*[■⎿└]\s*", r"^\s*[■⎿└⏺●]\s*"
+OWN, ANY = r"^\s*[■⎿└∷]\s*", r"^\s*[■⎿└∷⏺●]\s*"
 STOPPED = (
     ("interrupted", re.compile(OWN + r"(?:Interrupted\b|Conversation interrupted)")),
     ("usage limit", re.compile(ANY + r"(?:You(?:'|’)?(?:ve| have) (?:hit|reached) your\b|You(?:'|’)?(?:re| are) out of\b|Credit balance is too low)|"
@@ -192,7 +193,10 @@ def plain_screen(raw):
     # The shared reader knows a footer by the name of the model. Claude Code shows one only with some status lines.
     signs = [index for index, text in enumerate(out) if SIGN.match(text)]
     for index, text in enumerate(out):  # words that the shared reader takes for a state wherever they stand
-        out[index] = text.replace("task(s)", "tasks") if signs and index < signs[-1] else re.sub(r"\s*Update available! Run: .*", "", text)
+        if signs and index < signs[-1]:
+            out[index] = "" if HINT.match(text) else text.replace("task(s)", "tasks")
+        else:
+            out[index] = re.sub(r"\s*Update available! Run: .*", "", text)
     below = out[signs[-1] + 1:] if signs else []
     rule = next((index for index, text in enumerate(below) if RULE.match(text)), None)
     if rule is not None and any(MODE_LINE.search(text) for text in below[rule:]) and not any(READER._is_footer(text.strip()) for text in below):
@@ -269,7 +273,7 @@ def read_screen(raw, agent=""):
     else:  # no marks: the operator's message ends at the first empty line
         message = texts[next((index for index in sorted(gaps) if asked and start <= index < end), start):end]
     cut = next((index for index, text in enumerate(message) if OUTPUT.match(text)), len(message))
-    seen["message"] = message = [text for text in message[:cut] if not DONE.match(text) and not RULE.match(text)]
+    seen["message"] = message = [text for text in message[:cut] if not any(pattern.match(text) for pattern in (DONE, RULE))]
     seen["digest"] = digest(message)
     below = lines[end + 1:] if box is not None else lines[-6:]
 
@@ -290,14 +294,14 @@ def read_screen(raw, agent=""):
 
     if live or status == "Working" or any(re.search(r"(?:^|·\s*)esc to interrupt\b", line) for line in below):
         step, elapsed = STEP.search(" ".join(lines[-40:])), ELAPSED.search(live)
-        seen.update(state="working", said=private(step.group(1).strip() if step and "esc to" not in step.group(1) else (view["activity"] or "").split("⎿")[0].strip(), 160),
+        seen.update(state="working", said=private(step.group(1).strip() if step and "esc to" not in step.group(1) else re.split("⎿|─{4}", view["activity"] or "")[0].strip(), 160),
                     busy_for=elapsed.group(1) if elapsed else (view["timer"] or {}).get("text", ""))
         return seen
     kind, line = stop_line(texts[start:end])
     if kind == "interrupted":
         seen["notices"].append("its last turn was interrupted")
     elif kind:
-        seen.update(state="trouble", detail=private("%s: %s" % (kind, line.strip("■⎿└⏺● "))))
+        seen.update(state="trouble", detail=private("%s: %s" % (kind, line.strip("■⎿└∷⏺● "))))
         return seen
     if STATES.get(status) in ("working", "trouble") or "task-present" in view["flags"]:  # a goal, or work in the background
         seen.update(state=STATES.get(status, "working"), detail=status, busy_for=(view["timer"] or {}).get("text", ""), said=private(view["activity"] or "", 160))
@@ -313,7 +317,8 @@ def read_screen(raw, agent=""):
     # a question or request in plain text at the end of the message
     asks = re.findall(r"[^.?!]*\?(?=[\s\"')*]|$)", " ".join(whole_secrets(message))[-400:])
     ending = " ".join(line.strip() for line in message[-3:])
-    seen["detail"] = private(view.get("agent_message") or (asks[-1].strip() if asks and asks[-1].strip() in ending else ""))
+    request = view.get("agent_message") or ""
+    seen["detail"] = private(request if request and not OUTPUT.match(request) else (asks[-1].strip() if asks and asks[-1].strip() in ending else ""))
     return seen
 
 
@@ -559,7 +564,7 @@ def lasted(row, moment):
     if not row["earliest"]:
         return "at least " + low if row["since"] != stamp(moment) else "not known yet"
     high = span(row["earliest"], moment)
-    if row["since"] == stamp(moment):
+    if low == "0 min":
         return "at most " + high
     share = (moment - parse_time(row["since"])).total_seconds() / max(1.0, (moment - parse_time(row["earliest"])).total_seconds())
     return low if low == high else "about " + high if share > 0.9 else low + " to " + high
