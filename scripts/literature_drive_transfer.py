@@ -942,7 +942,20 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
                 receipt.update(stop_reason="verification_limit",
                                remaining_unverified_records=len(unchecked_records))
                 return "partial"
-            read_records(transport, module, sorted(unchecked_records), metadata=metadata)
+
+            def audit_candidates():
+                # Keep one aggregate size and integrity check across the
+                # audit, stopping only between complete provider reads.
+                for item in sorted(unchecked_records):
+                    if receive_only and time.monotonic() >= transport.deadline:
+                        return
+                    yield item
+
+            audited = read_records(transport, module, audit_candidates(), metadata=metadata)
+            if len(audited) != len(unchecked_records):
+                receipt.update(stop_reason="checkpoint_reserve",
+                               remaining_unverified_records=len(unchecked_records) - len(audited))
+                return "partial"
         for sha, record in local.items():
             obj = record["object_sha256"]
             if (hub or (sha in advertised and record["kind"] == "abstract")) and obj not in verified_local_objects:

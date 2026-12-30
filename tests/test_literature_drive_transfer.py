@@ -331,6 +331,39 @@ class DriveTransferTests(unittest.TestCase):
         self.assertNotIn("read_records", result["transfer_calls"])
         self.assertEqual(self.transfer.run(self.configs["worker"], "receive", receive_limit=3)["status"], "ok")
 
+    def test_receive_defers_audit_at_deadline_after_install_and_between_reads(self):
+        for i in range(3):
+            self.add("central", identifier="doi:10.1234/audit-%d" % i)
+        self.sync("central")
+        before = self.cloud_snapshot()
+        records = self.store("central").records()
+        self.store("worker").install_records(list(records.values())[:2])
+        (self.base / "fault").write_text("listing-no-checksum")
+
+        class ExpireAfterRead(self.transfer.RcloneTransport):
+            def read(self, path, limit, missing=False):
+                data = super().read(path, limit, missing)
+                if path.startswith("records/"):
+                    self.deadline = 0
+                return data
+
+        # First the last missing record is installed. On the next run the
+        # same deadline is reached after the first of three audit reads.
+        for incoming in (1, 0):
+            receipt = self.transfer.run(self.configs["worker"], "receive", receive_limit=4,
+                                        transport_factory=ExpireAfterRead)
+            self.assertEqual(receipt["starting_incoming_records"], incoming)
+            self.assertEqual(receipt["remaining_incoming_records"], 0)
+            self.assertEqual(receipt["status"], "partial")
+            self.assertEqual(receipt["stop_reason"], "checkpoint_reserve")
+            self.assertEqual(receipt["remaining_unverified_records"], 2)
+            self.assertEqual(receipt["transfer_calls"]["read_records"], 1)
+            self.assertEqual(self.store("worker").records(), records)
+        result = self.transfer.run(self.configs["worker"], "receive", receive_limit=4)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["transfer_calls"]["read_records"], 3)
+        self.assertEqual(self.cloud_snapshot(), before)
+
     def test_receive_refuses_unsafe_modes_and_missing_hub(self):
         self.add("worker")
         for node, args in (("worker", []), ("worker", ["--limit", "0"]), ("worker", ["--limit", "101"]),

@@ -249,8 +249,10 @@ back up the current files before a separately approved switchover.
 Receive reserves 10% of the transfer budget, capped at 30 seconds, for
 local checkpointing and the receipt. The provider deadline is shortened
 accordingly. At a record boundary, `partial` with `checkpoint_reserve`
-means the next record was left for a later run. A provider timeout during
-a record remains a failure. Local validation, lock wait and filesystem
+means the next record was left for a later run. During a final audit,
+`remaining_unverified_records` counts entries still unchecked in this
+snapshot. A retry checks the current snapshot again. A provider timeout
+during a record remains a failure. Local validation, lock wait and filesystem
 operations can extend wall time beyond the provider budget.
 
 If the final audit needs more record bodies than the remaining allowance
@@ -540,13 +542,18 @@ Receipts include the measured wait, transfer call counts and verified
 checkpoint totals when available. Provider stderr and command arguments
 stay out of these diagnostics.
 
-For a slow single lookup or selected publication, run
-`scripts/adhoc/measure_drive_fanout.py --config` with the installed
-binding. Use `--plan` first. Its read-only probe counts the missing
-manifest entries once per node, then measures one record read. A record
-present in multiple peer manifests can cost multiple reads. These checks
-occur before the requested publication. The run budget covers all of
-them, even when every individual command finishes within its timeout.
+For a slow selected publication on an updated cache, inspect
+`lock_wait_seconds`, `transfer_seconds` and `transfer_calls` in the
+single-record receipt. The cache reads both manifests and opens only
+the selected record and payload.
+
+A lookup without a local match, a selected operation on the hub or an
+older cache release can still read unrelated catalog entries. To estimate
+this cost, run `scripts/adhoc/measure_drive_fanout.py --config` with the
+installed binding. Use `--plan` first. The read-only probe counts missing
+entries per node and times one record read. The same record in multiple
+manifests can cost several reads. Together these reads can exhaust the
+run budget even when each finishes within its own timeout.
 
 To stop scheduled Drive transfers, boot out only its dedicated LaunchAgent.
 Keep source objects, catalogs, OAuth profiles and prior immutable releases;
