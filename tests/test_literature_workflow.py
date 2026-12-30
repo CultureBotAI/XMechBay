@@ -195,6 +195,49 @@ class LiteratureWorkflowTests(unittest.TestCase):
         self.assertFalse((self.base / "events.jsonl").exists())
         self.assertFalse((self.base / "reads.jsonl").exists())
 
+    def test_selected_artifact_skips_a_thousand_cold_hub_records(self):
+        # Publish one fixture, then populate the synthetic hub directly so
+        # the measured subprocesses belong only to the selected ingest.
+        seed = self.cli("central", *self.ingest_args())
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        template = self.store("central").records()[json.loads(seed.stdout)["record_sha256"]]
+        keys = []
+        for i in range(1000):
+            record = dict(template, identifiers=["doi:10.1234/fixture-%d" % i])
+            key = self.store_module.record_hash(record)
+            keys.append(key)
+            (self.cloud / "records" / (key + ".json")).write_bytes(self.store_module.canonical_bytes(record))
+        manifest = self.workflow.encoded(dict(schema_version=1, node="central",
+                                              record_schema_versions=[1, 2], records=sorted(keys)))
+        sha = hashlib.sha256(manifest).hexdigest()
+        (self.cloud / "manifests/central" / (sha + ".json")).write_bytes(manifest)
+        head = self.workflow.encoded(dict(schema_version=1, node="central", manifest_sha256=sha))
+        (self.cloud / "heads/central.json").write_bytes(head)
+        reads = self.base / "reads.jsonl"
+        reads.write_text("")
+        self.source.write_bytes(b'{"sample": 42}\n')
+        descriptor = self.base / "provenance.json"
+        descriptor.write_bytes(self.workflow.encoded({
+            "provider": "Example", "dataset": "Synthetic", "dataset_version": "1",
+            "retrieved_at": None, "source_modified_at": None,
+            "request": {"method": "GET", "parameters": {}, "body_sha256": None, "summary": "Fixture"}}))
+        result = self.cli("worker", "ingest-artifact", self.source, "--id", "source:example:cold",
+                          "--media-type", "application/json", "--provenance-file", descriptor,
+                          "--rights", "open-access", "--source-url", "https://example.invalid/cold")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = json.loads(result.stdout)
+        key, obj = info["record_sha256"], info["object_sha256"]
+        self.assertEqual(json.loads(Path(info["receipt_path"]).read_bytes())["status"], "shared")
+        self.assertEqual(set(self.store("worker").records()), {key})
+        self.assertEqual((self.cloud / "heads/central.json").read_bytes(), head)
+        self.assertEqual((self.cloud / "objects/sha256" / obj).read_bytes(), self.source.read_bytes())
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertEqual([p for p in paths if p.startswith("records/")], ["records/" + key + ".json"])
+        self.assertEqual([p for p in paths if p.startswith("objects/")], ["objects/sha256/" + obj])
+        self.assertFalse((self.base / "listings.jsonl").exists())
+        self.assertEqual(info["drive_receipt"]["added_to_manifest"], 1)
+        self.assertLessEqual(info["drive_receipt"]["transfer_calls"]["read_records"], 2)
+
     def test_artifact_preserves_exact_provenance_and_license(self):
         provenance = {"provider": "Example", "dataset": "Synthetic", "dataset_version": "1",
                       "retrieved_at": None, "source_modified_at": None,
