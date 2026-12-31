@@ -89,6 +89,47 @@ class DriveInstallerTests(unittest.TestCase):
         with mock.patch.object(installer, "launchctl", side_effect=self.launchd):
             return installer.install(plan or self.plan, content or self.content, self.bundle, self.runtime, os.getuid(), prepare)
 
+    def test_client_pin_is_fresh_cache_only_and_leaves_loaded_job_alone(self):
+        with self.assertRaises(ValueError):
+            installer.client_runtime(self.input, self.root, self.home, prepare=True)
+        self.config.update(role="cache", node="example-cache", hub="example-hub", peers=[])
+        self.write_config()
+        old = Path(self.plan["plist_path"])
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"Synthetic scheduled job")
+        self.launchd.loaded = True
+        with mock.patch.object(installer, "launchctl", self.launchd):
+            plan = installer.client_runtime(self.input, self.root, self.home)
+            self.assertFalse(self.root.exists())
+            self.assertNotIn("plist", plan)
+            result = installer.client_runtime(self.input, self.root, self.home, prepare=True)
+            self.assertEqual(result, dict(plan, action="prepared-client"))
+            self.assertEqual(json.loads((self.root / "client.json").read_bytes()), result)
+            config = Path(result["config_path"])
+            self.assertEqual(hashlib.sha256(config.read_bytes()).hexdigest(), result["config_sha256"])
+            self.assertEqual(json.loads(config.read_bytes())["release"], result["release"])
+            self.assertTrue(installer.verify_release(result, self.bundle))
+            self.assertFalse((self.root / "preparation.json").exists())
+            with self.assertRaisesRegex(ValueError, "fresh"):
+                installer.client_runtime(self.input, self.root, self.home, prepare=True)
+        self.assertEqual(old.read_bytes(), b"Synthetic scheduled job")
+        self.assertEqual(self.launchd.calls, [])
+
+    def test_client_requires_an_existing_private_parent_even_for_planning(self):
+        self.config.update(role="cache", node="example-cache", hub="example-hub", peers=[])
+        self.write_config()
+        parent = self.home / "parent"
+        with mock.patch.object(installer, "launchctl", self.launchd):
+            for mode in (None, 0o755):
+                if mode is not None:
+                    parent.mkdir()
+                    parent.chmod(mode)
+                for prepare in (False, True):
+                    with self.assertRaises((FileNotFoundError, ValueError)):
+                        installer.client_runtime(self.input, parent / "client", self.home, prepare=prepare)
+                    self.assertFalse((parent / "client").exists())
+        self.assertEqual(self.launchd.calls, [])
+
     def test_fanout_plan_accepts_prepared_release_without_transfer_state(self):
         self.install(prepare=True)
         spec = importlib.util.spec_from_file_location(

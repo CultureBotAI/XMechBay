@@ -195,14 +195,14 @@ class LiteratureWorkflowTests(unittest.TestCase):
         self.assertFalse((self.base / "events.jsonl").exists())
         self.assertFalse((self.base / "reads.jsonl").exists())
 
-    def test_selected_artifact_skips_a_thousand_cold_hub_records(self):
+    def synthetic_catalog(self, count):
         # Publish one fixture, then populate the synthetic hub directly so
-        # the measured subprocesses belong only to the selected ingest.
+        # the measured subprocesses belong only to the operation under test.
         seed = self.cli("central", *self.ingest_args())
         self.assertEqual(seed.returncode, 0, seed.stderr)
         template = self.store("central").records()[json.loads(seed.stdout)["record_sha256"]]
         keys = []
-        for i in range(1000):
+        for i in range(count):
             record = dict(template, identifiers=["doi:10.1234/fixture-%d" % i])
             key = self.store_module.record_hash(record)
             keys.append(key)
@@ -215,6 +215,42 @@ class LiteratureWorkflowTests(unittest.TestCase):
         (self.cloud / "heads/central.json").write_bytes(head)
         reads = self.base / "reads.jsonl"
         reads.write_text("")
+        return head, reads
+
+    def test_cold_get_retries_without_exposing_a_partial_match_or_uploading(self):
+        head, reads = self.synthetic_catalog(9)
+        events = (self.base / "events.jsonl").read_bytes()
+        keys = sorted(p for p in (self.cloud / "records").glob("*.json")
+                      if "fixture-" in p.read_text())
+        target = json.loads(keys[0].read_bytes())
+        args = ("get", "--id", target["identifiers"][0], "--kind", "pdf")
+        for remaining in (5, 1):
+            result = self.cli("worker", *args)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            status = self.store("worker").root / ".drive-transfer" / "status.json"
+            self.assertIn(b"lookup_incomplete", result.stderr, status.read_bytes())
+            expected = dict(status="failed", reason="lookup_incomplete",
+                            discovery_reads=4, remaining_records=remaining)
+            self.assertEqual(json.loads(result.stderr.splitlines()[-1]), expected)
+            self.assertEqual(json.loads(status.read_bytes())["remaining_records"], remaining)
+            self.assertEqual(self.store("worker").records(), {})
+            self.assertNotIn("objects/", reads.read_text())
+        result = self.cli("worker", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = json.loads(result.stdout)
+        self.assertEqual(info["discovery_reads"], 1)
+        self.assertEqual(info["uploaded_objects"], 0)
+        self.assertEqual(Path(info["local_path"]).read_bytes(), self.source.read_bytes())
+        self.assertEqual(info["object_sha256"], target["object_sha256"])
+        self.assertEqual(len(self.store("worker").records()), 1)
+        paths = [json.loads(line)["path"] for line in reads.read_text().splitlines()]
+        self.assertEqual([p for p in paths if p.startswith("records/")],
+                         ["records/" + key.name for key in keys])
+        self.assertEqual((self.cloud / "heads/central.json").read_bytes(), head)
+        self.assertEqual((self.base / "events.jsonl").read_bytes(), events)
+
+    def test_selected_artifact_skips_a_thousand_cold_hub_records(self):
+        head, reads = self.synthetic_catalog(1000)
         self.source.write_bytes(b'{"sample": 42}\n')
         descriptor = self.base / "provenance.json"
         descriptor.write_bytes(self.workflow.encoded({
@@ -245,10 +281,14 @@ class LiteratureWorkflowTests(unittest.TestCase):
                                   "body_sha256": None, "summary": "Validated synthetic source"}}
         descriptor = self.base / "provenance.json"
         descriptor.write_bytes(self.workflow.encoded(provenance))
-        result = self.cli("worker", "ingest-artifact", self.source, "--id", "source:example:fixture",
+        result = self.cli("worker", "--hold-publication", "ingest-artifact", self.source,
+                          "--id", "source:example:fixture",
                           "--media-type", "application/json", "--provenance-file", descriptor,
-                          "--rights", "licensed", "--license", "Synthetic institutional license", "--defer")
+                          "--rights", "licensed", "--license", "Synthetic institutional license")
         self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["reason"], "deferred")
+        self.assertFalse((self.base / "events.jsonl").exists())
+        self.assertFalse((self.base / "reads.jsonl").exists())
         record = self.store("worker").records()[json.loads(result.stdout)["record_sha256"]]
         self.assertEqual(record["schema_version"], 2)
         self.assertEqual(record["provenance"], provenance)

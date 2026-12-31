@@ -293,10 +293,36 @@ manifest. An interruption during a head readback requires the next run to read
 the actual head. One record, its required readbacks, and initial catalog
 inspection still have to fit the configured byte, time and disk budgets.
 
-A lookup for a new publication also reuses unrelated metadata from the local
-catalog. It reads new matching records from Drive, checks for conflicting
-versions and verifies the requested payload before accepting its citation.
-A previously verified local record and payload can still be retrieved offline.
+## Resuming a cache lookup
+
+A cache with a verified local match can serve it offline. For a new identifier,
+`get` reads a fresh hub head and verifies the manifest. Discovery reuses
+matching catalog hashes and opens at most four new record bodies per attempt.
+The provider budget for discovery is 15 seconds or the remaining run budget,
+whichever is shorter. Local catalog validation, checkpoint writes and the
+requested payload can take additional time. Hub lookups still examine peer
+catalogs.
+
+The private file `.drive-transfer/lookup-v1.json` holds verified metadata
+and digests of unresolved queries. Each retry verifies the checkpoint and
+reuses only hashes in the new manifest. A scheduled receive can install one
+version between retries. The pending query still requires a complete check
+before an unqualified lookup can return that version. A complete scan
+also clears earlier pending queries unless competing versions remain.
+A local hit with an explicit object hash verifies the local record, size
+and bytes independently of the discovery checkpoint.
+
+Exit 1 with `lookup_incomplete` means more discovery is needed. Check
+`discovery_reads` and `remaining_records` in the receipt. Retry the same
+lookup later or let the receiver catch up. A new manifest can change the
+remaining count. A command timeout or integrity failure has its own failure
+reason. Previous verified reads survive interruption.
+
+Only a complete snapshot can establish absence or a unique match during
+discovery. With multiple object hashes, supply the intended `--sha256`.
+After verifying the requested payload, a cache installs up to four records
+from a small snapshot or just the selected record from a larger one. The
+remaining metadata stays outside the store. Lookup cannot upload.
 
 ## Investigating an interrupted cache publication
 
@@ -547,8 +573,9 @@ For a slow selected publication on an updated cache, inspect
 single-record receipt. The cache reads both manifests and opens only
 the selected record and payload.
 
-A lookup without a local match, a selected operation on the hub or an
-older cache release can still read unrelated catalog entries. To estimate
+A [cold cache lookup](#resuming-a-cache-lookup) limits new record reads
+per attempt. A selected operation on the hub or an older cache release
+can still read every missing catalog entry. To estimate
 this cost, run `scripts/adhoc/measure_drive_fanout.py --config` with the
 installed binding. Use `--plan` first. The read-only probe counts missing
 entries per node and times one record read. The same record in multiple

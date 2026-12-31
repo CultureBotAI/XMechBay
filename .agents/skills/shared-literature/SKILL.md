@@ -7,7 +7,7 @@ description: Retrieve and register publication PDFs, abstracts, full text, and d
 
 Use the installed `~/.local/bin/literature` command for shared research material.
 It checks the configured local store first, retrieves missing content through
-Drive, and publishes explicitly registered acquisitions. Direct SSH between
+Drive, and normally publishes explicitly registered acquisitions. Direct SSH between
 machines is not required. Respect the user's explicit choice of source or storage
 scope; this workflow does not authorize sharing with other people.
 
@@ -27,6 +27,11 @@ returned verified path. When several content versions exist, select the intended
 miss can require acquisition, while an integrity, authentication or configuration
 failure needs diagnosis. Do not treat every failed lookup as permission to fetch
 a new copy or fall back to SSH.
+
+If a cache reports `lookup_incomplete`, retry the same lookup later.
+The client has saved verified progress. A partial search cannot establish
+absence or resolve competing versions. Avoid a tight retry loop while the
+scheduled receiver is catching up.
 
 ## Register an acquisition as part of research
 
@@ -62,6 +67,11 @@ Exit `2` means the import is durable but publication is pending; report that
 state and retain the original. Use `literature sync --record-sha256 HASH` for an
 explicit retry of that record without re-importing it. Exit `0` from ingestion
 means the selected publication succeeded. Exit `1` is another failure.
+
+Check `literature status` for `hold_publication`. During a hold this
+launcher defers both import commands and refuses sync, including an exact
+retry. Keep the pending receipt and wait for separate authorization to
+publish. A receive-only schedule leaves those records local.
 
 Updated content is another imported version. Do not overwrite hash-named objects
 or edit catalog files. Keep originals until the required hub copy is verified;

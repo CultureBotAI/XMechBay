@@ -6,6 +6,8 @@ an installation base separate from the existing Literature store and OAuth dir.
 Outputs with --prepare: immutable runtime, private config and preparation receipt;
 no LaunchAgent plist or bootstrap. After a separately verified transfer canary,
 --apply loads only that same prepared pin/config and writes an install receipt.
+With --client-only, plan or prepare a separate cache runtime in a fresh root.
+That mode has no schedule, launchctl calls, or activation step.
 The candidate may omit release; a supplied release must match the captured code.
 OAuth configuration is checked by the transport but never copied or hashed here.
 No login, cloud requests, store initialization, removal or loaded-job updates.
@@ -261,6 +263,36 @@ def require_prepared(plan, config_bytes, old_config, release_exists):
         raise RuntimeError("Prepared installation differs from this activation plan")
 
 
+def client_runtime(candidate, root, home, prepare=False):
+    """Prepare a cache client pin without editing any installed job or config."""
+    root, home = absolute(root), absolute(home)
+    if home not in root.parents or os.path.lexists(str(root)):
+        raise ValueError("Client requires a fresh private root below home")
+    disjoint_roots(root, home / "Library" / "LaunchAgents")
+    require_private_directory(root.parent)
+    plan, content, bundle, runtime = build_plan(candidate, root, home, receive_limit=1)
+    result = {key: plan[key] for key in ("root", "config_path", "config_sha256", "release",
+                                         "source_sha256", "cloud_access_performed",
+                                         "oauth_configuration_copied")}
+    result.update(action="plan-client", schedule_changed=False)
+    if prepare:
+        root.mkdir(mode=0o700)
+        private_directory(root)
+        private_directory(root / "releases")
+        release = Path(plan["release"])
+        release.mkdir(mode=0o700)
+        for name in SOURCES:
+            write_new(release / name, bundle[name], 0o444)
+        release.chmod(0o500)
+        verify_release(plan, bundle)
+        config = Path(plan["config_path"])
+        write_new(config, content)
+        runtime.inspect_config(config, verify_runtime=True)
+        result.update(action="prepared-client")
+        write_new(root / "client.json", encoded(result))
+    return result
+
+
 def install(plan, config_bytes, bundle, runtime, uid, prepare=False):
     if uid != os.getuid():
         raise ValueError("Installation UID differs from the current user")
@@ -345,7 +377,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--root", type=Path)
-    parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL)
+    parser.add_argument("--interval", type=int)
+    parser.add_argument("--client-only", action="store_true",
+                        help="plan or prepare a cache runtime in a fresh --root without touching launchd")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--publish-limit", type=int,
                       help="maximum record updates per scheduled sync (default: 1)")
@@ -355,12 +389,20 @@ def main(argv=None):
     phase.add_argument("--prepare", action="store_true", help="write pinned runtime/config without creating or loading a schedule")
     phase.add_argument("--apply", action="store_true", help="activate the matching prepared runtime/config after the single-record canary")
     args = parser.parse_args(argv)
+    if args.client_only and (not args.root or args.apply or args.interval is not None
+                             or args.publish_limit is not None or args.receive_limit is not None):
+        parser.error("Client mode requires --root and refuses scheduling or activation options")
     if (args.prepare or args.apply) and (sys.platform != "darwin" or os.getuid() == 0):
         parser.error("Mutation requires a non-root macOS GUI login user")
     home = Path.home()
     root = args.root or home / ".local/share/xmechbay/literature-drive"
     try:
-        plan, content, bundle, runtime = build_plan(args.config, root, home, args.interval,
+        if args.client_only:
+            result = client_runtime(args.config, root, home, prepare=args.prepare)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        interval = DEFAULT_INTERVAL if args.interval is None else args.interval
+        plan, content, bundle, runtime = build_plan(args.config, root, home, interval,
                                                     publish_limit=args.publish_limit, receive_limit=args.receive_limit)
         result = (install(plan, content, bundle, runtime, os.getuid(), prepare=args.prepare)
                   if args.prepare or args.apply else plan)

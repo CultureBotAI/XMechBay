@@ -150,10 +150,13 @@ def make_plan(home, root, candidate, bundle, runtime):
     home, root = absolute(home), absolute(root)
     if not within(root, home) or root == home or set(bundle) != set(FILES):
         raise ValueError("Invalid installation root or captured bundle")
-    if set(candidate) != BINDING_FIELDS | {"context_files", "skill_directories"}:
+    if set(candidate) - {"hold_publication"} != BINDING_FIELDS | {"context_files", "skill_directories"}:
         raise ValueError("Unexpected candidate fields")
     binding = {name: candidate[name] for name in BINDING_FIELDS}
     binding, drive, _, _ = runtime.inspect_inputs(binding)
+    held = candidate.get("hold_publication", False)
+    if type(held) is not bool or (held and drive["role"] != "cache"):
+        raise ValueError("A publication hold requires a Boolean and a cache")
     for forbidden in (drive["root"], Path(binding["drive_config"]).parent,
                       Path(drive["rclone_config"]).parent):
         disjoint_roots(root, forbidden)
@@ -183,6 +186,7 @@ def make_plan(home, root, candidate, bundle, runtime):
     launch = ("#!/bin/sh\n# XMechBay managed literature workflow; immutable reviewed release.\n"
               "umask 077\nexec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "
               + PYTHON + " -E -s -B " + shlex.quote(str(release / FILES[0]))
+              + (" --hold-publication" if held else "")
               + " --config " + shlex.quote(str(config_path)) + ' "$@"\n').encode()
     preview = root / "previews" / (digest(launch) + ".sh")
     payload = bundle[FILES[2]]
@@ -194,6 +198,8 @@ def make_plan(home, root, candidate, bundle, runtime):
     if b"{{" in payload or b"}}" in payload:
         raise ValueError("Unknown context placeholder")
     receipt = installed_receipt(root)
+    if receipt and receipt.get("hold_publication") and "hold_publication" not in candidate:
+        raise ValueError("Update must explicitly retain or release the publication hold")
     prior = receipt["targets"] if receipt else {}
     retained_backups = receipt.get("backup_states", {}) if receipt else {}
     if not isinstance(retained_backups, dict):
@@ -250,6 +256,7 @@ def make_plan(home, root, candidate, bundle, runtime):
             "config_path": str(config_path), "config_sha256": digest(config_bytes),
             "launcher": str(launcher), "preview_launcher": str(preview),
             "preview_sha256": digest(launch), "targets": targets,
+            "hold_publication": held,
             "cloud_access_performed": False, "credentials_copied": False,
             "external_canary_required": True}
     return plan, config_bytes, outputs
@@ -330,7 +337,7 @@ def save_receipt(path, value):
 def binding_of(plan):
     return {name: plan[name] for name in ("root", "release", "release_sha256", "source_sha256",
                                         "config_path", "config_sha256", "launcher", "preview_launcher",
-                                        "preview_sha256", "targets")}
+                                        "preview_sha256", "targets", "hold_publication")}
 
 
 def install(plan, package, runtime, prepare=False):
@@ -396,6 +403,7 @@ def install(plan, package, runtime, prepare=False):
                "config_path": str(config_path), "config_sha256": plan["config_sha256"],
                "launcher": plan["launcher"], "targets": expected_targets, "backups": backups,
                "preview_launcher": str(preview), "preview_sha256": plan["preview_sha256"],
+               "hold_publication": plan["hold_publication"],
                "backup_states": backup_states,
                "created_files": [str(path) for path in changes if plan["targets"][str(path)]["before"] is None],
                "cloud_access_performed": False, "credentials_copied": False}

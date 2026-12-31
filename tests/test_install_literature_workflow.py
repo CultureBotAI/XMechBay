@@ -158,6 +158,49 @@ class WorkflowInstallerTests(unittest.TestCase):
         self.assertEqual(stable.stat().st_mode & 0o777, preview.stat().st_mode & 0o777)
         self.assertEqual(json.loads((self.root / "installation.json").read_bytes())["preview_sha256"], installer.digest(stable.read_bytes()))
 
+    def test_held_launcher_preserves_local_import_and_refuses_every_sync(self):
+        original = self.plan["preview_sha256"]
+        self.candidate["hold_publication"] = True
+        self.write_candidate()
+        self.plan, self.package, self.runtime = self.build()
+        self.assertTrue(self.plan["hold_publication"])
+        self.assertNotEqual(original, self.plan["preview_sha256"])
+        self.prepare()
+        self.assertTrue(json.loads(self.preview("status").stdout)["hold_publication"])
+        source = self.home / "synthetic.txt"
+        source.write_bytes(b"Synthetic local text")
+        args = ("--id", "doi:10.1234/example", "--kind", "abstract")
+        imported = self.preview("ingest", source, *args, "--media-type", "text/plain", "--rights", "unknown")
+        self.assertEqual(imported.returncode, 2, imported.stderr)
+        result = json.loads(imported.stdout)
+        self.assertEqual((result["status"], result["reason"]), ("pending", "deferred"))
+        self.assertEqual(Path(result["local_path"]).read_bytes(), source.read_bytes())
+        for extra in ((), ("--record-sha256", result["record_sha256"])):
+            sync = self.preview("sync", *extra)
+            self.assertEqual(sync.returncode, 1)
+            self.assertIn("publication held", sync.stderr)
+        self.assertFalse((self.store / ".drive-transfer").exists())
+        fetched = self.preview("get", *args)
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        self.assertEqual(json.loads(fetched.stdout)["scope"], "local-cache")
+        self.apply()
+        self.assertEqual(Path(self.plan["launcher"]).read_bytes(), Path(self.plan["preview_launcher"]).read_bytes())
+        del self.candidate["hold_publication"]
+        self.write_candidate()
+        with self.assertRaisesRegex(ValueError, "explicitly retain"):
+            self.build()
+        self.candidate["hold_publication"] = False
+        self.write_candidate()
+        released, _, _ = self.build()
+        self.assertEqual(released["preview_sha256"], original)
+
+    def test_hold_refuses_ambiguous_settings(self):
+        for value in (0, 1, "true", None):
+            self.candidate["hold_publication"] = value
+            self.write_candidate()
+            with self.assertRaisesRegex(ValueError, "publication hold"):
+                self.build()
+
     def test_activation_refuses_missing_changed_or_nonmatching_preview(self):
         self.prepare()
         preview = Path(self.plan["preview_launcher"])
