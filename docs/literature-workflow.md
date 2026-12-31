@@ -4,7 +4,8 @@ The `literature` command connects source acquisition to the configured shared
 store. A research session looks up and retrieves material through this command,
 uses its normal provider tools when new content is needed, validates that
 content, and calls `ingest` or `ingest-artifact`. Registration preserves the
-original file and immediately attempts to publish that selected acquisition.
+original file and normally attempts to publish that selected acquisition.
+Check `status` for a publication hold before planning an import.
 
 The command uses a reviewed immutable workflow release and a private binding to
 the installed Drive configuration and runtime. It does not choose a transport
@@ -60,6 +61,42 @@ attempt receipt. The receipt records lock wait and, after acquisition,
 for incoming work. A receive-only schedule leaves pending outgoing work
 for separate publication. The `--defer` flag alone cannot prevent a
 bidirectional job from publishing a record.
+
+If `get` returns `lookup_incomplete`, keep the same identifier, kind and
+optional object hash. Retry later. The [cache discovery checkpoint](drive-literature-transfer.md#resuming-a-cache-lookup)
+lets a later attempt resume safely. A partial search gives no evidence
+that a new acquisition is necessary.
+
+## Updating a cache client during a publication hold
+
+For a client upgrade that leaves an existing receive-only job running,
+prepare a separate Drive runtime. Use a private cache candidate with the
+same store and provider settings. Omit the old release path. Select a
+fresh directory under an existing private parent below home.
+
+```bash
+python3 -B scripts/install_literature_drive.py --client-only --config "$candidate" --root "$fresh"
+python3 -B scripts/install_literature_drive.py --client-only --config "$candidate" --root "$fresh" --prepare
+```
+
+Review the plan before preparation. Verify the new `client.json` against
+the plan, including the config and source hashes. Client preparation creates
+no schedule or schedule activation receipt. Use its config path, config hash,
+release path and source hashes for the workflow candidate's `drive_config`,
+`drive_config_sha256`, `drive_release` and `drive_source_sha256`.
+
+Set `"hold_publication": true` in that private workflow candidate. The
+installer includes the hold in both preview and stable launcher bytes.
+Verify `status` reports the hold and run one approved read through the preview
+before activation. Both ingestion commands preserve and verify the local
+import, return exit 2 and leave a deferred receipt. The launcher refuses
+both forms of `sync`. Independently confirm every scheduled writer is held.
+Other launchers, direct transport calls and schedules have their own policies.
+
+Updates to a held installation must explicitly retain the hold or set it to
+`false` after approval to resume publication. Review the changed launcher hash
+and repeat the preview check. Keep the prior pin and backups for rollback.
+Restoring a launcher without a hold can resume publication on the next import.
 
 Updates are additive versions with their original metadata and checksums. The
 workflow does not watch unrelated Downloads/project files, propagate deletions,

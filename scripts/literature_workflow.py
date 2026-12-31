@@ -416,10 +416,14 @@ def execute(args):
     _, config, drive, module = inspect_config(args.config)
     store = module.Store(config["root"])
     if args.command in ("ingest", "ingest-artifact"):
+        if args.hold_publication:
+            args.defer = True
         return ingest(args, config, drive, module, store)
     if args.command == "get":
         return drive.run(config, "get", identifier=args.identifier, kind=args.kind, sha256=args.sha256), 0
     if args.command == "sync":
+        if args.hold_publication:
+            raise WorkflowError("Publication held")
         attempts = receipts(store)
         result = drive.run(config, "sync", selected=args.record_sha256)
         if attempts and args.record_sha256 in attempts:
@@ -446,6 +450,9 @@ def execute(args):
                                        for status in ("pending", "shared")},
               "publication_note": "Local last-attempt receipts; scheduled Drive sync may publish later.",
               "last_drive_attempt": None, "network_used": False}
+    if args.hold_publication:
+        result.update(hold_publication=True,
+                      publication_note="This launcher defers imports and refuses sync. Check schedules separately.")
     drive_status = store.root / ".drive-transfer" / "status.json"
     if os.path.lexists(str(drive_status)):
         private_directory(drive_status.parent)
@@ -461,6 +468,7 @@ def execute(args):
 def parser():
     result = ArgumentParser(description=__doc__, allow_abbrev=False)
     result.add_argument("--config", required=True, type=Path)
+    result.add_argument("--hold-publication", action="store_true")
     commands = result.add_subparsers(dest="command", required=True)
     for name in ("status", "verify"):
         commands.add_parser(name, allow_abbrev=False)
@@ -499,7 +507,15 @@ def main(argv=None):
         result, code = execute(args)
         print(json.dumps(result, sort_keys=True, ensure_ascii=False))
         return code
-    except FAILURES:
+    except FAILURES as exc:
+        event = getattr(exc, "transfer_receipt", {})
+        if event.get("reason") == "lookup_incomplete":
+            print(json.dumps({key: event[key] for key in
+                              ("status", "reason", "discovery_reads", "remaining_records")}), file=sys.stderr)
+            return 1
+        if isinstance(exc, WorkflowError) and str(exc) == "Publication held":
+            print("literature: publication held by this launcher", file=sys.stderr)
+            return 1
         print("literature: operation refused or failed; no unverified publication is reported", file=sys.stderr)
         return 1
 

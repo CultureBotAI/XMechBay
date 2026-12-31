@@ -41,6 +41,8 @@ MAX_CATALOG = 32 * 1024 * 1024
 MAX_OBJECT = 256 * 1024 * 1024
 MAX_RECORD = 65536
 MAX_PUBLISH_LIMIT = 100
+LOOKUP_RECORD_LIMIT = 4
+LOOKUP_DISCOVERY_SECONDS = 15
 LIMITS = {"timeout_seconds": (60, 1, 600),
           "lock_wait_seconds": (330, 0, 600),
           "run_timeout_seconds": (300, 1, 3600),
@@ -70,6 +72,7 @@ def failure_fields(exc):
             "Remote upload failed": "remote_upload_failed",
             "Remote catalog listing failed": "remote_listing_failed",
             "Lookup requires one unambiguous object": "missing_or_ambiguous",
+            "Lookup discovery is incomplete": "lookup_incomplete",
         }.get(str(exc))
         if not reason:
             reason = "transfer_check_failed"
@@ -650,7 +653,82 @@ def ensure_object(store, transport, record, state, config):
     return True
 
 
-def retrieve(config, module, store, transport, state, identifier, kind, sha256=None):
+def lookup_checkpoint(state, module):
+    """Keep partial metadata out of the searchable and publishable store."""
+    path = state / "lookup-v1.json"
+    if not os.path.lexists(str(path)):
+        return {}, set()
+    raw = read_file(path, MAX_CATALOG, mode=0o600)
+    data = parsed(raw)
+    if (not isinstance(data, dict) or set(data) != {"pending", "records"}
+            or not isinstance(data["pending"], list) or encoded(data) != raw):
+        raise TransferError("Invalid lookup checkpoint")
+    pending = {digest(key) for key in data["pending"]}
+    records = checked_records(module, data["records"])
+    if any(len(module.canonical_bytes(record)) > MAX_RECORD for record in records.values()):
+        raise TransferError("Oversized lookup record")
+    return records, pending
+
+
+def save_lookup(state, config, records, pending):
+    raw = encoded({"records": records, "pending": sorted(pending)})
+    if len(raw) > MAX_CATALOG:
+        raise TransferError("Lookup checkpoint exceeds its bound")
+    if shutil.disk_usage(state).free < config["min_free_bytes"] + len(raw):
+        raise TransferError("Free-space reserve would be exceeded")
+    persisted(state / "lookup-v1.json", raw)
+
+
+def discover_cache(config, module, transport, state, local, saved, pending, query, receipt):
+    """Issue #360. Reconcile by immutable hash against a fresh hub snapshot."""
+    receipt.update(scope="lookup", discovery_limit=LOOKUP_RECORD_LIMIT,
+                   discovery_reads=0, uploaded_objects=0, downloaded_objects=0)
+    # A scheduled receive between attempts could install just one version.
+    # Remember the query before any remote call so a retry cannot mistake
+    # that prefix for a complete answer, even after a provider timeout.
+    if query not in pending:
+        pending.add(query)
+        save_lookup(state, config, saved, pending)
+    deadline = transport.deadline
+    transport.deadline = min(deadline, time.monotonic() + LOOKUP_DISCOVERY_SECONDS)
+    try:
+        hashes, head = read_manifest_head(transport, config["hub"])
+        if head is None:
+            raise TransferError("Hub manifest unavailable for lookup")
+        staged_records = {key: saved[key] for key in hashes if key not in local and key in saved}
+        known = checked_records(module, {**local, **staged_records})
+        sizes = {r["object_sha256"]: r["size_bytes"] for r in known.values()}
+        catalog_bytes = len(encoded(known))
+        missing = [key for key in hashes if key not in local and key not in staged_records]
+        receipt.update(remaining_records=len(missing))
+        for key in missing[:LOOKUP_RECORD_LIMIT]:
+            if time.monotonic() >= transport.deadline:
+                break
+            try:
+                record = read_records(transport, module, [key])[key]
+            except TransferError as exc:
+                if str(exc) == "Run time bound exceeded" and transport.deadline < deadline:
+                    break
+                raise
+            if sizes.setdefault(record["object_sha256"], record["size_bytes"]) != record["size_bytes"]:
+                raise TransferError("Conflicting object sizes")
+            # Charge conservatively for the comma between dictionary entries.
+            catalog_bytes += len(encoded({key: record})) - 2
+            if catalog_bytes > MAX_CATALOG:
+                raise TransferError("Catalog exceeds its bound")
+            staged_records[key] = record
+            save_lookup(state, config, staged_records, pending)
+            receipt["discovery_reads"] += 1
+            receipt["remaining_records"] -= 1
+        if receipt["remaining_records"]:
+            raise TransferError("Lookup discovery is incomplete")
+        return staged_records
+    finally:
+        transport.deadline = deadline
+
+
+def retrieve(config, module, store, transport, state, identifier, kind, sha256,
+             local, checkpoint, query, receipt):
     """Issue #59: get performs only catalog reads and the requested object read.
 
     A known local record needs no cloud catalog discovery. Otherwise caches may
@@ -663,14 +741,24 @@ def retrieve(config, module, store, transport, state, identifier, kind, sha256=N
                 if identifier in record["identifiers"] and record["kind"] == kind
                 and (sha256 is None or record["object_sha256"] == sha256)}
 
-    local = checked_records(module, store.records())
+    transport.receive_only = True
+    saved, pending = checkpoint
     matches = matching(local)
     discovered = {}
-    if not matches:
-        nodes = ([config["node"]] + config["peers"] if config["role"] == "hub"
-                 else [config["hub"]])
-        for node in nodes:
-            # No local record matches this lookup, so all matches must come from Drive.
+    cache = config["role"] == "cache"
+    cold = not matches or (sha256 is None and query in pending)
+    if cold and cache:
+        discovered = discover_cache(config, module, transport, state, local, saved, pending, query, receipt)
+        matches.update(matching(discovered))
+        # Only release the guard when a complete snapshot establishes that
+        # an unqualified retry cannot pick one of several content versions.
+        versions = {r["object_sha256"] for catalog in (local, discovered) for r in catalog.values()
+                    if identifier in r["identifiers"] and r["kind"] == kind}
+        if len(versions) <= 1:
+            pending.discard(query)
+        save_lookup(state, config, discovered, pending)
+    elif cold:
+        for node in [config["node"]] + config["peers"]:
             records, _ = read_manifest(transport, module, node, cached_records=local)
             discovered.update(records)
         combined = checked_records(module, dict(local, **discovered))
@@ -680,14 +768,16 @@ def retrieve(config, module, store, transport, state, identifier, kind, sha256=N
         raise TransferError("Lookup requires one unambiguous object")
     record = next(iter(matches.values()))
     downloaded = ensure_object(store, transport, record, state, config)
+    expected = matches
     if discovered:
         if not downloaded:
             # A new citation can refer to a payload already held under another record.
             read_verified_object(transport, record, config)
-        # Hubs require complete objects. Caches may also retain unrelated metadata.
-        store.install_records(discovered.values() if config["role"] == "cache" else matches.values())
+        # Bound the final store writes too. A larger snapshot stays private.
+        if cache:
+            expected = discovered if len(discovered) <= LOOKUP_RECORD_LIMIT else {next(iter(matches)): record}
+        store.install_records(expected.values())
     persisted_records = checked_records(module, store.records())
-    expected = discovered if config["role"] == "cache" else matches
     if any(persisted_records.get(sha) != value for sha, value in expected.items()):
         raise TransferError("Retrieved catalog records did not persist exactly")
     path = store.resolve(identifier, kind, sha256)
@@ -1238,6 +1328,8 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
             # Keep both normal local locks and receipt persistence, but do not
             # construct a transport or start a subprocess on this path.
             if operation == "get":
+                checkpoint = lookup_checkpoint(state, module) if config["role"] == "cache" else ({}, set())
+                query = hashlib.sha256(encoded([identifier, kind])).hexdigest()
                 with store._writer():
                     records = checked_records(module, store.records())
                     matches = [r for r in records.values()
@@ -1246,7 +1338,13 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                     hashes = {r["object_sha256"] for r in matches}
                     if len(hashes) > 1:
                         raise TransferError("Lookup requires one unambiguous object")
-                    if hashes:
+                    if hashes and sha256 is None and any(
+                            identifier in r["identifiers"] and r["kind"] == kind and r["object_sha256"] not in hashes
+                            for r in checkpoint[0].values()):
+                        # An alternate version may be known through another
+                        # query's aliases. Recheck it against the current head.
+                        checkpoint[1].add(query)
+                    if hashes and (sha256 is not None or query not in checkpoint[1]):
                         try:
                             path = store.resolve(identifier, kind, sha256)
                         except FileNotFoundError:
@@ -1259,7 +1357,8 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                             return receipt
             transport = transport_factory(config, state)
             if operation == "get":
-                result = retrieve(config, module, store, transport, state, identifier, kind, sha256)
+                result = retrieve(config, module, store, transport, state, identifier, kind, sha256,
+                                  records, checkpoint, query, receipt)
             elif limit is not None:
                 try:
                     status = bounded_exchange(config, module, store, transport, state, limit, receipt,

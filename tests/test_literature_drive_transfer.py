@@ -1137,6 +1137,80 @@ class DriveTransferTests(unittest.TestCase):
             self.store("worker").object_path(abstract["object_sha256"])
         self.assertFalse((self.cloud / "heads" / "worker.json").exists())
 
+    def test_lookup_deadline_receive_interleaving_and_multiple_versions(self):
+        a = self.add("central", payload=b"version one")
+        b = self.add("central", payload=b"version two")
+        self.sync("central")
+        before = self.cloud_snapshot()
+        cfg = self.configs["worker"]
+        query = dict(identifier=a["identifiers"][0], kind="pdf")
+        state = self.store("worker").root / ".drive-transfer"
+
+        class ExpireAfterRead(self.transfer.RcloneTransport):
+            def read(self, path, limit, missing=False):
+                raw = super().read(path, limit, missing)
+                if path.startswith("records/"):
+                    self.deadline = 0
+                return raw
+
+        with self.assertRaises(self.transfer.TransferError) as failure:
+            self.transfer.run(cfg, "get", transport_factory=ExpireAfterRead, **query)
+        event = failure.exception.transfer_receipt
+        self.assertEqual((event["reason"], event["discovery_reads"], event["remaining_records"]),
+                         ("lookup_incomplete", 1, 1))
+        self.assertEqual(self.store("worker").records(), {})
+        checkpoint = state / "lookup-v1.json"
+        self.assertEqual(checkpoint.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(json.loads(checkpoint.read_bytes())["records"]), 1)
+        self.transfer.run(cfg, "receive", receive_limit=1)
+        self.assertEqual(len(self.store("worker").records()), 1)
+        for _ in range(2):
+            with self.assertRaisesRegex(self.transfer.TransferError, "unambiguous") as failure:
+                self.transfer.run(cfg, "get", **query)
+            self.assertEqual(failure.exception.transfer_receipt["remaining_records"], 0)
+            self.assertNotIn("read_objects", failure.exception.transfer_receipt["transfer_calls"])
+        for record in (a, b):
+            result = self.transfer.run(cfg, "get", sha256=record["object_sha256"], **query)
+            raw = Path(result["local_path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), record["object_sha256"])
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_lookup_rechecks_checkpoint_and_changed_manifest_before_reporting_absence(self):
+        self.add("central", payload=b"first")
+        self.add("central", identifier="doi:10.1234/another", payload=b"second")
+        self.sync("central")
+        cfg = self.configs["worker"]
+        query = dict(identifier="doi:10.1234/absent", kind="pdf")
+        with mock.patch.object(self.transfer, "LOOKUP_RECORD_LIMIT", 1):
+            with self.assertRaisesRegex(self.transfer.TransferError, "incomplete"):
+                self.transfer.run(cfg, "get", **query)
+        checkpoint = self.store("worker").root / ".drive-transfer" / "lookup-v1.json"
+        raw = checkpoint.read_bytes()
+        saved = json.loads(raw)
+        key, record = next(iter(saved["records"].items()))
+        record["title"] = "Tampered"
+        checkpoint.write_bytes(self.transfer.encoded(saved))
+        with self.assertRaisesRegex(self.transfer.TransferError, "record hash"):
+            self.transfer.run(cfg, "get", **query)
+        checkpoint.write_bytes(raw)
+        remaining = [sha for sha in self.verified_head("central")[1] if sha != key]
+        manifest = self.transfer.encoded(dict(schema_version=1, node="central",
+                                              record_schema_versions=[1, 2], records=remaining))
+        sha = hashlib.sha256(manifest).hexdigest()
+        (self.cloud / self.transfer.remote_path("manifest", sha, "central")).write_bytes(manifest)
+        head = self.transfer.encoded(dict(schema_version=1, node="central", manifest_sha256=sha))
+        (self.cloud / self.transfer.remote_path("head", node="central")).write_bytes(head)
+        before = self.cloud_snapshot()
+        for identifier in (query["identifier"], record["identifiers"][0]):
+            with self.assertRaisesRegex(self.transfer.TransferError, "unambiguous") as failure:
+                self.transfer.run(cfg, "get", identifier=identifier, kind="pdf")
+            event = failure.exception.transfer_receipt
+            self.assertEqual((event["reason"], event["remaining_records"]), ("missing_or_ambiguous", 0))
+            self.assertNotIn("read_objects", event["transfer_calls"])
+        self.assertEqual(set(json.loads(checkpoint.read_bytes())["records"]), set(remaining))
+        self.assertEqual(self.store("worker").records(), {})
+        self.assertEqual(self.cloud_snapshot(), before)
+
     def test_hub_unknown_get_imports_only_requested_complete_record_without_publication(self):
         target_bytes = b"Requested peer PDF"
         target = self.add("worker", payload=target_bytes)
