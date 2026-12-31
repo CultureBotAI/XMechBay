@@ -285,6 +285,85 @@ class DriveTransferTests(unittest.TestCase):
         self.assertEqual(worker.object_path(abstract["object_sha256"]).read_bytes(), b"cached text")
         self.assertFalse(worker.has_object_file(pdf["object_sha256"]))
 
+    def test_receive_catchup_preserves_checkpoints_and_excludes_outgoing(self):
+        held = self.add("worker", payload=b"held")
+        for i in range(6):
+            self.add("central", identifier="doi:10.1234/backlog-%d" % i)
+        self.sync("central")
+        before = self.cloud_snapshot()
+        keys = self.verified_head("central")[1]
+        cfg = dict(self.configs["worker"], run_timeout_seconds=300)
+
+        class StopAfterFirstRecord(self.transfer.RcloneTransport):
+            def read(self, path, limit, missing=False):
+                data = super().read(path, limit, missing)
+                if path.startswith("records/"):
+                    self.deadline = 0
+                return data
+
+        first = self.transfer.run(cfg, "receive", receive_limit=4, transport_factory=StopAfterFirstRecord)
+        self.assertEqual(first["checkpoint_reserve_seconds"], 30)
+        self.assertEqual(first["stop_reason"], "checkpoint_reserve")
+        self.assertEqual(first["remaining_incoming_records"], 5)
+        pending = self.store_module.record_hash(held)
+        self.assertEqual(set(self.store("worker").records()), {pending, keys[0]})
+        for count, reads, status in ((5, 4, "partial"), (6, 1, "ok"), (6, 0, "ok")):
+            result = self.cli("worker", "receive", "--limit", "4")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt["status"], status)
+            self.assertEqual(receipt["transfer_calls"].get("read_records", 0), reads)
+            self.assertEqual(receipt["excluded_outgoing"], 1)
+            self.assertEqual(receipt["uploaded_objects"], 0)
+            self.assertEqual(set(self.store("worker").records()), {pending, *keys[:count]})
+            self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_receive_bounds_final_audit_when_provider_omits_hashes(self):
+        for i in range(3):
+            self.add("central", identifier="doi:10.1234/warm-%d" % i)
+        self.sync("central")
+        self.store("worker").install_records(self.store("central").records().values())
+        (self.base / "fault").write_text("listing-no-checksum")
+        result = self.transfer.run(self.configs["worker"], "receive", receive_limit=1)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["stop_reason"], "verification_limit")
+        self.assertEqual(result["remaining_unverified_records"], 3)
+        self.assertNotIn("read_records", result["transfer_calls"])
+        self.assertEqual(self.transfer.run(self.configs["worker"], "receive", receive_limit=3)["status"], "ok")
+
+    def test_receive_defers_audit_at_deadline_after_install_and_between_reads(self):
+        for i in range(3):
+            self.add("central", identifier="doi:10.1234/audit-%d" % i)
+        self.sync("central")
+        before = self.cloud_snapshot()
+        records = self.store("central").records()
+        self.store("worker").install_records(list(records.values())[:2])
+        (self.base / "fault").write_text("listing-no-checksum")
+
+        class ExpireAfterRead(self.transfer.RcloneTransport):
+            def read(self, path, limit, missing=False):
+                data = super().read(path, limit, missing)
+                if path.startswith("records/"):
+                    self.deadline = 0
+                return data
+
+        # First the last missing record is installed. On the next run the
+        # same deadline is reached after the first of three audit reads.
+        for incoming in (1, 0):
+            receipt = self.transfer.run(self.configs["worker"], "receive", receive_limit=4,
+                                        transport_factory=ExpireAfterRead)
+            self.assertEqual(receipt["starting_incoming_records"], incoming)
+            self.assertEqual(receipt["remaining_incoming_records"], 0)
+            self.assertEqual(receipt["status"], "partial")
+            self.assertEqual(receipt["stop_reason"], "checkpoint_reserve")
+            self.assertEqual(receipt["remaining_unverified_records"], 2)
+            self.assertEqual(receipt["transfer_calls"]["read_records"], 1)
+            self.assertEqual(self.store("worker").records(), records)
+        result = self.transfer.run(self.configs["worker"], "receive", receive_limit=4)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["transfer_calls"]["read_records"], 3)
+        self.assertEqual(self.cloud_snapshot(), before)
+
     def test_receive_refuses_unsafe_modes_and_missing_hub(self):
         self.add("worker")
         for node, args in (("worker", []), ("worker", ["--limit", "0"]), ("worker", ["--limit", "101"]),
@@ -1267,6 +1346,91 @@ class DriveTransferTests(unittest.TestCase):
         head = json.loads((self.cloud / "heads" / "worker.json").read_bytes())
         manifest = json.loads((self.cloud / "manifests" / "worker" / (head["manifest_sha256"] + ".json")).read_bytes())
         self.assertEqual(set(manifest["records"]), {self.store_module.record_hash(first), self.store_module.record_hash(second)})
+
+    def test_selected_cache_preserves_cold_membership_and_reuses_detached_bytes(self):
+        base, (target, held) = self.recovery_setup(2)
+        worker = self.store("worker")
+        (worker.root / "records" / (base[0] + ".json")).unlink()
+        before = self.verified_head("worker")
+        refusal = self.base / "refuse-upload"
+        refusal.write_text("heads/worker.json")
+        with self.assertRaises(self.transfer.TransferError):
+            self.sync("worker", target)
+        self.assertEqual(self.verified_head("worker"), before)
+        status = json.loads((worker.root / ".drive-transfer/status.json").read_bytes())
+        self.assertEqual(status["scope"], "single-record")
+        self.assertEqual(status["status"], "failed")
+        self.assertGreater(status["transfer_seconds"], 0)
+        self.assertIn("lock_wait_seconds", status)
+        refusal.unlink()
+        receipt = self.sync("worker", target)
+        self.assertEqual(receipt["added_to_manifest"], 1)
+        self.assertEqual(receipt["uploaded_objects"], 0)
+        self.assertNotIn("upload_records", receipt["transfer_calls"])
+        self.assertEqual(self.verified_head("worker")[1], sorted(base + [target]))
+        self.assertEqual(set(worker.records()), {target, held})
+        snapshot = self.cloud_snapshot()
+        replay = self.sync("worker", target)
+        self.assertEqual(replay["added_to_manifest"], 0)
+        self.assertFalse(any(k.startswith("upload") for k in replay["transfer_calls"]))
+        self.assertEqual(snapshot, self.cloud_snapshot())
+
+    def test_selected_cache_rejects_detached_conflicts_and_corrupt_advertised_target(self):
+        record = self.add("worker")
+        key = self.store_module.record_hash(record)
+        paths = (self.cloud / "records" / (key + ".json"),
+                 self.cloud / "objects/sha256" / record["object_sha256"])
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"conflict")
+            before = self.cloud_snapshot()
+            with self.assertRaises(self.transfer.TransferError):
+                self.sync("worker", key)
+            self.assertEqual(self.cloud_snapshot(), before)
+            path.unlink()
+        self.sync("worker", key)
+        for path in paths:
+            original = path.read_bytes()
+            for corrupt in (True, False):
+                if corrupt:
+                    path.write_bytes(b"corrupt")
+                else:
+                    path.unlink()
+                before = self.cloud_snapshot()
+                with self.assertRaises(self.transfer.TransferError):
+                    self.sync("worker", key)
+                self.assertEqual(self.cloud_snapshot(), before)
+                path.write_bytes(original)
+
+    def test_selected_cache_hub_hit_imports_only_target_and_never_republishes(self):
+        record = self.add("central", "abstract", b"synthetic text")
+        key = self.store_module.record_hash(record)
+        self.add("central", payload=b"unrelated")
+        self.sync("central")
+        before = self.cloud_snapshot()
+        receipt = self.sync("worker", key)
+        self.assertEqual(receipt["added_to_manifest"], 0)
+        self.assertEqual(receipt["downloaded_objects"], 1)
+        self.assertEqual(receipt["transfer_calls"]["read_records"], 1)
+        self.assertEqual(self.cloud_snapshot(), before)
+        self.assertEqual(self.store("worker").records(), {key: record})
+        self.assertEqual(self.store("worker").object_path(record["object_sha256"]).read_bytes(),
+                         b"synthetic text")
+
+    def test_selected_cache_refuses_a_concurrent_first_head(self):
+        key = self.store_module.record_hash(self.add("worker"))
+        path = self.cloud / "heads/worker.json"
+
+        class RacingHead(self.transfer.RcloneTransport):
+            def upload_bytes(self, name, raw, mutable=False):
+                super().upload_bytes(name, raw, mutable)
+                if name.startswith("manifests/"):
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes(b"concurrent writer")
+
+        with self.assertRaisesRegex(self.transfer.TransferError, "head changed"):
+            self.transfer.run(self.configs["worker"], selected=key, transport_factory=RacingHead)
+        self.assertEqual(path.read_bytes(), b"concurrent writer")
 
     def test_selected_cli_reuses_warm_metadata_and_verifies_selected_remote_bytes(self):
         first = self.add("central")

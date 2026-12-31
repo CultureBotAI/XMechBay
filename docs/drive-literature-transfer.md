@@ -162,11 +162,27 @@ hashes and the existing store schema. Updates are additive: no remote deletion,
 local eviction, original-source removal, or scientific evidence approval is
 performed. Each node must have a unique configured name and one writer.
 
-For a single-record sync, the transport verifies each participating head and
-manifest. It resolves unrelated record hashes from matching canonical local
-metadata when available and reads unknown records from Drive. The receipt
-covers the selected record and its payload on Drive. It does not attest that
-unrelated cached entries are still present remotely.
+### Single-record publication
+
+On a cache, ingestion and an exact retry validate the cache and hub heads
+and manifests. Only the requested record and payload are opened on Drive.
+The manifest lists still grow with the catalogs. A growing number of uncached
+records adds no per-record remote reads to this operation.
+
+If either manifest already advertises the record, the cache verifies its
+canonical bytes, payload and membership before reporting success. Abstracts
+are cached locally. Other files remain available on demand. A hub hit alone
+does not require a new cache manifest. Otherwise the cache verifies the local
+source, checks any existing detached bytes, and uploads missing immutable
+content with readback. It appends the selected hash to the complete prior
+membership, checks that its previous head still matches before replacing it,
+and reopens the resulting manifest. A head recheck cannot make simultaneous
+writers safe. Keep one writer per node.
+
+The single-record receipt covers the selected record and its payload.
+Unrelated entries have no fresh body verification in this path. The hub
+retains its separate checks on peer records before forwarding them. Run
+catalog reconciliation separately from selected publication.
 
 A full sync captures each participating head and manifest, then enumerates the
 fixed records directory once, within the existing byte and time bounds. A private
@@ -205,6 +221,46 @@ the source snapshot. A successful run reports `partial` while incoming work
 remains. An `ok` receipt can still have a nonzero `excluded_outgoing` count.
 Use the separate reviewed recovery procedure below for any authorized
 outgoing work. This schedule does not change direct client commands.
+
+### Bounded cache catch-up
+
+Use one receive-only job. A second timer or a manual job alongside the
+original competes for the same library lock. Keep the existing release,
+configuration, job definition and original logs for rollback. Verify and
+back up the current files before a separately approved switchover.
+
+1. Record both manifest hashes, the local catalog and stored object hashes.
+   Use the offline installer plan for a single receive. Verify the pinned
+   release, cache role, store, provider binding and final arguments.
+2. After approval, qualify one record with the intended job environment,
+   while other transfers are idle. Require an exact local record match,
+   verified abstract bytes when applicable, zero uploads and an unchanged
+   cache head and manifest. A busy lock is a reason to wait for the next
+   opportunity. Leave the current owner alone.
+3. After that check passes, a candidate limit of four can be tested using
+   the same procedure. Keep a 300-second transfer budget. Each installed
+   record is a checkpoint. On interruption, rediscover work from the store
+   and the current manifests. Never infer the publication queue from a
+   count of pending receipts.
+4. Inspect each result before continuing. Stop on integrity failures,
+   unexpected publication, repeated lock contention or a stalled queue.
+   Leave outgoing review and any approved publication separate.
+
+Receive reserves 10% of the transfer budget, capped at 30 seconds, for
+local checkpointing and the receipt. The provider deadline is shortened
+accordingly. At a record boundary, `partial` with `checkpoint_reserve`
+means the next record was left for a later run. During a final audit,
+`remaining_unverified_records` counts entries still unchecked in this
+snapshot. A retry checks the current snapshot again. A provider timeout
+during a record remains a failure. Local validation, lock wait and filesystem
+operations can extend wall time beyond the provider budget.
+
+If the final audit needs more record bodies than the remaining allowance
+because the provider omitted hashes, the result is `partial` with
+`stop_reason=verification_limit` and `remaining_unverified_records`.
+Check the provider metadata or arrange a separately bounded audit before
+claiming completion. Repeating an undersized limit may leave that result
+unchanged.
 
 ### Bidirectional updates
 
@@ -486,13 +542,18 @@ Receipts include the measured wait, transfer call counts and verified
 checkpoint totals when available. Provider stderr and command arguments
 stay out of these diagnostics.
 
-For a slow single lookup or selected publication, run
-`scripts/adhoc/measure_drive_fanout.py --config` with the installed
-binding. Use `--plan` first. Its read-only probe counts the missing
-manifest entries once per node, then measures one record read. A record
-present in multiple peer manifests can cost multiple reads. These checks
-occur before the requested publication. The run budget covers all of
-them, even when every individual command finishes within its timeout.
+For a slow selected publication on an updated cache, inspect
+`lock_wait_seconds`, `transfer_seconds` and `transfer_calls` in the
+single-record receipt. The cache reads both manifests and opens only
+the selected record and payload.
+
+A lookup without a local match, a selected operation on the hub or an
+older cache release can still read unrelated catalog entries. To estimate
+this cost, run `scripts/adhoc/measure_drive_fanout.py --config` with the
+installed binding. Use `--plan` first. The read-only probe counts missing
+entries per node and times one record read. The same record in multiple
+manifests can cost several reads. Together these reads can exhaust the
+run budget even when each finishes within its own timeout.
 
 To stop scheduled Drive transfers, boot out only its dedicated LaunchAgent.
 Keep source objects, catalogs, OAuth profiles and prior immutable releases;

@@ -621,11 +621,14 @@ def have_object(store, record):
     return True
 
 
-def read_verified_object(transport, record, config):
+def read_verified_object(transport, record, config, *, allow_absent=False):
     sha, size = record["object_sha256"], record["size_bytes"]
     if size > config["max_object_bytes"]:
         raise TransferError("Requested object exceeds its bound")
-    raw = transport.read(remote_path("object", sha), size)
+    path = remote_path("object", sha)
+    raw = transport.read(path, size, missing=True) if allow_absent else transport.read(path, size)
+    if allow_absent and raw is None:
+        return None
     if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
         raise TransferError("Remote object checksum or size differs")
     return raw
@@ -703,8 +706,9 @@ def publish_manifest(transport, node, records, old_head, *, recheck=False):
     head = encoded({"schema_version": 1, "node": node, "manifest_sha256": sha})
     if head != old_head:
         transport.upload_bytes(remote_path("manifest", sha, node), raw)
-        if recheck and transport.read(remote_path("head", node=node), 2048) != old_head:
-            raise TransferError("Publication head changed during recovery")
+        if recheck and transport.read(remote_path("head", node=node), 2048,
+                                      missing=old_head is None) != old_head:
+            raise TransferError("Publication head changed before update")
         transport.upload_bytes(remote_path("head", node=node), head, mutable=True)
     return sha, head
 
@@ -766,6 +770,11 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
         if hub or recovery is not None:
             raise TransferError("Receive mode requires a cache without a publication plan")
         transport.receive_only = True
+        # Leave time to finish a local install and persist the receipt. Never
+        # interrupt the store writer halfway through a durable checkpoint.
+        reserve = min(30, config["run_timeout_seconds"] / 10)
+        receipt["checkpoint_reserve_seconds"] = reserve
+        transport.deadline -= reserve
     local = checked_records(module, store.records())
     own_hashes, head = read_manifest_head(transport, node)
     own, peers = set(own_hashes), set()
@@ -855,6 +864,9 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
             break
         if sha not in incoming and sha not in outgoing:
             continue  # Already restored through another record's verified payload.
+        if receive_only and time.monotonic() >= transport.deadline:
+            receipt["stop_reason"] = "checkpoint_reserve"
+            return "partial"
         processed += 1
         if sha in advertised:
             # Reopen the canonical record bytes for this unit, including warm
@@ -924,7 +936,26 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
         # which the provider supplied no strong hash. Defer this fallback
         # until after progress is durable, even on a cold provider.
         if unchecked_records:
-            read_records(transport, module, sorted(unchecked_records), metadata=metadata)
+            if receive_only and len(unchecked_records) > limit - processed:
+                # Missing provider checksums cannot turn the last small
+                # receive into a full catalog download or an unverified OK.
+                receipt.update(stop_reason="verification_limit",
+                               remaining_unverified_records=len(unchecked_records))
+                return "partial"
+
+            def audit_candidates():
+                # Keep one aggregate size and integrity check across the
+                # audit, stopping only between complete provider reads.
+                for item in sorted(unchecked_records):
+                    if receive_only and time.monotonic() >= transport.deadline:
+                        return
+                    yield item
+
+            audited = read_records(transport, module, audit_candidates(), metadata=metadata)
+            if len(audited) != len(unchecked_records):
+                receipt.update(stop_reason="checkpoint_reserve",
+                               remaining_unverified_records=len(unchecked_records) - len(audited))
+                return "partial"
         for sha, record in local.items():
             obj = record["object_sha256"]
             if (hub or (sha in advertised and record["kind"] == "abstract")) and obj not in verified_local_objects:
@@ -938,9 +969,69 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
     return "partial" if incoming or outgoing else "ok"
 
 
+def selected_cache_exchange(config, module, store, transport, state, selected):
+    """Verify one cache publication using manifest membership, never peer catalog hydration."""
+    node, hub = config["node"], config["hub"]
+    local = checked_records(module, store.records())
+    own, old_head = read_manifest_head(transport, node)
+    peers, hub_head = read_manifest_head(transport, hub)
+    advertised = set(own) | set(peers)
+    manifest = parsed(old_head)["manifest_sha256"] if old_head else None
+    downloaded = uploaded = added = 0
+    if selected in advertised:
+        # A scheduled publication may already have resolved a pending attempt.
+        # Membership alone cannot attest either the citation or its payload.
+        record = read_records(transport, module, [selected])[selected]
+        checked_records(module, {**local, selected: record})
+        if record["kind"] == "abstract":
+            downloaded = int(ensure_object(store, transport, record, state, config))
+        if not downloaded:
+            read_verified_object(transport, record, config)
+        store.install_records([record])
+        local = store.records()
+        if local.get(selected) != record:
+            raise TransferError("Imported record did not persist exactly")
+        witness = node if selected in own else hub
+        if selected not in read_manifest_head(transport, witness)[0]:
+            raise TransferError("Selected record disappeared during verification")
+    else:
+        record = local.get(selected)
+        if record is None or not have_object(store, record):
+            raise TransferError("Selected canary record is unavailable")
+        # A prior interrupted attempt can leave immutable bytes without a head.
+        # Reuse only exact matches and fail closed on a broken shared payload.
+        path = remote_path("record", selected)
+        raw = module.canonical_bytes(record)
+        existing = transport.read(path, MAX_RECORD, missing=True)
+        if existing is not None and existing != raw:
+            raise TransferError("Detached record differs from selected record")
+        obj = record["object_sha256"]
+        shared = any(key in advertised and item["object_sha256"] == obj
+                     for key, item in local.items())
+        if read_verified_object(transport, record, config, allow_absent=not shared) is None:
+            transport.upload(remote_path("object", obj), store.object_path(obj), obj, record["size_bytes"])
+            uploaded = 1
+        if existing is None:
+            transport.upload_bytes(path, raw)
+        # Carry forward the complete verified membership even on a cold cache.
+        expected = set(own) | {selected}
+        manifest, head = publish_manifest(transport, node, expected, old_head, recheck=True)
+        confirmed, current = read_manifest_head(transport, node)
+        if current != head or set(confirmed) != expected:
+            raise TransferError("Selected publication did not persist exactly")
+        added = 1
+    return {"scope": "single-record", "catalog_records": len(local),
+            "published_records": len(own) + added, "added_to_manifest": added,
+            "manifest_sha256": manifest, "uploaded_objects": uploaded,
+            "hub_manifest_sha256": parsed(hub_head)["manifest_sha256"] if hub_head else None,
+            "downloaded_objects": downloaded}
+
+
 def exchange(config, module, store, transport, state, selected=None):
     if selected is not None:
         digest(selected)
+        if config["role"] == "cache":
+            return selected_cache_exchange(config, module, store, transport, state, selected)
     local = checked_records(module, store.records())
     nodes = config["peers"] if config["role"] == "hub" else [config["hub"]]
     remote = {}
@@ -1060,7 +1151,8 @@ def logged_attempt(state, receipt, wait_seconds):
     phase = "lock"
     try:
         with operation_lock(state, wait_seconds):
-            receipt["lock_wait_seconds"] = round(time.monotonic() - start, 3)
+            acquired = time.monotonic()
+            receipt["lock_wait_seconds"] = round(acquired - start, 3)
             phase = "transfer"
             try:
                 yield
@@ -1068,6 +1160,7 @@ def logged_attempt(state, receipt, wait_seconds):
                 receipt.update(failure_fields(exc), status="failed", phase=phase)
                 raise
             finally:
+                receipt["transfer_seconds"] = round(time.monotonic() - acquired, 3)
                 receipt["finished_at"] = utc_now()
                 try:
                     persisted(state / "status.json", encoded(receipt))
@@ -1130,6 +1223,8 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
     wait = config["lock_wait_seconds"] if limit is not None else 0
     receipt = {"schema_version": 1, "node": config["node"], "operation": operation,
                "started_at": utc_now(), "status": "failed", "lock_wait_limit": wait}
+    if selected is not None:
+        receipt.update(scope="single-record")
     if publish_limit is not None:
         receipt.update(scope="bounded-catalog", publish_limit=publish_limit)
     if operation == "receive":

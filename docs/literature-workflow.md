@@ -51,6 +51,16 @@ an old pending attempt does not establish that the record is still absent from
 Drive. Other errors use exit1. Never report a pending acquisition as shared.
 Keep originals until the required central copy has been verified.
 
+On a cache, an exact retry checks the [selected record and its
+payload](drive-literature-transfer.md#single-record-publication) directly.
+It can confirm an earlier publication without uploading it again. For a busy
+lock or a failed read, keep the original hash and inspect the private Drive
+attempt receipt. The receipt records lock wait and, after acquisition,
+`transfer_seconds`. Use [bounded receive](drive-literature-transfer.md#bounded-cache-catch-up)
+for incoming work. A receive-only schedule leaves pending outgoing work
+for separate publication. The `--defer` flag alone cannot prevent a
+bidirectional job from publishing a record.
+
 Updates are additive versions with their original metadata and checksums. The
 workflow does not watch unrelated Downloads/project files, propagate deletions,
 mirror working directories, or carry agent control messages. Cloud content is
