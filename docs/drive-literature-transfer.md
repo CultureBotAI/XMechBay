@@ -248,7 +248,7 @@ Values are monotonic elapsed seconds. Older receipts can omit the object.
 | `drive_seconds` | Cumulative subprocess time by action, including failed calls, excluding local pin checks |
 | `install_seconds` | Metadata checkpoint installations, including conflict checks and their writer waits |
 | `writer_wait_seconds` | Time blocked acquiring store writer locks, including object installs |
-| `verification_seconds` | Metadata readbacks and the final local integrity pass |
+| `verification_seconds` | Metadata readbacks, the final check of required cached abstracts and the final catalog hash pass |
 | `total_seconds` | Start of the invocation after argument parsing through receipt construction |
 
 Read the existing top-level `lock_wait_seconds` and `transfer_seconds`

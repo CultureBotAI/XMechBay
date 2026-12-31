@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -1098,12 +1098,14 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
                 receipt.update(stop_reason="checkpoint_reserve",
                                remaining_unverified_records=len(unchecked_records) - len(audited))
                 return "partial"
-        for sha, record in local.items():
-            obj = record["object_sha256"]
-            if (hub or (sha in advertised and record["kind"] == "abstract")) and obj not in verified_local_objects:
-                if not have_object(store, record):
-                    raise TransferError("Completed snapshot lacks its required local object")
-                verified_local_objects.add(obj)
+        verification = measured(timings, "verification_seconds") if receive_only else nullcontext()
+        with verification:
+            for sha, record in local.items():
+                obj = record["object_sha256"]
+                if (hub or (sha in advertised and record["kind"] == "abstract")) and obj not in verified_local_objects:
+                    if not have_object(store, record):
+                        raise TransferError("Completed snapshot lacks its required local object")
+                    verified_local_objects.add(obj)
     if receive_only:
         return "partial" if incoming else "ok"
     if head is None:
@@ -1438,6 +1440,10 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                     if operation == "receive":
                         with measured(receipt["timings"], "verification_seconds"):
                             store.verify_snapshot()
+                except module.ObjectSizeConflict as exc:
+                    raise TransferError("Conflicting object sizes") from exc
+                except module.CatalogLimitError as exc:
+                    raise TransferError("Catalog exceeds its bound") from exc
                 finally:
                     receipt["transferred_bytes"] = transport.transferred
                 receipt["status"] = status

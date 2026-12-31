@@ -328,6 +328,52 @@ class DriveTransferTests(unittest.TestCase):
         self.assertGreaterEqual(timing["writer_wait_seconds"], 0)
         self.assertGreater(timing["total_seconds"], sum(timing["drive_seconds"].values()))
 
+    def test_receive_times_final_cached_abstract_check_on_failure(self):
+        self.add("central", kind="abstract")
+        self.sync("central")
+        cfg = self.configs["worker"]
+        first = self.transfer.run(cfg, "receive", receive_limit=1)
+        self.assertEqual(first["status"], "ok")
+        before = self.cloud_snapshot()
+        monotonic = self.transfer.time.monotonic
+        offset = 0
+
+        def slow_failure(store, record):
+            nonlocal offset
+            offset += 2
+            return False
+
+        with mock.patch.object(self.transfer, "time", wraps=self.transfer.time) as clock, \
+                mock.patch.object(self.transfer, "have_object", side_effect=slow_failure) as check:
+            clock.monotonic.side_effect = lambda: monotonic() + offset
+            with self.assertRaisesRegex(self.transfer.TransferError, "required local object") as failure:
+                self.transfer.run(cfg, "receive", receive_limit=1)
+        check.assert_called_once()
+        receipt = failure.exception.transfer_receipt
+        self.assertEqual(receipt["starting_incoming_records"], 0)
+        self.assertGreaterEqual(receipt["timings"]["verification_seconds"], 2)
+        self.assertEqual(receipt, json.loads((self.base / "worker/.drive-transfer/status.json").read_bytes()))
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_receive_distinguishes_conflicting_sizes_from_catalog_overflow(self):
+        incoming = self.add("central")
+        self.sync("central")
+        worker = self.store("worker")
+        worker.install_records([dict(incoming, size_bytes=incoming["size_bytes"] + 1)])
+        local, remote = worker.records(), self.cloud_snapshot()
+        # Exercise the small catalog bound before the first status file exists.
+        for limit, reason in ((len(self.transfer.encoded(local)) - 1, "Catalog exceeds its bound"),
+                              (self.transfer.MAX_CATALOG, "Conflicting object sizes")):
+            with self.subTest(reason=reason), mock.patch.object(self.transfer, "MAX_CATALOG", limit):
+                with self.assertRaises(self.transfer.TransferError) as failure:
+                    self.transfer.run(self.configs["worker"], "receive", receive_limit=1)
+                receipt = failure.exception.transfer_receipt
+                self.assertEqual(receipt["reason"], reason)
+                self.assertEqual(receipt, json.loads((worker.root / ".drive-transfer/status.json").read_bytes()))
+                self.assertNotIn(incoming["object_sha256"], json.dumps(receipt))
+                self.assertEqual(worker.records(), local)
+                self.assertEqual(self.cloud_snapshot(), remote)
+
     def test_receive_rechecks_concurrent_conflict_under_writer_lock(self):
         incoming = self.add("central")
         self.sync("central")
@@ -342,11 +388,12 @@ class DriveTransferTests(unittest.TestCase):
                     worker.install_records([conflicting])
                 return data
 
-        with self.assertRaisesRegex(RuntimeError, "conflicting sizes") as failure:
+        with self.assertRaisesRegex(self.transfer.TransferError, "Conflicting object sizes") as failure:
             self.transfer.run(self.configs["worker"], "receive", receive_limit=1,
                               transport_factory=AnotherWriter)
         receipt = failure.exception.transfer_receipt
         self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["reason"], "Conflicting object sizes")
         self.assertEqual(receipt["remaining_incoming_records"], 1)
         self.assertIn("read_records", receipt["timings"]["drive_seconds"])
         self.assertEqual(list(worker.records().values()), [conflicting])

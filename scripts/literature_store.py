@@ -48,6 +48,14 @@ class StoreError(RuntimeError):
     """Malformed, ambiguous, unsafe, missing, or corrupt store data."""
 
 
+class CatalogLimitError(StoreError):
+    """The aggregate catalog exceeds its encoded byte limit."""
+
+
+class ObjectSizeConflict(StoreError):
+    """Records for the same object disagree on its byte count."""
+
+
 def normalize_identifier(identifier: str) -> str:
     """Normalize DOI/PMID/PMCID spellings; never infer cross-identifier aliases."""
     if not isinstance(identifier, str):
@@ -593,7 +601,7 @@ class ReceiveStore(Store):
 
     def _check_size(self, obj, size):
         if self._sizes.get(obj, size) != size:
-            raise StoreError("conflicting sizes for one object in existing metadata")
+            raise ObjectSizeConflict("conflicting sizes for one object in existing metadata")
 
     def _projected(self, digest, length):
         if digest in self._files:
@@ -601,7 +609,7 @@ class ReceiveStore(Store):
         # Quoted digest, colon, canonical row without its newline and optional comma.
         total = self._bytes + len(digest) + 3 + length - 1 + bool(self._files)
         if total > self._limit:
-            raise StoreError("catalog exceeds its bound")
+            raise CatalogLimitError("catalog exceeds its bound")
         return total
 
     def check_candidate(self, digest, record):
