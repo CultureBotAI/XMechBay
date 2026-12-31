@@ -269,6 +269,7 @@ def client_runtime(candidate, root, home, prepare=False):
     if home not in root.parents or os.path.lexists(str(root)):
         raise ValueError("Client requires a fresh private root below home")
     disjoint_roots(root, home / "Library" / "LaunchAgents")
+    require_private_directory(root.parent)
     plan, content, bundle, runtime = build_plan(candidate, root, home, receive_limit=1)
     result = {key: plan[key] for key in ("root", "config_path", "config_sha256", "release",
                                          "source_sha256", "cloud_access_performed",

@@ -653,6 +653,10 @@ def ensure_object(store, transport, record, state, config):
     return True
 
 
+def lookup_key(identifier, kind):
+    return hashlib.sha256(encoded([identifier, kind])).hexdigest()
+
+
 def lookup_checkpoint(state, module):
     """Keep partial metadata out of the searchable and publishable store."""
     path = state / "lookup-v1.json"
@@ -677,6 +681,20 @@ def save_lookup(state, config, records, pending):
     if shutil.disk_usage(state).free < config["min_free_bytes"] + len(raw):
         raise TransferError("Free-space reserve would be exceeded")
     persisted(state / "lookup-v1.json", raw)
+
+
+def unresolved_queries(pending, local, discovered):
+    """A complete snapshot resolves earlier queries too, except competing versions."""
+    first, ambiguous = {}, set()
+    for catalog in (local, discovered):
+        for record in catalog.values():
+            for identifier in record["identifiers"]:
+                key = lookup_key(identifier, record["kind"])
+                if key in pending:
+                    obj = record["object_sha256"]
+                    if first.setdefault(key, obj) != obj:
+                        ambiguous.add(key)
+    return ambiguous
 
 
 def discover_cache(config, module, transport, state, local, saved, pending, query, receipt):
@@ -750,13 +768,7 @@ def retrieve(config, module, store, transport, state, identifier, kind, sha256,
     if cold and cache:
         discovered = discover_cache(config, module, transport, state, local, saved, pending, query, receipt)
         matches.update(matching(discovered))
-        # Only release the guard when a complete snapshot establishes that
-        # an unqualified retry cannot pick one of several content versions.
-        versions = {r["object_sha256"] for catalog in (local, discovered) for r in catalog.values()
-                    if identifier in r["identifiers"] and r["kind"] == kind}
-        if len(versions) <= 1:
-            pending.discard(query)
-        save_lookup(state, config, discovered, pending)
+        save_lookup(state, config, discovered, unresolved_queries(pending, local, discovered))
     elif cold:
         for node in [config["node"]] + config["peers"]:
             records, _ = read_manifest(transport, module, node, cached_records=local)
@@ -1328,8 +1340,7 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
             # Keep both normal local locks and receipt persistence, but do not
             # construct a transport or start a subprocess on this path.
             if operation == "get":
-                checkpoint = lookup_checkpoint(state, module) if config["role"] == "cache" else ({}, set())
-                query = hashlib.sha256(encoded([identifier, kind])).hexdigest()
+                query = lookup_key(identifier, kind)
                 with store._writer():
                     records = checked_records(module, store.records())
                     matches = [r for r in records.values()
@@ -1338,13 +1349,20 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                     hashes = {r["object_sha256"] for r in matches}
                     if len(hashes) > 1:
                         raise TransferError("Lookup requires one unambiguous object")
-                    if hashes and sha256 is None and any(
+                    # An explicit local hash needs only its own verified
+                    # record and bytes, even if discovery state is unusable.
+                    checkpoint = ({}, set())
+                    if config["role"] == "cache" and (not hashes or sha256 is None):
+                        checkpoint = lookup_checkpoint(state, module)
+                    saved, pending = checkpoint
+                    if hashes and sha256 is None and query not in pending and any(
                             identifier in r["identifiers"] and r["kind"] == kind and r["object_sha256"] not in hashes
-                            for r in checkpoint[0].values()):
+                            for r in saved.values()):
                         # An alternate version may be known through another
                         # query's aliases. Recheck it against the current head.
-                        checkpoint[1].add(query)
-                    if hashes and (sha256 is not None or query not in checkpoint[1]):
+                        pending.add(query)
+                        save_lookup(state, config, saved, pending)
+                    if hashes and (sha256 is not None or query not in pending):
                         try:
                             path = store.resolve(identifier, kind, sha256)
                         except FileNotFoundError:

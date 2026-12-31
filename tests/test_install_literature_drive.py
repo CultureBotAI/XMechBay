@@ -115,6 +115,21 @@ class DriveInstallerTests(unittest.TestCase):
         self.assertEqual(old.read_bytes(), b"Synthetic scheduled job")
         self.assertEqual(self.launchd.calls, [])
 
+    def test_client_requires_an_existing_private_parent_even_for_planning(self):
+        self.config.update(role="cache", node="example-cache", hub="example-hub", peers=[])
+        self.write_config()
+        parent = self.home / "parent"
+        with mock.patch.object(installer, "launchctl", self.launchd):
+            for mode in (None, 0o755):
+                if mode is not None:
+                    parent.mkdir()
+                    parent.chmod(mode)
+                for prepare in (False, True):
+                    with self.assertRaises((FileNotFoundError, ValueError)):
+                        installer.client_runtime(self.input, parent / "client", self.home, prepare=prepare)
+                    self.assertFalse((parent / "client").exists())
+        self.assertEqual(self.launchd.calls, [])
+
     def test_fanout_plan_accepts_prepared_release_without_transfer_state(self):
         self.install(prepare=True)
         spec = importlib.util.spec_from_file_location(

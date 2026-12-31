@@ -307,7 +307,10 @@ The private file `.drive-transfer/lookup-v1.json` holds verified metadata
 and digests of unresolved queries. Each retry verifies the checkpoint and
 reuses only hashes in the new manifest. A scheduled receive can install one
 version between retries. The pending query still requires a complete check
-before an unqualified lookup can return that version.
+before an unqualified lookup can return that version. A complete scan
+also clears earlier pending queries unless competing versions remain.
+A local hit with an explicit object hash verifies the local record, size
+and bytes independently of the discovery checkpoint.
 
 Exit 1 with `lookup_incomplete` means more discovery is needed. Check
 `discovery_reads` and `remaining_records` in the receipt. Retry the same

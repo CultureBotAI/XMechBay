@@ -1137,6 +1137,64 @@ class DriveTransferTests(unittest.TestCase):
             self.store("worker").object_path(abstract["object_sha256"])
         self.assertFalse((self.cloud / "heads" / "worker.json").exists())
 
+    def test_exact_local_get_does_not_depend_on_unrelated_lookup_checkpoint(self):
+        record = self.add("worker")
+        worker = self.store("worker")
+        cfg = self.configs["worker"]
+        state = worker.root / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        checkpoint = state / "lookup-v1.json"
+        checkpoint.write_bytes(b"{")
+        checkpoint.chmod(0o600)
+        provider = mock.Mock(side_effect=AssertionError("Attempted a network operation"))
+        query = dict(identifier=record["identifiers"][0], kind="pdf", transport_factory=provider)
+        sha = record["object_sha256"]
+        result = self.transfer.run(cfg, "get", sha256=sha, **query)
+        self.assertEqual(result["scope"], "local-cache")
+        self.assertEqual(Path(result["local_path"]).read_bytes(), self.source.read_bytes())
+        with self.assertRaisesRegex(self.transfer.TransferError, "Malformed"):
+            self.transfer.run(cfg, "get", **query)
+        worker.object_path(sha).write_bytes(b"corrupt")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+            self.transfer.run(cfg, "get", sha256=sha, **query)
+        self.assertEqual(checkpoint.read_bytes(), b"{")
+        provider.assert_not_called()
+
+    def test_lookup_finishing_another_query_releases_only_resolved_guards(self):
+        first = self.add("central")
+        second = self.add("central", identifier="doi:10.1234/second")
+        self.sync("central")
+        cfg = self.configs["worker"]
+        first_id, second_id = first["identifiers"][0], second["identifiers"][0]
+        state = self.store("worker").root / ".drive-transfer"
+        with mock.patch.object(self.transfer, "LOOKUP_RECORD_LIMIT", 1):
+            with self.assertRaisesRegex(self.transfer.TransferError, "incomplete"):
+                self.transfer.run(cfg, "get", identifier=first_id, kind="pdf")
+        self.assertTrue(json.loads((state / "lookup-v1.json").read_bytes())["pending"])
+        self.transfer.run(cfg, "get", identifier=second_id, kind="pdf")
+        self.assertEqual(json.loads((state / "lookup-v1.json").read_bytes())["pending"], [])
+        provider = mock.Mock(side_effect=AssertionError("Unnecessary network request"))
+        result = self.transfer.run(cfg, "get", identifier=first_id, kind="pdf", transport_factory=provider)
+        self.assertEqual(result["scope"], "local-cache")
+        self.assertEqual(Path(result["local_path"]).read_bytes(), self.source.read_bytes())
+        provider.assert_not_called()
+
+    def test_lookup_alias_guard_persists_before_provider_failure(self):
+        local = self.add("worker")
+        identifier = local["identifiers"][0]
+        other = self.add("central", payload=b"another version")
+        alias = dict(other, identifiers=sorted([identifier, "doi:10.1234/alias"]))
+        key = self.store_module.record_hash(alias)
+        cfg = self.configs["worker"]
+        state = self.store("worker").root / ".drive-transfer"
+        state.mkdir(mode=0o700)
+        self.transfer.save_lookup(state, cfg, {key: alias}, set())
+        (self.base / "fault").write_text("stderr")
+        with self.assertRaises(self.transfer.TransferError):
+            self.transfer.run(cfg, "get", identifier=identifier, kind="pdf")
+        saved = json.loads((state / "lookup-v1.json").read_bytes())
+        self.assertEqual(saved["pending"], [self.transfer.lookup_key(identifier, "pdf")])
+
     def test_lookup_deadline_receive_interleaving_and_multiple_versions(self):
         a = self.add("central", payload=b"version one")
         b = self.add("central", payload=b"version two")
