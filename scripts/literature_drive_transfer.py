@@ -256,7 +256,7 @@ def runtime_store(config, verify_runtime=True):
     return module
 
 
-def inspect_inputs(config, verify_runtime=False, captured_store=None):
+def _inspect_binding(config, verify_runtime, captured_store=None):
     # Issue #55: installer inspection must use its already captured Store code,
     # rather than reopening mutable checkout sources after the bundle snapshot.
     if verify_runtime and captured_store is not None:
@@ -276,14 +276,23 @@ def inspect_inputs(config, verify_runtime=False, captured_store=None):
         raise TransferError("Pinned rclone is not executable")
     inspect_auth(config)
     module = runtime_store(config, True) if verify_runtime else captured_store
-    checked_records(module, module.Store(root).records())
+    return config, module
+
+
+def inspect_inputs(config, verify_runtime=False, captured_store=None):
+    config, module = _inspect_binding(config, verify_runtime, captured_store)
+    checked_records(module, module.Store(config["root"]).records())
     return config
 
 
-def inspect_config(path, verify_runtime=True):
+def _read_config(path):
     path = absolute(str(path))
     private_directory(path.parent)
-    return inspect_inputs(parsed(read_file(path, 65536, mode=0o600)), verify_runtime)
+    return parsed(read_file(path, 65536, mode=0o600))
+
+
+def inspect_config(path, verify_runtime=True):
+    return inspect_inputs(_read_config(path), verify_runtime)
 
 
 def checked_records(module, records):
@@ -357,6 +366,7 @@ class RcloneTransport:
         self.deadline = time.monotonic() + config["run_timeout_seconds"]
         self.transferred = 0
         self.calls = {}
+        self.call_seconds = {}
         self.last_call = None
         self.last_exit = None
 
@@ -389,6 +399,15 @@ class RcloneTransport:
         self.pins()
         timeout = self.remaining()
         self.calls[action] = self.calls.get(action, 0) + 1
+        start = time.monotonic()
+        try:
+            code = self._invoke(args, output, limit, timeout)
+        finally:
+            self.call_seconds[action] = self.call_seconds.get(action, 0.0) + (time.monotonic() - start)
+        self.pins()
+        return code
+
+    def _invoke(self, args, output, limit, timeout):
         config = self.config
         command = [config["rclone_binary"], "--config", config["rclone_config"],
                    "--drive-root-folder-id", config["folder_id"],
@@ -433,7 +452,6 @@ class RcloneTransport:
                 code = process.wait(timeout=remaining)
                 self.last_exit = code
             output.flush()
-            self.pins()
             return code
         except BaseException:
             if process.poll() is None:
@@ -862,6 +880,15 @@ def recovery_queue(plan, local, own, peers):
     return queue
 
 
+@contextmanager
+def measured(timings, field):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[field] += time.monotonic() - start
+
+
 def bounded_exchange(config, module, store, transport, state, limit, receipt, *, recovery=None,
                      receive_only=False):
     """Advance at most limit distinct records from this snapshot. Each published
@@ -877,7 +904,11 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
         reserve = min(30, config["run_timeout_seconds"] / 10)
         receipt["checkpoint_reserve_seconds"] = reserve
         transport.deadline -= reserve
-    local = checked_records(module, store.records())
+        timings = receipt["timings"]
+        with measured(timings, "catalog_seconds"):
+            local = store.snapshot()
+    else:
+        local = checked_records(module, store.records())
     own_hashes, head = read_manifest_head(transport, node)
     own, peers = set(own_hashes), set()
     if recovery is not None and (hub or head is None):
@@ -980,14 +1011,23 @@ def bounded_exchange(config, module, store, transport, state, limit, receipt, *,
         obj = record["object_sha256"]
         downloaded = False
         if sha in incoming:
-            if sha not in local:
+            if receive_only:
+                store.check_candidate(sha, record)
+            elif sha not in local:
                 checked_records(module, {**local, sha: record})
             if hub or record["kind"] == "abstract":
                 downloaded = ensure_object(store, transport, record, state, config)
                 verified_local_objects.add(obj)
                 receipt["downloaded_objects"] += int(downloaded)
-            store.install_records([record])
-            if store.records().get(sha) != record:
+            if receive_only:
+                with measured(timings, "install_seconds"):
+                    store.install_records([record])
+                with measured(timings, "verification_seconds"):
+                    saved = store.remember(sha)
+            else:
+                store.install_records([record])
+                saved = store.records().get(sha)
+            if saved != record:
                 raise TransferError("Imported record did not persist exactly")
             local[sha] = record
             incoming.discard(sha)
@@ -1248,7 +1288,7 @@ def operation_lock(state, wait_seconds=0):
 
 
 @contextmanager
-def logged_attempt(state, receipt, wait_seconds):
+def logged_attempt(state, receipt, wait_seconds, started=None):
     start = time.monotonic()
     phase = "lock"
     try:
@@ -1263,6 +1303,8 @@ def logged_attempt(state, receipt, wait_seconds):
                 raise
             finally:
                 receipt["transfer_seconds"] = round(time.monotonic() - acquired, 3)
+                if started is not None:
+                    receipt["timings"]["total_seconds"] = round(time.monotonic() - started, 6)
                 receipt["finished_at"] = utc_now()
                 try:
                     persisted(state / "status.json", encoded(receipt))
@@ -1272,6 +1314,8 @@ def logged_attempt(state, receipt, wait_seconds):
     except Exception as exc:
         if phase == "lock":
             receipt["lock_wait_seconds"] = round(time.monotonic() - start, 3)
+            if started is not None:
+                receipt["timings"]["total_seconds"] = round(time.monotonic() - started, 6)
         # Only the lock owner may update status.json. A waiting or failed
         # process has its own durable result, even if a later run succeeds.
         receipt.update(failure_fields(exc), phase=phase, status="failed")
@@ -1291,11 +1335,16 @@ def logged_attempt(state, receipt, wait_seconds):
 
 def run(config, operation="sync", selected=None, identifier=None, kind=None, sha256=None,
         transport_factory=RcloneTransport, *, publish_limit=None, plan_path=None, plan_sha256=None,
-        receive_limit=None):
-    config = inspect_inputs(config, verify_runtime=True)
+        receive_limit=None, _started=None):
+    started = time.monotonic() if _started is None else _started
+    if operation == "receive":
+        # Validate the catalog once under the Drive lock before any remote I/O.
+        config, module = _inspect_binding(config, True)
+    else:
+        config = inspect_inputs(config, verify_runtime=True)
+        module = runtime_store(config)
     if Path(__file__).absolute() != Path(config["release"]) / FILES[0]:
         raise TransferError("Mutations must execute the pinned runtime")
-    module = runtime_store(config)
     if operation not in ("sync", "get", "receive"):
         raise TransferError("Invalid operation")
     if operation == "receive" or receive_limit is not None:
@@ -1317,7 +1366,8 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
             raise TransferError("Invalid get request")
         if sha256 is not None:
             digest(sha256)
-    store = module.Store(config["root"])
+    store = (module.ReceiveStore(config["root"], MAX_CATALOG) if operation == "receive"
+             else module.Store(config["root"]))
     state = store.root / ".drive-transfer"
     state.mkdir(mode=0o700, exist_ok=True)
     private_directory(state)
@@ -1333,7 +1383,11 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
         receipt.update(scope="incoming-only", receive_limit=receive_limit)
     if recovery is not None:
         receipt.update(scope="approved-outgoing", plan_sha256=plan_sha256)
-    with logged_attempt(state, receipt, wait):
+    if operation == "receive":
+        receipt["timings"] = dict(preflight_seconds=round(time.monotonic() - started, 6),
+                                  catalog_seconds=0.0, install_seconds=0.0,
+                                  verification_seconds=0.0, writer_wait_seconds=0.0)
+    with logged_attempt(state, receipt, wait, started if operation == "receive" else None):
         transport = None
         try:
             # Issue #54: a verified unique local object remains usable offline.
@@ -1381,6 +1435,9 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
                 try:
                     status = bounded_exchange(config, module, store, transport, state, limit, receipt,
                                               recovery=recovery, receive_only=operation == "receive")
+                    if operation == "receive":
+                        with measured(receipt["timings"], "verification_seconds"):
+                            store.verify_snapshot()
                 finally:
                     receipt["transferred_bytes"] = transport.transferred
                 receipt["status"] = status
@@ -1390,6 +1447,13 @@ def run(config, operation="sync", selected=None, identifier=None, kind=None, sha
             receipt.update(result, status="ok", transferred_bytes=transport.transferred)
             return receipt
         finally:
+            if operation == "receive":
+                timings = receipt["timings"]
+                timings["writer_wait_seconds"] = store.writer_wait
+                receipt["timings"] = {key: round(value, 6) for key, value in timings.items()}
+                if isinstance(transport, RcloneTransport):
+                    receipt["timings"]["drive_seconds"] = {
+                        key: round(value, 6) for key, value in transport.call_seconds.items()}
             if isinstance(transport, RcloneTransport):
                 receipt.update(transfer_calls=transport.calls, transferred_bytes=transport.transferred)
                 if receipt["status"] == "failed":
@@ -1414,8 +1478,9 @@ def main(argv=None):
     get.add_argument("--kind", required=True)
     get.add_argument("--sha256")
     args = parser.parse_args(argv)
+    started = time.monotonic()
     try:
-        config = inspect_config(args.config)
+        config = _read_config(args.config) if args.command == "receive" else inspect_config(args.config)
         if args.command == "plan":
             result = {"status": "planned", "node": config["node"], "role": config["role"],
                       "root": config["root"], "release": config["release"],
@@ -1424,7 +1489,7 @@ def main(argv=None):
             result = run(config, args.command, selected=getattr(args, "record_sha256", None),
                          identifier=getattr(args, "id", None), kind=getattr(args, "kind", None),
                          sha256=getattr(args, "sha256", None), publish_limit=getattr(args, "publish_limit", None),
-                         receive_limit=getattr(args, "receive_limit", None),
+                         receive_limit=getattr(args, "receive_limit", None), _started=started,
                          plan_path=getattr(args, "recovery_plan", None),
                          plan_sha256=getattr(args, "recovery_sha256", None))
         print(json.dumps(result, sort_keys=True))
@@ -1434,6 +1499,9 @@ def main(argv=None):
         if event is None:
             event = dict(failure_fields(exc), status="failed", phase="preflight",
                          operation=args.command, finished_at=utc_now())
+            if args.command == "receive":
+                elapsed = round(time.monotonic() - started, 6)
+                event["timings"] = dict(preflight_seconds=elapsed, total_seconds=elapsed)
         print(json.dumps(event, sort_keys=True), file=sys.stderr)
         return 1
 

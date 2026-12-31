@@ -288,6 +288,62 @@ class LiteratureStoreTests(unittest.TestCase):
         self.assertEqual(len(worker.records()), 2)
         self.assertEqual(worker.verify()["missing_objects"], [record["object_sha256"]])
 
+    def test_receive_bound_includes_a_concurrent_addition_and_replay_is_free(self):
+        seed = self.add(title="Example \u2603")
+        extra = dict(seed, title="Concurrent record")
+        later = dict(seed, title="Next entry")
+        rows = {store_module.record_hash(row): row for row in (seed, extra)}
+        limit = len(store_module.canonical_bytes(rows))
+        receiver = store_module.ReceiveStore(self.store.root, limit)
+        receiver.snapshot()
+        receiver.check_candidate(store_module.record_hash(later), later)
+        self.store.install_records([extra])
+        receiver.install_records([seed])
+        with self.assertRaisesRegex(StoreError, "bound"):
+            receiver.install_records([later])
+        self.assertEqual(self.store.records(), rows)
+        receiver.verify_snapshot()
+        with self.assertRaisesRegex(StoreError, "bound"):
+            store_module.ReceiveStore(self.store.root, limit - 1).snapshot()
+
+    def test_receive_rejects_changes_links_and_disappearance_before_install(self):
+        seed = self.add()
+        digest = store_module.record_hash(seed)
+        original = self.store.root / "records" / (digest + ".json")
+        for change in ("edit", "link", "unlink", "replace"):
+            with self.subTest(change=change):
+                root = self.base / change
+                worker = Store(root)
+                worker.init()
+                worker.install_records([seed])
+                receiver = store_module.ReceiveStore(root, 100000)
+                receiver.snapshot()
+                path = root / "records" / original.name
+                if change == "edit":
+                    path.chmod(0o600)
+                    path.write_bytes(b"x" * path.stat().st_size)
+                elif change == "link":
+                    os.link(path, root / "second")
+                else:
+                    path.unlink()
+                    if change == "replace":
+                        path.symlink_to(original)
+                with self.assertRaises(StoreError):
+                    receiver.install_records([dict(seed, title="Another example")])
+                self.assertFalse(any(p.name != original.name for p in path.parent.iterdir()))
+
+    def test_receive_final_check_rehashes_even_with_a_matching_stat_hint(self):
+        seed = self.add()
+        digest = store_module.record_hash(seed)
+        receiver = store_module.ReceiveStore(self.store.root, 100000)
+        receiver.snapshot()
+        path = self.store.root / "records" / (digest + ".json")
+        path.chmod(0o600)
+        path.write_bytes(b"x" * path.stat().st_size)
+        with mock.patch.object(receiver, "_identity", return_value=receiver._files[digest]):
+            with self.assertRaisesRegex(StoreError, "SHA-256 mismatch"):
+                receiver.verify_snapshot()
+
     def test_concurrent_contradictory_metadata_writers_cannot_both_commit(self):
         record = self.add()
         contradictory = copy.deepcopy(record)

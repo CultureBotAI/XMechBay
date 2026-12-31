@@ -21,6 +21,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Union
 from urllib.parse import unquote, urlsplit
 
@@ -302,10 +303,13 @@ class Store:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise StoreError("unsafe store lock")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._lock_writer(fd)
             yield
         finally:
             os.close(fd)
+
+    def _lock_writer(self, fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
 
     def _object_location(self, sha256: str) -> Path:
         sha256 = _digest(sha256)
@@ -452,13 +456,7 @@ class Store:
         # Keep validation against existing state and every record installation
         # in one critical section. Object installers use this same lock.
         with self._writer():
-            known_sizes = dict(incoming_sizes)
-            existing = self.records()
-            for record in existing.values():
-                sha, size = record["object_sha256"], record["size_bytes"]
-                if sha in known_sizes and known_sizes[sha] != size:
-                    raise StoreError("conflicting sizes for one object in existing metadata")
-                known_sizes[sha] = size
+            existing = self._check_existing(incoming_sizes, encoded)
             for sha, size in incoming_sizes.items():
                 try:
                     local = self.object_path(sha)
@@ -489,6 +487,34 @@ class Store:
                         staged.unlink()
         return hashes
 
+    def _check_existing(self, incoming_sizes, encoded):
+        known_sizes = dict(incoming_sizes)
+        existing = self.records()
+        for record in existing.values():
+            sha, size = record["object_sha256"], record["size_bytes"]
+            if sha in known_sizes and known_sizes[sha] != size:
+                raise StoreError("conflicting sizes for one object in existing metadata")
+            known_sizes[sha] = size
+        return existing
+
+    def _read_record(self, digest):
+        path = self.root / "records" / (_digest(digest) + ".json")
+        with _reader(path) as stream:
+            raw = stream.read(MAX_RECORD_BYTES + 1)
+            info = os.fstat(stream.fileno())
+        if len(raw) > MAX_RECORD_BYTES:
+            raise StoreError("record exceeds size bound")
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise StoreError("record SHA-256 mismatch")
+        try:
+            record = json.loads(raw)
+            validate_record(record)
+        except (ValueError, UnicodeError, TypeError) as exc:
+            raise StoreError("malformed acquisition record") from exc
+        if raw != canonical_bytes(record):
+            raise StoreError("record is not canonical JSON")
+        return record, info
+
     def records(self) -> Dict[str, Dict[str, Any]]:
         """Read a validated catalog snapshot; absent payloads remain valid."""
         directory = self.root / "records"
@@ -497,21 +523,7 @@ class Store:
         for path in sorted(directory.iterdir()):
             if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
                 raise StoreError("unexpected entry in records directory")
-            with _reader(path) as stream:
-                raw = stream.read(MAX_RECORD_BYTES + 1)
-            if len(raw) > MAX_RECORD_BYTES:
-                raise StoreError("record exceeds size bound")
-            digest = path.stem
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise StoreError("record SHA-256 mismatch")
-            try:
-                record = json.loads(raw)
-                validate_record(record)
-            except (ValueError, UnicodeError, TypeError) as exc:
-                raise StoreError("malformed acquisition record") from exc
-            if raw != canonical_bytes(record):
-                raise StoreError("record is not canonical JSON")
-            result[digest] = record
+            result[path.stem] = self._read_record(path.stem)[0]
         return result
 
     def resolve(self, identifier: str, kind: str, sha256: Optional[str] = None) -> Path:
@@ -548,6 +560,101 @@ class Store:
                 raise StoreError("catalog/object size mismatch")
             present.append(digest)
         return {"records": len(records), "present_objects": present, "missing_objects": missing}
+
+
+class ReceiveStore(Store):
+    """One bounded receive. Never persist or reuse the index across attempts.
+
+    Keep only file identities and immutable size facts, not caller-owned rows.
+    A stat match saves re-parsing while holding the writer lock. A fresh hash
+    of every file is still required before a successful or partial receipt.
+    """
+
+    def __init__(self, root, catalog_limit):
+        super().__init__(root)
+        self._limit = catalog_limit
+        self._bytes = 3  # Empty JSON map and trailing newline.
+        self._files = {}
+        self._sizes = {}
+        self.writer_wait = 0.0
+
+    def _lock_writer(self, fd):
+        start = time.monotonic()
+        try:
+            super()._lock_writer(fd)
+        finally:
+            self.writer_wait += time.monotonic() - start
+
+    @staticmethod
+    def _identity(info):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise StoreError("file must be regular, without links")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def _check_size(self, obj, size):
+        if self._sizes.get(obj, size) != size:
+            raise StoreError("conflicting sizes for one object in existing metadata")
+
+    def _projected(self, digest, length):
+        if digest in self._files:
+            return self._bytes
+        # Quoted digest, colon, canonical row without its newline and optional comma.
+        total = self._bytes + len(digest) + 3 + length - 1 + bool(self._files)
+        if total > self._limit:
+            raise StoreError("catalog exceeds its bound")
+        return total
+
+    def check_candidate(self, digest, record):
+        self._check_size(record["object_sha256"], record["size_bytes"])
+        self._projected(digest, len(canonical_bytes(record)))
+
+    def remember(self, digest):
+        record, info = self._read_record(digest)
+        obj, size = record["object_sha256"], record["size_bytes"]
+        self._check_size(obj, size)
+        self._bytes = self._projected(digest, info.st_size)
+        self._sizes[obj] = size
+        self._files[digest] = self._identity(info)
+        return record
+
+    def _entries(self):
+        directory = self.root / "records"
+        _directories(directory)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not re.fullmatch(r"[0-9a-f]{64}\.json", entry.name):
+                    raise StoreError("unexpected entry in records directory")
+                yield entry.name[:-5], entry
+
+    def snapshot(self):
+        return {digest: self.remember(digest) for digest, _ in self._entries()}
+
+    def _refresh(self, verify=False):
+        seen = set()
+        for digest, entry in self._entries():
+            seen.add(digest)
+            if digest not in self._files:
+                self.remember(digest)  # A concurrent writer's new row.
+            elif self._identity(entry.stat(follow_symlinks=False)) != self._files[digest]:
+                raise StoreError("catalog entry changed during receive")
+            elif verify and _hash_file(Path(entry.path)) != digest:
+                raise StoreError("record SHA-256 mismatch")
+        if seen != self._files.keys():
+            raise StoreError("catalog entry disappeared during receive")
+
+    def _check_existing(self, incoming_sizes, encoded):
+        # Called only inside Store.install_records' exclusive critical section.
+        if len(encoded) != 1:
+            raise StoreError("receive requires a single checkpoint")
+        self._refresh()
+        for obj, size in incoming_sizes.items():
+            self._check_size(obj, size)
+        digest, payload = encoded[0]
+        self._projected(digest, len(payload))
+        return self._files
+
+    def verify_snapshot(self):
+        self._refresh(verify=True)
 
 
 def load_provenance(path: PathLike) -> Dict[str, Any]:

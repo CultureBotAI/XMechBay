@@ -285,6 +285,90 @@ class DriveTransferTests(unittest.TestCase):
         self.assertEqual(worker.object_path(abstract["object_sha256"]).read_bytes(), b"cached text")
         self.assertFalse(worker.has_object_file(pdf["object_sha256"]))
 
+    def test_receive_validates_each_existing_record_once_and_times_the_attempt(self):
+        template = self.add("worker", payload=b"local only", identifier="doi:10.1234/local")
+        worker = self.store("worker")
+        worker.install_records([dict(template, identifiers=["doi:10.1234/local-%d" % i])
+                                for i in range(128)])
+        before = worker.records()
+        for i in range(4):
+            self.add("central", identifier="doi:10.1234/incoming-%d" % i, payload=b"incoming")
+        self.sync("central")
+        remote = self.cloud_snapshot()
+        validations = []
+        load = self.transfer.runtime_store
+
+        def observe(*args, **kwargs):
+            module = load(*args, **kwargs)
+            validate = module.validate_record
+
+            def count(row):
+                if row["object_sha256"] == template["object_sha256"]:
+                    validations.append(row["identifiers"][0])
+                validate(row)
+
+            module.validate_record = count
+            return module
+
+        args = ["--config", str(self.config_file("worker")), "receive", "--limit", "4"]
+        with mock.patch.object(self.transfer, "runtime_store", side_effect=observe), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(self.transfer.main(args), 0)
+        self.assertCountEqual(validations, [row["identifiers"][0] for row in before.values()])
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt, json.loads((worker.root / ".drive-transfer/status.json").read_bytes()))
+        self.assertEqual(receipt["status"], "ok")
+        self.assertEqual(receipt["uploaded_objects"], 0)
+        self.assertEqual(self.cloud_snapshot(), remote)
+        self.assertEqual(worker.records(), {**before, **self.store("central").records()})
+        timing = receipt["timings"]
+        self.assertEqual(set(timing["drive_seconds"]), set(receipt["transfer_calls"]))
+        for field in ("catalog_seconds", "install_seconds", "verification_seconds", "preflight_seconds"):
+            self.assertGreater(timing[field], 0)
+        self.assertGreaterEqual(timing["writer_wait_seconds"], 0)
+        self.assertGreater(timing["total_seconds"], sum(timing["drive_seconds"].values()))
+
+    def test_receive_rechecks_concurrent_conflict_under_writer_lock(self):
+        incoming = self.add("central")
+        self.sync("central")
+        before = self.cloud_snapshot()
+        conflicting = dict(incoming, size_bytes=incoming["size_bytes"] + 1)
+        worker = self.store("worker")
+
+        class AnotherWriter(self.transfer.RcloneTransport):
+            def read(self, path, limit, missing=False):
+                data = super().read(path, limit, missing)
+                if path.startswith("records/"):
+                    worker.install_records([conflicting])
+                return data
+
+        with self.assertRaisesRegex(RuntimeError, "conflicting sizes") as failure:
+            self.transfer.run(self.configs["worker"], "receive", receive_limit=1,
+                              transport_factory=AnotherWriter)
+        receipt = failure.exception.transfer_receipt
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["remaining_incoming_records"], 1)
+        self.assertIn("read_records", receipt["timings"]["drive_seconds"])
+        self.assertEqual(list(worker.records().values()), [conflicting])
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_receive_timings_survive_failed_provider_and_preflight(self):
+        (self.base / "fault").write_text("read-fails")
+        result = self.cli("worker", "receive", "--limit", "1")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"synthetic-secret", result.stderr)
+        failure = json.loads(result.stderr.splitlines()[-1])
+        self.assertEqual(failure["status"], "failed")
+        self.assertGreater(failure["timings"]["drive_seconds"]["read_heads"], 0)
+        self.assertGreater(failure["timings"]["total_seconds"], 0)
+        self.assertEqual(failure, json.loads((self.base / "worker/.drive-transfer/status.json").read_bytes()))
+        self.configs["worker"]["rclone_sha256"] = "0" * 64
+        refused = self.cli("worker", "receive", "--limit", "1")
+        self.assertEqual(refused.returncode, 1)
+        event = json.loads(refused.stderr.splitlines()[-1])
+        self.assertEqual(event["phase"], "preflight")
+        self.assertEqual(event["timings"]["preflight_seconds"], event["timings"]["total_seconds"])
+
     def test_receive_catchup_preserves_checkpoints_and_excludes_outgoing(self):
         held = self.add("worker", payload=b"held")
         for i in range(6):

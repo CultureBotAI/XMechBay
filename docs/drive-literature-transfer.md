@@ -222,6 +222,52 @@ remains. An `ok` receipt can still have a nonzero `excluded_outgoing` count.
 Use the separate reviewed recovery procedure below for any authorized
 outgoing work. This schedule does not change direct client commands.
 
+### Receive cost and integrity
+
+Each receive builds a new in-memory index under the transfer lock before
+the first provider call. It verifies each local record's bytes, canonical
+representation, schema, object size consistency and aggregate catalog bound.
+The index expires with this invocation. It is never a persistent trust decision.
+
+For each checkpoint the cache enumerates the catalog under the writer lock,
+checks file identity, size, timestamps and link counts, and validates any
+concurrent additions against the same size and byte limits. It releases the
+writer lock between checkpoints and during Drive calls. The receiver reopens
+the individual installed record and compares it with the expected record.
+Before reporting either progress or completion it checks the catalog again,
+including a fresh hash of every previously indexed file. A failure leaves
+earlier durable checkpoints available for the next attempt.
+
+Use the optional `timings` object on receive receipts to diagnose slow runs.
+Values are monotonic elapsed seconds. Older receipts can omit the object.
+
+| Field | Measurement |
+| --- | --- |
+| `preflight_seconds` | Configuration, pin and argument checks before waiting for the transfer lock |
+| `catalog_seconds` | Initial local catalog scan and validation inside the transfer budget |
+| `drive_seconds` | Cumulative subprocess time by action, including failed calls, excluding local pin checks |
+| `install_seconds` | Metadata checkpoint installations, including conflict checks and their writer waits |
+| `writer_wait_seconds` | Time blocked acquiring store writer locks, including object installs |
+| `verification_seconds` | Metadata readbacks and the final local integrity pass |
+| `total_seconds` | Start of the invocation after argument parsing through receipt construction |
+
+Read the existing top-level `lock_wait_seconds` and `transfer_seconds`
+alongside these measurements. Some intervals overlap. The total also
+includes other local work such as executable verification. Early failures
+can have fewer fields. The timing fields contain no source or provider text.
+
+To compare two trusted source checkouts offline, run the same benchmark
+from the candidate tree for each. It builds a disposable synthetic catalog,
+measures one four-record CLI receive against a fake provider and verifies
+the resulting records and unchanged remote files. Only the receive command
+is timed. Run a small canary first.
+
+```bash
+python3 -B scripts/adhoc/benchmark_literature_receive.py --records 1
+python3 -B scripts/adhoc/benchmark_literature_receive.py --records 4096 --checkout ../base
+python3 -B scripts/adhoc/benchmark_literature_receive.py --records 4096
+```
+
 ### Bounded cache catch-up
 
 Use one receive-only job. A second timer or a manual job alongside the
