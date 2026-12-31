@@ -217,6 +217,17 @@ class LiteratureWorkflowTests(unittest.TestCase):
         reads.write_text("")
         return head, reads
 
+    def test_complete_lookup_miss_has_a_distinct_receipt_from_incomplete_discovery(self):
+        self.synthetic_catalog(2)
+        result = self.cli("worker", "get", "--id", "doi:10.1234/absent", "--kind", "pdf")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"operation refused or failed", result.stderr)
+        status = self.store("worker").root / ".drive-transfer" / "status.json"
+        event = json.loads(status.read_bytes())
+        self.assertEqual(event["reason"], "missing_or_ambiguous")
+        self.assertEqual(event["remaining_records"], 0)
+        self.assertNotIn("read_objects", event["transfer_calls"])
+
     def test_cold_get_retries_without_exposing_a_partial_match_or_uploading(self):
         head, reads = self.synthetic_catalog(9)
         events = (self.base / "events.jsonl").read_bytes()
